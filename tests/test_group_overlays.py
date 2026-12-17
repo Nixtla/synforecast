@@ -26,7 +26,7 @@ from synforecast import (
 )
 from synforecast.generators import SARIMAGenerator
 from synforecast.overlays import Changepoints, OverlayConfig, apply_plan, native_plan
-from tests._group_reference import digest, reference_priors
+from tests._group_reference import digest, reference_priors, same
 
 FIXTURES = Path(__file__).parent / "fixtures"
 WHITE = GeneratorSpec(
@@ -81,16 +81,13 @@ def _same(a, b):
 
 
 @pytest.mark.skipif(
-    sys.platform != "linux"
-    or platform.machine() != "x86_64"
-    or sys.implementation.name != "cpython"
-    or sys.version_info[:2] != (3, 13),
-    reason="the fixture hashes floats drawn on linux x86_64 with Python 3.13",
+    sys.platform != "linux" or platform.machine() != "x86_64",
+    reason="the fixture summarizes draws made on linux x86_64",
 )
-def test_no_overlays_draws_bitwise_as_3b33546e():
+def test_no_overlays_draws_as_3b33546e():
     reference = json.loads((FIXTURES / "group_draws_3b33546e.json").read_text())
     for name, prior in reference_priors().items():
-        assert digest(prior) == reference[name], name
+        assert same(digest(prior), reference[name]), name
 
 
 def test_no_overlays_keeps_the_fingerprint_and_recipes():

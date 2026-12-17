@@ -13,6 +13,7 @@ pytest.importorskip("scipy")
 from synforecast import CoupledSpec, GroupPrior, VARXSpec, pretraining_pool  # noqa: E402
 from synforecast import simons_covariates as sc  # noqa: E402
 from synforecast.simons_covariates import families, generic, roles  # noqa: E402
+from tests._group_reference import same, summarize_arrays  # noqa: E402
 
 STAGE2_MIX = {
     "generic": 0.2,
@@ -65,20 +66,74 @@ GOLDEN_MAIN = {
     "pool[64]:StochasticVolatilityGenerator": "f994f34e463fd4891afed85dad0bb77b9fd8df0843289c55cf30782a07beb41e",
     "pool[7]:EnergyLoadGenerator": "e81e7ea59028d43c8de59b7d02223c91f4af62331c85835dcb556d73c53ba331",
 }
+# PR #107 GroupPrior draws: roles hashed exactly; values summarized and
+# compared with a tolerance, since coupled draws go through BLAS and NumPy's
+# exp/log, whose last bits differ across CPUs (AVX2 vs AVX-512).
 GOLDEN_PR107 = {
-    "group:coupled_one": "52062ac7ac1ba2df7cf35344ce4ac71f6b2cf82eeb90d34060a4e697d903d428|f3102d546d6ad7db",
-    "group:regression": "d92ffff091e0111aefb9e138a5ce3be79ea0816d3a32b2ed350224c81bcb4837|36ba04be347f4d40",
-    "group:varx": "9a34df2f673b0114090fa24c11df818a415065abb98648dd93909a962b013f91|7391fd0835ad0915",
+    "group:regression": {
+        "roles": "36ba04be347f4d40",
+        "values": {
+            "n": 2944,
+            "nan": 0,
+            "shapes": [[7, 128], [7, 128], [3, 128], [6, 128]],
+            "stats": [
+                19167.577498900722,
+                32808.36066434208,
+                2003977.9298507746,
+                27787.4602203532,
+                14.758068620896855,
+                4.0,
+                0.24876333198766068,
+                1.0,
+                15.79639820472177,
+            ],
+        },
+    },
+    "group:coupled_one": {
+        "roles": "f3102d546d6ad7db",
+        "values": {
+            "n": 2560,
+            "nan": 0,
+            "shapes": [[6, 128], [6, 128], [3, 128], [5, 128]],
+            "stats": [
+                102353.73498017005,
+                102353.73498017005,
+                11085735.944421994,
+                152772.43320892254,
+                0.0,
+                0.0,
+                7.000000000000001,
+                46.891287156697636,
+                138.50662571907378,
+            ],
+        },
+    },
+    "group:varx": {
+        "roles": "7391fd0835ad0915",
+        "values": {
+            "n": 5120,
+            "nan": 0,
+            "shapes": [[12, 128], [12, 128], [6, 128], [10, 128]],
+            "stats": [
+                119.40421978496883,
+                4927.333893932214,
+                7784.8238531665775,
+                198.2203781254973,
+                0.9384250790055804,
+                0.10331846853298299,
+                1.215874193729568,
+                0.17048835244745839,
+                0.07461821237498278,
+            ],
+        },
+    },
 }
 
 
 class TestGolden:
     @pytest.mark.skipif(
-        sys.platform != "linux"
-        or platform.machine() != "x86_64"
-        or sys.implementation.name != "cpython"
-        or sys.version_info[:2] != (3, 13),
-        reason="the fixture hashes draws on linux x86_64 with Python 3.13",
+        sys.platform != "linux" or platform.machine() != "x86_64",
+        reason="the fixture digests draws made on linux x86_64",
     )
     def test_main_draws_byte_identical(self) -> None:
         import synforecast.simons_covariates  # noqa: F401
@@ -94,13 +149,10 @@ class TestGolden:
         assert out == GOLDEN_MAIN
 
     @pytest.mark.skipif(
-        sys.platform != "linux"
-        or platform.machine() != "x86_64"
-        or sys.implementation.name != "cpython"
-        or sys.version_info[:2] != (3, 13),
-        reason="the fixture hashes draws on linux x86_64 with Python 3.13",
+        sys.platform != "linux" or platform.machine() != "x86_64",
+        reason="the fixture digests draws made on linux x86_64",
     )
-    def test_group_prior_draws_byte_identical(self) -> None:
+    def test_group_prior_draws_unchanged(self) -> None:
         import synforecast.simons_covariates  # noqa: F401
 
         priors = {
@@ -121,10 +173,11 @@ class TestGolden:
             roles_digest = hashlib.sha256(
                 json.dumps([list(g.roles) for g in batch]).encode()
             )
-            out[f"group:{name}"] = (
-                _digest([g.values for g in batch]) + "|" + roles_digest.hexdigest()[:16]
-            )
-        assert out == GOLDEN_PR107
+            out[f"group:{name}"] = {
+                "roles": roles_digest.hexdigest()[:16],
+                "values": summarize_arrays([g.values for g in batch]),
+            }
+        assert same(out, GOLDEN_PR107)
 
     def test_group_roles_to_meta(self) -> None:
         prior = GroupPrior(

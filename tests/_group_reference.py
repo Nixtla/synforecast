@@ -1,11 +1,17 @@
-"""Priors and hashing for the overlays=None identity fixture (tests/fixtures/group_draws_3b33546e.json).
+"""Priors and digests for the overlays=None identity fixture (tests/fixtures/group_draws_3b33546e.json).
 
 Uses only API that existed at 3b33546e, so the fixture can be regenerated there:
 ``python -c "import tests._group_reference as r; r.write('tests/fixtures/group_draws_3b33546e.json')"``.
+
+Float bits of coupled draws differ across CPUs (BLAS kernels and NumPy's
+AVX-512 ``exp``/``log``), so a digest hashes only what floats cannot move
+(shapes, roles, recipe structure, ints and strings, the fingerprint) and
+summarizes values and recipe floats for comparison with :func:`same`.
 """
 
 import hashlib
 import json
+from typing import Any
 
 import numpy as np
 
@@ -17,6 +23,8 @@ from synforecast import (
     VARXSpec,
     probe_suite,
 )
+
+RTOL = 1e-9
 
 
 def reference_priors() -> dict[str, GroupPrior]:
@@ -55,21 +63,86 @@ def reference_priors() -> dict[str, GroupPrior]:
     return priors
 
 
-def digest(prior: GroupPrior) -> dict:
-    """Hashes of 8 groups' values, roles and recipes, and the prior fingerprint."""
-    batch = prior.sample(8, seed=5, start_group=3, n_jobs=2)
-    values = hashlib.sha256(
-        b"".join(np.ascontiguousarray(g.values).tobytes() for g in batch)
-    )
-    recipes = hashlib.sha256(
-        json.dumps([g.recipe for g in batch], sort_keys=True).encode()
+def _split(obj: Any, floats: list[float]) -> Any:
+    """``obj`` with every float replaced by a marker, appended to ``floats``
+    in key-sorted traversal order."""
+    if isinstance(obj, float):
+        floats.append(obj)
+        return "<float>"
+    if isinstance(obj, dict):
+        return {k: _split(obj[k], floats) for k in sorted(obj)}
+    if isinstance(obj, (list, tuple)):
+        return [_split(v, floats) for v in obj]
+    return obj
+
+
+def summarize(values: np.ndarray) -> dict:
+    """NaN count (exact), and sums, a position-weighted sum and probe values
+    (compared with tolerance)."""
+    x = np.asarray(values, dtype=np.float64).ravel()
+    nan = np.isnan(x)
+    y = np.where(nan, 0.0, x)
+    weights = 1.0 + np.arange(y.size) % 97 / 97.0
+    probes = (
+        [float(y[i]) for i in np.linspace(0, y.size - 1, 5).astype(int)]
+        if y.size
+        else []
     )
     return {
-        "values": values.hexdigest(),
+        "n": int(x.size),
+        "nan": int(nan.sum()),
+        "stats": [
+            float(y.sum()),
+            float(np.abs(y).sum()),
+            float((y * y).sum()),
+            float((y * weights).sum()),
+            *probes,
+        ],
+    }
+
+
+def summarize_arrays(arrays) -> dict:
+    """:func:`summarize` over arrays, with their shapes kept exactly."""
+    arrays = [np.asarray(a, dtype=np.float64) for a in arrays]
+    out = summarize(np.concatenate([a.ravel() for a in arrays]))
+    out["shapes"] = [list(a.shape) for a in arrays]
+    return out
+
+
+def digest(prior: GroupPrior) -> dict:
+    """Digest of 8 groups' values, roles and recipes, and the prior fingerprint."""
+    batch = prior.sample(8, seed=5, start_group=3, n_jobs=2)
+    floats: list[float] = []
+    skeleton = _split([g.recipe for g in batch], floats)
+    recipes = hashlib.sha256(json.dumps(skeleton, sort_keys=True).encode())
+    return {
+        "values": summarize_arrays([g.values for g in batch]),
         "roles": [list(g.roles) for g in batch],
         "recipes": recipes.hexdigest(),
+        "recipe_floats": summarize(np.array(floats)),
         "fingerprint": prior.fingerprint,
     }
+
+
+def same(got: Any, ref: Any, rtol: float = RTOL) -> bool:
+    """Whether two digests agree: each ``stats`` entry within ``rtol`` (with an
+    absolute floor of ``rtol * 1e-3`` times the list's largest magnitude, for
+    sums that cancel to near zero), everything else exactly."""
+    if isinstance(ref, dict):
+        if not isinstance(got, dict) or got.keys() != ref.keys():
+            return False
+        for k in ref:
+            if k == "stats":
+                a, b = np.asarray(got[k]), np.asarray(ref[k])
+                scale = max(float(np.abs(b).max(initial=0.0)), 1e-300)
+                if a.shape != b.shape or not np.allclose(
+                    a, b, rtol=rtol, atol=rtol * 1e-3 * scale
+                ):
+                    return False
+            elif not same(got[k], ref[k], rtol):
+                return False
+        return True
+    return got == ref
 
 
 def write(path: str) -> None:
