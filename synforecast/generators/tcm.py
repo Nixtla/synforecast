@@ -17,8 +17,6 @@ _EDGE_KIND_CODES = {kind: code for code, kind in enumerate(_EDGE_KINDS)}
 _LINEAR_PART_CODES = (0, 1, 2)  # linear, tanh, relu
 
 # Divergence guard thresholds (mirror tsfm's synthetic-pool guard)
-_MAX_ABS = MAX_ABS
-_MIN_STD = MIN_STD
 # SCM redraws allowed before falling back to a guaranteed-stable AR(1)
 _MAX_REDRAWS = 5
 _MAX_BURN_IN = 200
@@ -490,8 +488,8 @@ class TCMGenerator(BaseGenerator):
         """Finiteness/scale guard: finite, |x| < 1e8, std > 1e-8."""
         return bool(
             np.isfinite(values).all()
-            and np.abs(values).max() < _MAX_ABS
-            and values.std() > _MIN_STD
+            and np.abs(values).max() < MAX_ABS
+            and values.std() > MIN_STD
         )
 
     def _fallback_series(self, length: int) -> np.ndarray:

@@ -10,9 +10,8 @@
   synthetic covariate effects on base windows (`synthetic_window`, the
   stage-3/4 covariate pass), 32-slot effect rows (`effect_row`,
   `EffectRowStream`), covariate roles, end blocks and future cuts on coupled
-  groups (`RolePlanner`, with `structure_from_recipes` for Multivariatizer /
-  `CoupledSpec` lead-lag recipes and `role_meta_from_roles` for `GroupPrior`
-  roles) and the per-stage curriculum (`CovariateCurriculum.from_simons_stage`).
+  groups (`RolePlanner`, with `structure_from_recipes` for `CoupledSpec`
+  lead-lag recipes and `role_meta_from_roles` for `GroupPrior` roles) and the per-stage curriculum (`CovariateCurriculum.from_simons_stage`).
   The numpy random stream is consumed as in the reference, so the same seed and
   base windows give bitwise-equal outputs. Nothing is imported by default;
   existing draws are unchanged.
@@ -49,7 +48,10 @@
   informative. `FixedRegressionSpec` gives explicit terms for controlled
   tasks. `GroupBatch` returns aligned channel arrays with versioned recipes,
   `to_padded()` dense training arrays with target and known-future masks,
-  `to_long()` and a `shuffle_covariates()` control that works across lengths;
+  `to_long()`, `to_wide()` (one row per target and time step with covariate
+  slots as `exog_{k}` columns, and past-only covariates kept, blanked or
+  lagged `h` steps for tools that take future exogenous values) and a
+  `shuffle_covariates()` control that works across lengths;
   `GroupPrior.replay()` rebuilds one group from its recipe and
   `draw_channel()` any latent channel. `GeneratorSpec` wraps a generator:
   seed-independent native parameters are cached as a template, constructor
@@ -60,7 +62,9 @@
   - Batched native sampling for pretraining throughput: every channel of a
     `sample()` call is drawn in one parallel Rust call and every regression
     target is composed in another (`synforecast._lib.groups`); results depend
-    only on `(seed, group_id)`, never on batch size or `n_jobs`.
+    only on `(seed, group_id)`, never on batch size or `n_jobs`. `n_jobs`
+    defaults to 1 (single-threaded, as data-loader workers need); pass -1 for
+    all cores.
     `recipes=False` skips full recipes, `components=True` returns the
     target's base and applied effect. Generator noise fallbacks (KernelSynth)
     are recorded per group or redrawn (`on_generator_fallback`). A failing

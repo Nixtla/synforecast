@@ -43,7 +43,7 @@ def main() -> None:
         for length in lengths:
             prior = GroupPrior(mechanism=make(), length=length, freq="h")
             for mode, kwargs in [
-                ("all cores", {}),
+                ("all cores", {"n_jobs": -1}),
                 ("1 thread", {"n_jobs": 1}),
                 ("1 thread, no recipes", {"n_jobs": 1, "recipes": False}),
             ]:

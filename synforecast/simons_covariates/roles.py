@@ -65,15 +65,17 @@ def phase_value(values, boundaries, fraction):
 
 
 def structure_from_recipes(group, recipes):
-    """Simons ``plan`` fields (group, mech, root) for coupled slots from Multivariatizer recipes.
+    """Simons ``plan`` fields (group, mech, root) for coupled slots from GroupPrior ``CoupledSpec`` recipes.
 
-    ``group`` [n] holds each slot's group id (slots of a group contiguous);
-    ``recipes`` maps a group id to its Multivariatizer recipe (``_last_recipe``)
-    or None (GroupPrior ``CoupledSpec`` recipes use the same ``leadlag`` pairs).
-    A group with lead-lag pairs is a ``lag`` group whose roots are its leaders:
-    channels some pair reads from and no pair writes to (Simons' observed
-    drivers that followers lag); any other group of two or more channels is
-    ``mix`` (no roots); a single channel is ``identity``.
+    ``group`` [n] holds each slot's group id (slots of a group contiguous, in
+    the group's emitted channel order); ``recipes`` maps a group id to its
+    ``Group.recipe`` or None. A group whose recipe has lead-lag pairs
+    (``recipe["coupling"]["leadlag"]``) is a ``lag`` group whose roots are its
+    leaders: channels some pair reads from and no pair writes to (Simons'
+    observed drivers that followers lag). Pairs index latent channels, which
+    are mapped to emitted slots through ``recipe["channels"][i]["channel"]``.
+    Any other group of two or more channels is ``mix`` (no roots); a single
+    channel is ``identity``.
     """
     group = np.asarray(group, np.int64)
     n = len(group)
@@ -88,14 +90,21 @@ def structure_from_recipes(group, recipes):
         if q < 2:
             continue
         recipe = recipes.get(int(group[a])) or {}
-        pairs = recipe.get("leadlag") or []
-        if pairs:
-            followers = {int(p["dst"]) for p in pairs}
-            leaders = {int(p["src"]) for p in pairs} - followers
-            mech[a:b] = MECH["lag"]
-            root[a:b] = [i in leaders for i in range(q)]
-        else:
+        pairs = (recipe.get("coupling") or {}).get("leadlag") or []
+        if not pairs:
             mech[a:b] = MECH["mix"]
+            continue
+        channels = recipe.get("channels") or []
+        if len(channels) != q:
+            raise ValueError(
+                f"group {int(group[a])}: {q} slots but the recipe has "
+                f"{len(channels)} channels"
+            )
+        followers = {int(p["dst"]) for p in pairs}
+        leaders = {int(p["src"]) for p in pairs} - followers
+        mech[a:b] = MECH["lag"]
+        for i in leaders:
+            root[a + int(channels[i]["channel"])] = True
     return {"group": group, "mech": mech, "root": root}
 
 

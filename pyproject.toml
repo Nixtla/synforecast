@@ -5,7 +5,7 @@ description = "Fast synthetic time series for testing, augmentation, and pretrai
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [
     {name = "Nixtla", email = "olivier@nixtla.io"},
 ]

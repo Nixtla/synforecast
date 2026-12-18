@@ -14,6 +14,7 @@ what the generator alone draws.
 """
 
 import warnings
+from collections.abc import Callable
 from typing import Any, Literal
 
 import numpy as np
@@ -411,24 +412,23 @@ def cycle_phase(
 # ---------------------------------------------------------------------------
 
 
-def native_plan(
+def plan_dict(
     config: OverlayConfig,
     freq: str | int,
-    start: pd.Timestamp,
-    timestamps: np.ndarray | None,
+    start: Any,
+    timestamps: np.ndarray | Callable[[], np.ndarray] | None,
     length: int,
-) -> Any:
-    """Parsed native plan of ``config`` for series of ``length`` steps, or None
-    with every stage off.
+) -> dict[str, Any] | None:
+    """The native executor's plan for ``config`` on series of up to ``length``
+    steps, as a dict, or None with every stage off.
 
-    Builds the same plan a generator builds for its own series
-    (``BaseGenerator._overlay_plan_dict``): calendar cycles that cannot show
-    at ``freq`` are skipped, and calendar phases follow ``timestamps`` (the
-    series' first ``length`` timestamps; unused when every cycle is a step
-    cycle or no calendar is set).
+    The one plan builder: ``BaseGenerator`` and :func:`native_plan` both use
+    it, so a stage added here reaches generators, group overlays and replay
+    alike. Calendar cycles that cannot show at ``freq`` (from ``start``) are
+    skipped, and calendar phases follow ``timestamps`` (the series' first
+    ``length`` timestamps, or a function returning them, called only when a
+    non-step cycle remains).
     """
-    from synforecast._lib import overlays as _rs_ov
-
     if not config.active:
         return None
     plan: dict[str, Any] = {"base_weight": config.base_weight}
@@ -466,7 +466,9 @@ def native_plan(
     if calendar is not None:
         cycles = [c for c in calendar.cycles if cycle_supported(c, freq, start)]
         if cycles:
-            phases = None if all(c.phase == "step" for c in cycles) else timestamps
+            phases = None
+            if not all(c.phase == "step" for c in cycles):
+                phases = timestamps() if callable(timestamps) else timestamps
             plan["calendar"] = {
                 "cycles": [
                     {
@@ -495,7 +497,29 @@ def native_plan(
         }
     if config.observation is not None:
         plan["observation"] = config.observation.model_dump()
-    return _rs_ov.OverlayPlan(plan)
+    return plan
+
+
+def native_plan(
+    config: OverlayConfig,
+    freq: str | int,
+    start: pd.Timestamp,
+    timestamps: np.ndarray | None,
+    length: int,
+) -> Any:
+    """Parsed native plan of ``config`` for series of ``length`` steps, or None
+    with every stage off.
+
+    Builds the same plan a generator builds for its own series
+    (:func:`plan_dict`): calendar cycles that cannot show at ``freq`` are
+    skipped, and calendar phases follow ``timestamps`` (the series' first
+    ``length`` timestamps; unused when every cycle is a step cycle or no
+    calendar is set).
+    """
+    from synforecast._lib import overlays as _rs_ov
+
+    plan = plan_dict(config, freq, start, timestamps, length)
+    return None if plan is None else _rs_ov.OverlayPlan(plan)
 
 
 def apply_plan(

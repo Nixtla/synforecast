@@ -18,8 +18,6 @@ _TREND_TYPES = (
 )
 _IRREGULAR_TYPES = ("gaussian", "ar1", "garch_like", "student_t", "laplace")
 
-_MAX_ABS = MAX_ABS
-_MIN_STD = MIN_STD
 _MAX_RETRIES = 8
 
 
@@ -450,9 +448,9 @@ class TSIGenerator(BaseGenerator):
             values = self._compose(length)
             if not np.all(np.isfinite(values)):
                 continue
-            if np.abs(values).max() >= _MAX_ABS:
+            if np.abs(values).max() >= MAX_ABS:
                 continue
-            if length > 1 and values.std() <= _MIN_STD:
+            if length > 1 and values.std() <= MIN_STD:
                 continue
             return values
         # Retry budget exhausted (pathological ranges): fall back to noise

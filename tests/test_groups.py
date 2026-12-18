@@ -13,9 +13,11 @@ import pytest
 from pydantic import ValidationError
 
 from synforecast import (
+    CoupledSpec,
     FixedRegressionSpec,
     GeneratorSpec,
     GroupPrior,
+    ObservationSpec,
     RegressionSpec,
     Term,
     default_driver_pool,
@@ -781,6 +783,117 @@ def test_to_long(engine):
     )
     with pytest.raises(ValueError, match="distinct"):
         batch.to_long(id_col="y")
+
+
+def _wide(batch, **kwargs):
+    df = batch.to_wide(**kwargs)
+    return df if isinstance(df, pd.DataFrame) else df.to_pandas()
+
+
+def test_to_wide(engine):
+    batch = GroupPrior(length=(16, 32), freq="D").sample(8, seed=0)
+    pdf = _wide(batch, engine=engine)
+    n_cov = max(len(g.covariate_indices) for g in batch)
+    covs = [f"exog_{k}" for k in range(n_cov)]
+    assert list(pdf.columns) == ["group_id", "unique_id", "ds", "y", *covs]
+    assert len(pdf) == sum(len(g.target_indices) * g.length for g in batch)
+    for g in batch:
+        rows = pdf[pdf["unique_id"] == f"{g.group_id}_{g.target_index}"]
+        np.testing.assert_array_equal(rows["y"].to_numpy(), g.values[g.target_index])
+        np.testing.assert_array_equal(rows["ds"].to_numpy(), g.timestamps)
+        for k, col in enumerate(covs):
+            got = rows[col].to_numpy()
+            if k < len(g.covariate_indices):
+                np.testing.assert_array_equal(got, g.values[g.covariate_indices[k]])
+            else:
+                assert np.isnan(got).all()
+    # Groups differ in covariate count, so some slots are NaN padding
+    assert len({len(g.covariate_indices) for g in batch}) > 1
+
+
+def test_to_wide_gives_one_series_per_target():
+    batch = GroupPrior(mechanism=CoupledSpec(), length=(24, 24)).sample(3, seed=1)
+    pdf = _wide(batch)
+    assert "exog_0" not in pdf.columns  # every channel is a target
+    assert pdf["unique_id"].nunique() == sum(len(g.roles) for g in batch)
+    assert len(pdf) == sum(g.values.size for g in batch)
+
+
+@pytest.mark.parametrize("h", [1, 7, 40])
+def test_to_wide_past_policies(h):
+    batch = GroupPrior(length=(32, 32), freq="h").sample(12, seed=2)
+    keep, drop, lagged = _wide(batch), _wide(batch, past="drop"), _wide(batch, past=h)
+    seen = set()
+    for g in batch:
+        sel = keep["unique_id"] == f"{g.group_id}_{g.target_index}"
+        for k, c in enumerate(g.covariate_indices):
+            col, raw = f"exog_{k}", g.values[c]
+            seen.add(g.roles[c])
+            np.testing.assert_array_equal(keep.loc[sel, col].to_numpy(), raw)
+            if g.roles[c] == "future":
+                np.testing.assert_array_equal(drop.loc[sel, col].to_numpy(), raw)
+                np.testing.assert_array_equal(lagged.loc[sel, col].to_numpy(), raw)
+                continue
+            assert np.isnan(drop.loc[sel, col].to_numpy()).all()
+            got = lagged.loc[sel, col].to_numpy()
+            assert np.isnan(got[: min(h, g.length)]).all()
+            np.testing.assert_array_equal(got[h:], raw[: max(g.length - h, 0)])
+    assert seen == {"future", "past"}
+
+
+def test_to_wide_is_causal(monkeypatch):
+    """A change in the latent series at step `cut` leaves every wide row before
+    it untouched, and past-only covariates lagged by h until `cut + h`."""
+    mechanism = RegressionSpec(
+        target_pool=[GeneratorSpec(generator=_Bump, positive=True)],
+        driver_pool=[GeneratorSpec(generator=_Bump)],
+        p_null=0.0,
+        p_multiplicative=0.0,
+    )
+    prior = GroupPrior(mechanism=mechanism, length=(200, 200), freq="D", burn_in=96)
+    cut, h = 120, 5
+    monkeypatch.setattr(_Bump, "bump_at", None)
+    plain = prior.sample(4, seed=3)
+    monkeypatch.setattr(_Bump, "bump_at", 96 + cut)
+    bumped = prior.sample(4, seed=3)
+    a, b = _wide(plain, past=h), _wide(bumped, past=h)
+    step = a.groupby("unique_id").cumcount().to_numpy()
+    before = step < cut
+    pd.testing.assert_frame_equal(a[before], b[before])
+    for g in plain:
+        sel = (a["unique_id"] == f"{g.group_id}_{g.target_index}").to_numpy()
+        for k, c in enumerate(g.covariate_indices):
+            if g.roles[c] == "past":
+                col = f"exog_{k}"
+                window = sel & (step < cut + h)
+                np.testing.assert_array_equal(
+                    a.loc[window, col].to_numpy(), b.loc[window, col].to_numpy()
+                )
+    assert not a.equals(b)
+
+
+def test_to_wide_validates_and_handles_empty_batches():
+    prior = GroupPrior(length=(16, 16))
+    batch = prior.sample(2, seed=0)
+    for bad in ("lag", 0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="past"):
+            batch.to_wide(past=bad)
+    with pytest.raises(ValueError, match="distinct"):
+        batch.to_wide(covariate_prefix="", target_col="0")
+    observed = batch.observe(ObservationSpec(p_drop_all=1.0, slots=16), seed=0)
+    pdf = _wide(observed)
+    assert pdf.filter(like="exog_").isna().all().all()
+    empty = prior.sample(0, seed=0).to_wide()
+    assert len(empty) == 0
+    assert list(empty.columns) == ["group_id", "unique_id", "ds", "y"]
+    assert empty["ds"].dtype.kind == "M"
+    integer = GroupPrior(freq=7, length=(16, 16))
+    full, empty = (
+        integer.sample(2, seed=0).to_wide(),
+        integer.sample(0, seed=0).to_wide(),
+    )
+    assert empty["ds"].dtype == full["ds"].dtype
+    assert empty["group_id"].dtype == full["group_id"].dtype
 
 
 def test_integer_freq_and_empty_batches_share_dtypes():

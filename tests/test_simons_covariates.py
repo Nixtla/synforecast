@@ -399,28 +399,58 @@ def _plan(structure_group, mech, root):
 
 
 class TestStructure:
-    def test_leadlag_roots(self) -> None:
-        group = np.r_[np.zeros(4, int), np.ones(3, int), [2]]
-        recipes = {0: {"couplings": ["mixing", "leadlag"], "leadlag": [{"src": 0, "dst": 2}, {"src": 1, "dst": 3}]},
-                   1: {"couplings": ["mixing"], "mixing": {}}, 2: None}  # fmt: skip
-        s = sc.structure_from_recipes(group, recipes)
-        assert s["mech"].tolist() == [2, 2, 2, 2, 1, 1, 1, 0]
-        assert s["root"].tolist() == [
-            True,
-            True,
-            False,
-            False,
-            False,
-            False,
-            False,
-            False,
-        ]
-        chain = sc.structure_from_recipes(
-            np.zeros(4, int),
-            {0: {"leadlag": [{"src": 0, "dst": 1}, {"src": 1, "dst": 2}]}},
+    def test_leadlag_roots_from_coupled_recipes(self) -> None:
+        prior = GroupPrior(
+            mechanism=CoupledSpec(couplings=("leadlag",), n_channels=(3, 6)),
+            length=(64, 64),
         )
-        assert chain["root"].tolist() == [True, False, False, False]
+        batch = prior.sample(12, seed=3)
+        group = np.concatenate(
+            [np.full(len(g.roles), g.group_id) for g in batch] + [[99]]
+        )
+        recipes = {g.group_id: g.recipe for g in batch}
+        s = sc.structure_from_recipes(group, recipes)
         assert (s["group"] == group).all()
+        assert s["mech"][-1] == roles.MECH["identity"]
+        offset = 0
+        for g in batch:
+            n = len(g.roles)
+            pairs = g.recipe["coupling"]["leadlag"]
+            # Independent oracle: an emitted slot is a root when its latent
+            # channel is its own lead-lag root and some pair reads from it.
+            sources = {p["src"] for p in pairs}
+            expected = np.zeros(n, bool)
+            for latent, c in enumerate(g.recipe["channels"]):
+                if c["leadlag_root"] == latent and latent in sources:
+                    expected[c["channel"]] = True
+            assert expected.any()
+            assert (s["mech"][offset : offset + n] == roles.MECH["lag"]).all()
+            assert s["root"][offset : offset + n].tolist() == expected.tolist()
+            offset += n
+        # The channel order is shuffled, so latent and emitted indices differ.
+        assert any(
+            c["channel"] != i for g in batch for i, c in enumerate(g.recipe["channels"])
+        )
+
+    def test_mixing_only_and_missing_recipes_are_mix(self) -> None:
+        prior = GroupPrior(
+            mechanism=CoupledSpec(couplings=("mixing",), n_channels=(3, 3)),
+            length=(64, 64),
+        )
+        g = prior.sample(1, seed=1)[0]
+        group = np.r_[np.zeros(3, int), np.ones(2, int)]
+        s = sc.structure_from_recipes(group, {0: g.recipe, 1: None})
+        assert s["mech"].tolist() == [roles.MECH["mix"]] * 5
+        assert not s["root"].any()
+
+    def test_slot_count_must_match_the_recipe(self) -> None:
+        prior = GroupPrior(
+            mechanism=CoupledSpec(couplings=("leadlag",), n_channels=(4, 4)),
+            length=(64, 64),
+        )
+        g = prior.sample(1, seed=1)[0]
+        with pytest.raises(ValueError, match="slots"):
+            sc.structure_from_recipes(np.zeros(3, int), {0: g.recipe})
 
     def test_role_meta_from_roles(self) -> None:
         meta = roles.role_meta_from_roles(("target", "future", "past"), 512, 448)

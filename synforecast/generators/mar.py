@@ -10,8 +10,6 @@ from synforecast._lib import augmentation as _rs_augmentation
 from synforecast._numeric import MAX_ABS, MIN_STD
 from synforecast.base import BaseGenerator
 
-_MAX_ABS = MAX_ABS
-_MIN_STD = MIN_STD
 _MAX_RETRIES = 8
 _MAX_MIXTURE_CHECK_ORDER = 32
 _SUPPORTED_FEATURES = {
@@ -434,10 +432,10 @@ class MARGenerator(BaseGenerator):
             values = self._simulate(length, params)
             if not np.all(np.isfinite(values)):
                 continue
-            if np.abs(values).max() >= _MAX_ABS:
+            if np.abs(values).max() >= MAX_ABS:
                 continue
             std = float(values.std()) if length > 1 else 1.0
-            if length > 1 and std <= _MIN_STD:
+            if length > 1 and std <= MIN_STD:
                 continue
             if self.standardize and length > 1:
                 values = (values - values.mean()) / std

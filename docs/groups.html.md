@@ -47,6 +47,7 @@ description: Grouped targets and covariates with known structure: regression pri
       members:
         - to_padded
         - to_long
+        - to_wide
         - shuffle_covariates
         - observe
         - diagnostics

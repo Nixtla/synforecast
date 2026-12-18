@@ -1098,7 +1098,8 @@ class GroupBatch:
         Columns are ``group_col``, ``id_col`` (``"{group}_{channel}"``),
         ``time_col``, ``target_col`` and ``role_col``. Ground truth stays in the
         recipes. Serialization consumes no random draws. For training, prefer
-        :meth:`to_padded`, which avoids per-row strings.
+        :meth:`to_padded`, which avoids per-row strings; for covariate-aware
+        forecasters that take exogenous columns, use :meth:`to_wide`.
         """
         names = [group_col, id_col, time_col, target_col, role_col]
         if len(set(names)) != len(names):
@@ -1123,6 +1124,87 @@ class GroupBatch:
             role_col: np.concatenate(roles) if roles else np.empty(0, str),
         }
         return nw.DataFrame.from_dict(result, backend=engine).to_native()
+
+    def to_wide(
+        self,
+        engine: Literal["pandas", "polars", "cudf", "modin", "pyarrow"] = "pandas",
+        id_col: str = "unique_id",
+        time_col: str = "ds",
+        target_col: str = "y",
+        group_col: str = "group_id",
+        covariate_prefix: str = "exog_",
+        past: Literal["keep", "drop"] | int = "keep",
+    ) -> Any:
+        """Wide format for covariate-aware forecasters: one row per target
+        channel and time step, covariates as columns.
+
+        Covariate ``k`` of a group (its k-th covariate in channel order, the
+        slot :class:`ObservationSpec` uses) is column
+        ``f"{covariate_prefix}{k}"``; groups with fewer covariates have NaN
+        there. A group with several targets gives one series per target
+        (``id_col`` ``"{group}_{channel}"``, as in :meth:`to_long`), each
+        carrying all of the group's covariates; other targets are not added as
+        covariates.
+
+        ``past`` sets what happens to past-only covariates, which tools that
+        take future exogenous values assume known through the horizon:
+        ``"keep"`` emits them unchanged, ``"drop"`` blanks them to NaN (the
+        column stays, so slots stay aligned across groups and with
+        :class:`ObservationSpec`), and an int ``h >= 1`` lags them ``h`` steps
+        (the first ``h`` steps NaN) so they are known ``h`` steps ahead.
+        Future-known covariates are never changed.
+        """
+        if not (
+            past in ("keep", "drop")
+            or (isinstance(past, int) and not isinstance(past, bool) and past >= 1)
+        ):
+            raise ValueError("past must be 'keep', 'drop' or a positive int")
+        n_cov = max((len(g.covariate_indices) for g in self.groups), default=0)
+        cov_cols = [f"{covariate_prefix}{k}" for k in range(n_cov)]
+        names = [group_col, id_col, time_col, target_col, *cov_cols]
+        if len(set(names)) != len(names):
+            raise ValueError("column names must be distinct")
+        group_ids, ids, times, targets = [], [], [], []
+        covs: list[list[np.ndarray]] = [[] for _ in cov_cols]
+        for group in self.groups:
+            length = group.length
+            channels = [
+                self._wide_covariate(group, c, past) for c in group.covariate_indices
+            ]
+            for t in group.target_indices:
+                group_ids.append(np.full(length, group.group_id, np.int64))
+                ids.append(np.full(length, f"{group.group_id}_{t}"))
+                times.append(group.timestamps)
+                targets.append(np.asarray(group.values[t], dtype=np.float64))
+                for k in range(n_cov):
+                    covs[k].append(
+                        channels[k] if k < len(channels) else np.full(length, np.nan)
+                    )
+        result = {
+            group_col: np.concatenate(group_ids)
+            if group_ids
+            else np.empty(0, np.int64),
+            id_col: np.concatenate(ids) if ids else np.empty(0, str),
+            time_col: np.concatenate(times) if times else np.empty(0, self.time_dtype),
+            target_col: np.concatenate(targets) if targets else np.empty(0),
+        }
+        for name, parts in zip(cov_cols, covs, strict=True):
+            result[name] = np.concatenate(parts)
+        return nw.DataFrame.from_dict(result, backend=engine).to_native()
+
+    @staticmethod
+    def _wide_covariate(
+        group: Group, channel: int, past: Literal["keep", "drop"] | int
+    ) -> np.ndarray:
+        """Covariate ``channel`` of ``group`` under the ``past`` policy of
+        :meth:`to_wide`."""
+        values = np.asarray(group.values[channel], dtype=np.float64)
+        if group.roles[channel] != "past" or past == "keep":
+            return values
+        out = np.full(group.length, np.nan)
+        if past != "drop" and past < group.length:
+            out[past:] = values[: group.length - past]
+        return out
 
     def observe(self, spec: ObservationSpec, seed: int) -> GroupBatch:
         """Every group under its own observation plan (:meth:`Group.observe`);
@@ -1752,7 +1834,7 @@ class GroupPrior(BaseModel):
         seed: int,
         start_group: int = 0,
         *,
-        n_jobs: int = -1,
+        n_jobs: int = 1,
         recipes: bool = True,
         components: bool = False,
     ) -> GroupBatch:
@@ -1762,9 +1844,9 @@ class GroupPrior(BaseModel):
             n_groups (int): Number of groups.
             seed (int): Base seed.
             start_group (int): First group ID (default: 0).
-            n_jobs (int): Native worker threads; -1 uses all cores, 1 is
-                single-threaded (use 1 inside data-loader worker processes).
-                Results do not depend on it (default: -1).
+            n_jobs (int): Native worker threads; 1 is single-threaded, as
+                data-loader and distributed workers need, and -1 uses all
+                cores. Results do not depend on it (default: 1).
             recipes (bool): Build full recipes. With False, recipes hold only
                 what :meth:`replay` needs, which is faster (default: True).
             components (bool): Attach the target's base and applied effect to
