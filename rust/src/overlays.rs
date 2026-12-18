@@ -264,7 +264,12 @@ pub fn apply_overlays(
         .anomaly_indices;
     }
     if let Some(halt) = &plan.halt {
-        add_halt(values, halt, raw);
+        // Labels inside the steady state would point at a held constant.
+        if let Some((start, end)) = add_halt(values, halt, raw, &indices.anomalies) {
+            let outside = |&t: &i64| t < start as i64 || t >= end as i64;
+            indices.anomalies.retain(outside);
+            indices.changepoints.retain(outside);
+        }
     }
     if let Some(obs) = &plan.observation {
         add_observation(values, obs, raw);
@@ -627,11 +632,19 @@ fn add_waveform(values: &mut [f64], plan: &WaveformPlan, raw: [u64; 3], base_sca
 // ---------------------------------------------------------------------------
 
 /// Replace the signal from a random step on (for `duration` steps, or to the end) with a steady state; missing values stay missing.
-fn add_halt(values: &mut [f64], plan: &HaltPlan, raw: [u64; 3]) {
+///
+/// Returns the span `[start, end)` it wrote, or None when it left the series unchanged. The `level` state sizes
+/// the series' range without the `anomalies` locations, so a spike or dip does not move the off level.
+fn add_halt(
+    values: &mut [f64],
+    plan: &HaltPlan,
+    raw: [u64; 3],
+    anomalies: &[i64],
+) -> Option<(usize, usize)> {
     let n = values.len();
     let finite: Vec<bool> = values.iter().map(|v| v.is_finite()).collect();
     if finite.iter().filter(|&&f| f).count() < 2 {
-        return;
+        return None;
     }
     let mut rng = SfRng::new(derive_seed(raw, STAGE_HALT, 0));
     let position = if plan.start_high > plan.start_low {
@@ -644,15 +657,29 @@ fn add_halt(values: &mut [f64], plan: &HaltPlan, raw: [u64; 3]) {
     let held = match plan.state {
         HaltState::Freeze => match (0..start).rev().find(|&t| finite[t]) {
             Some(t) => values[t],
-            None => return,
+            None => return None,
         },
         HaltState::Level => {
-            let (low, high) = values
-                .iter()
-                .filter(|v| v.is_finite())
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
-                    (lo.min(v), hi.max(v))
-                });
+            let mut anomalous = vec![false; n];
+            for &t in anomalies {
+                if let Some(a) = usize::try_from(t).ok().and_then(|t| anomalous.get_mut(t)) {
+                    *a = true;
+                }
+            }
+            let range = |skip: &[bool]| {
+                values
+                    .iter()
+                    .zip(skip)
+                    .filter(|(v, &s)| v.is_finite() && !s)
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (&v, _)| {
+                        (lo.min(v), hi.max(v))
+                    })
+            };
+            let (mut low, mut high) = range(&anomalous);
+            if low > high {
+                // Every finite value is an anomaly location: use them all.
+                (low, high) = range(&vec![false; n]);
+            }
             low + plan.level * (high - low)
         }
         HaltState::Calm => {
@@ -662,7 +689,7 @@ fn add_halt(values: &mut [f64], plan: &HaltPlan, raw: [u64; 3]) {
                 .filter(|v| v.is_finite())
                 .collect();
             if recent.is_empty() {
-                return;
+                return None;
             }
             recent.iter().sum::<f64>() / recent.len() as f64
         }
@@ -683,6 +710,7 @@ fn add_halt(values: &mut [f64], plan: &HaltPlan, raw: [u64; 3]) {
             };
         }
     }
+    Some((start, end))
 }
 
 // ---------------------------------------------------------------------------
@@ -812,7 +840,7 @@ mod tests {
     fn test_halt_freeze_holds_the_last_reading_to_the_end() {
         let mut values: Vec<f64> = (0..200).map(|t| (t as f64 * 0.3).sin()).collect();
         let before = values.clone();
-        add_halt(&mut values, &halt(HaltState::Freeze, None), [1, 2, 3]);
+        add_halt(&mut values, &halt(HaltState::Freeze, None), [1, 2, 3], &[]);
         assert_eq!(values[..100], before[..100]);
         assert!(values[100..].iter().all(|&v| v == before[99]));
     }
@@ -825,6 +853,7 @@ mod tests {
             &mut values,
             &halt(HaltState::Freeze, Some(usize::MAX)),
             [1, 2, 3],
+            &[],
         );
         assert!(values[100..].iter().all(|&v| v == before[99]));
     }
@@ -833,7 +862,12 @@ mod tests {
     fn test_halt_with_duration_resumes_the_signal() {
         let mut values: Vec<f64> = (0..200).map(|t| (t as f64 * 0.3).sin()).collect();
         let before = values.clone();
-        add_halt(&mut values, &halt(HaltState::Level, Some(40)), [1, 2, 3]);
+        add_halt(
+            &mut values,
+            &halt(HaltState::Level, Some(40)),
+            [1, 2, 3],
+            &[],
+        );
         let (low, high) = before
             .iter()
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
@@ -851,7 +885,7 @@ mod tests {
         values[150] = f64::NAN;
         let mut plan = halt(HaltState::Calm, None);
         plan.noise = 0.01;
-        add_halt(&mut values, &plan, [1, 2, 3]);
+        add_halt(&mut values, &plan, [1, 2, 3], &[]);
         assert!(values[150].is_nan());
         let mean = (90..100).map(|t| t as f64).sum::<f64>() / 10.0;
         let tail: Vec<f64> = values[100..]
@@ -861,6 +895,64 @@ mod tests {
             .collect();
         assert!(tail.iter().all(|v| (v - mean).abs() < 5.0));
         assert!(tail.iter().any(|&v| v != mean));
+    }
+
+    #[test]
+    fn test_halt_level_ignores_anomaly_locations() {
+        let base: Vec<f64> = (0..200).map(|t| (t as f64 * 0.3).sin()).collect();
+        let mut spiked = base.clone();
+        spiked[20] = 50.0;
+        let (mut a, mut b) = (base.clone(), spiked);
+        let plan = halt(HaltState::Level, None);
+        add_halt(&mut a, &plan, [1, 2, 3], &[]);
+        add_halt(&mut b, &plan, [1, 2, 3], &[20]);
+        assert_eq!(a[100..], b[100..]);
+    }
+
+    #[test]
+    fn test_halt_drops_labels_inside_its_span() {
+        let base: Vec<f64> = (0..400).map(|t| (t as f64 * 0.05).sin() * 3.0).collect();
+        let stages = |halt_plan: Option<HaltPlan>| OverlayPlan {
+            changepoints: Some(ChangepointPlan {
+                count: 2,
+                kind: "level".to_string(),
+                locations: vec![0.25, 0.6],
+                level_changes: vec![],
+                trend_changes: vec![],
+                variance_changes: vec![],
+                relative: false,
+            }),
+            anomalies: Some(AnomalyPlan {
+                types: vec!["spike".to_string()],
+                fraction: 0.05,
+                spike_magnitude: 4.0,
+                dip_magnitude: -4.0,
+                level_shift_magnitude: 2.0,
+                level_shift_duration: 5,
+                relative: false,
+            }),
+            halt: halt_plan,
+            ..Default::default()
+        };
+        let (mut a, mut b) = (base.clone(), base);
+        let plain = apply_overlays(&mut a, &stages(None), [7, 8, 9], [7, 8, 9]);
+        let halted = apply_overlays(
+            &mut b,
+            &stages(Some(halt(HaltState::Freeze, Some(100)))),
+            [7, 8, 9],
+            [7, 8, 9],
+        );
+        // The halt covers [200, 300): labels there go, the rest stay in order.
+        let outside = |v: &[i64]| -> Vec<i64> {
+            v.iter()
+                .copied()
+                .filter(|&t| !(200..300).contains(&t))
+                .collect()
+        };
+        assert!(plain.anomalies.iter().any(|t| (200..300).contains(t)));
+        assert_eq!(halted.anomalies, outside(&plain.anomalies));
+        assert_eq!(halted.changepoints, outside(&plain.changepoints));
+        assert_eq!(halted.changepoints, vec![100]);
     }
 
     #[test]

@@ -42,9 +42,11 @@
   at a random position (`start` range) and a steady state replaces it, either
   to the end of the series or for `duration` steps. States: `freeze` (the last
   reading repeats), `level` (a constant at a fraction of the series' range)
-  and `calm` (the recent mean plus small noise). Missing values stay missing.
-  Observation effects after it are sized on the whole series, so they can
-  change before the stop as well.
+  and `calm` (the recent mean plus small noise). Missing values stay missing,
+  and anomaly and changepoint labels inside the steady state are dropped;
+  `level` sizes the series' range without the anomaly locations. Observation
+  effects after it are sized on the whole series, so they can change before
+  the stop as well.
 - `halt_overlays(rng)`: a documented halt prior, applied to a share of
   `pretraining_pool` entries by `halt_rate` from its own `(overlay_seed,
   index)` stream, on top of any other drawn stages; pools at rate 0 are

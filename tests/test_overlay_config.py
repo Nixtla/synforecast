@@ -512,6 +512,88 @@ def test_halt_does_not_move_earlier_observation_draws() -> None:
         np.testing.assert_array_equal(a[:360], b[:360])
 
 
+_SPIKES = Anomalies(types=["spike"], fraction=0.03, spike_magnitude=50.0)
+_LEVEL_CHANGES = Changepoints(count=2, locations=[0.25, 0.6])
+
+
+@pytest.mark.parametrize("cls", [RandomWalkGenerator, _ThreadedWalk])
+def test_halt_drops_labels_inside_the_steady_state(cls: type) -> None:
+    base = {
+        "min_length": 400,
+        "max_length": 400,
+        "freq": "h",
+        "seed": 3,
+        "exogenous": _FLAGS,
+    }
+    stages = OverlayConfig(changepoints=_LEVEL_CHANGES, anomalies=_SPIKES)
+    halt = Halt(state="freeze", start=(0.5, 0.5), duration=100)
+    plain = cls(**base, overlays=stages).generate(3, n_jobs=1)
+    halted = cls(**base, overlays=stages.model_copy(update={"halt": halt})).generate(
+        3, n_jobs=1
+    )
+    step = plain.groupby("unique_id").cumcount()
+    inside = (step >= 200) & (step < 300)
+    for flag in ("anomaly_flag", "changepoint_flag"):
+        assert plain.loc[inside, flag].any()
+        assert not halted.loc[inside, flag].any()
+        pd.testing.assert_series_equal(
+            plain.loc[~inside, flag], halted.loc[~inside, flag]
+        )
+
+
+def test_halt_level_ignores_spikes() -> None:
+    base = {
+        "min_length": 400,
+        "max_length": 400,
+        "freq": "h",
+        "seed": 3,
+        "exogenous": _FLAGS,
+    }
+    halt = Halt(state="level", start=(0.5, 0.5), level=0.5)
+    plain = RandomWalkGenerator(**base, overlays=OverlayConfig(anomalies=_SPIKES))
+    halted = RandomWalkGenerator(
+        **base, overlays=OverlayConfig(anomalies=_SPIKES, halt=halt)
+    )
+    a, b = plain.generate(3, n_jobs=1), halted.generate(3, n_jobs=1)
+    for (_, x), (_, y) in zip(
+        a.groupby("unique_id"), b.groupby("unique_id"), strict=True
+    ):
+        assert x["anomaly_flag"].any()
+        calm = x.loc[x["anomaly_flag"] == 0, "y"]
+        held = calm.min() + 0.5 * (calm.max() - calm.min())
+        np.testing.assert_allclose(y["y"].to_numpy()[200:], held, rtol=0, atol=1e-9)
+
+
+def test_halt_prior_level_mixture() -> None:
+    levels = np.array(
+        [halt_overlays(np.random.default_rng([8, i])).level for i in range(4000)]
+    )
+    assert levels.min() >= 0 and levels.max() <= 1
+    # Near the floor with probability 0.7, else uniform on [0, 1]: P(level <= 0.2) = 0.7 + 0.3 * 0.2.
+    assert np.mean(levels <= 0.2) == pytest.approx(0.76, abs=0.03)
+    # Above 0.2 only the uniform branch remains, so the upper values are flat.
+    upper = levels[levels > 0.2]
+    assert np.mean(upper > 0.6) == pytest.approx(0.5, abs=0.06)
+
+
+def test_pool_at_halt_rate_zero_draws_byte_identically() -> None:
+    kwargs = {
+        "min_length": 96,
+        "max_length": 96,
+        "freq": "h",
+        "seed": 2,
+        "overlay_seed": 5,
+        "calendar_rate": 0.5,
+        "include_extended": True,
+    }
+    plain = pretraining_pool(**kwargs)
+    zero = pretraining_pool(**kwargs, halt_rate=0.0)
+    for a, b in zip(plain, zero, strict=True):
+        assert a.model_dump() == b.model_dump()
+        for x, y in zip(_values(a, 2), _values(b, 2), strict=True):
+            assert x.tobytes() == y.tobytes()
+
+
 def test_halt_prior_components() -> None:
     draws = [halt_overlays(np.random.default_rng([6, i])) for i in range(3000)]
     states = pd.Series([d.state for d in draws]).value_counts(normalize=True)

@@ -108,7 +108,8 @@ class Halt(_Spec):
     Args:
         state: 'freeze' repeats the last reading before the stop; 'level'
             holds a constant ``level`` of the way from the series' minimum (0)
-            to its maximum (1); 'calm' holds the mean of the ``window`` steps
+            to its maximum (1), both taken without the anomaly locations so a
+            spike or dip does not move the level; 'calm' holds the mean of the ``window`` steps
             before the stop, plus normal noise of ``noise`` standard
             deviations.
         start: Range of the relative stop position, drawn uniformly per series.
@@ -119,7 +120,9 @@ class Halt(_Spec):
             entering this stage.
         window: Steps before the stop whose mean 'calm' holds.
 
-    Missing values stay missing. The halt draws from its own seed stream, but
+    Missing values stay missing. Anomaly and changepoint labels inside the
+    steady state are dropped, so ``anomaly_flags`` and the changepoint flags
+    never mark a held step. The halt draws from its own seed stream, but
     the observation stage that follows sizes its floor, cap and grid on the
     whole series, so a halt can change observation effects before it too.
     """

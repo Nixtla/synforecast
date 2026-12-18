@@ -444,8 +444,16 @@ def halt_overlays(rng: np.random.Generator) -> Halt:
     )
 
 
+_MAX_STEPS_PER_DAY = 10_000  # CalendarCycle.bins limit, so a day fits one levels cycle
+
+
 def _steps_per_day(freq: str | int) -> int | None:
-    """Whole steps per day of a fixed sub-daily frequency ('h', '30min', ...); None otherwise."""
+    """Whole steps per day of a fixed sub-daily frequency ('h', '30min', ...); None otherwise.
+
+    Frequencies that do not divide a day ('7min', '5h') and those with more than 10,000 steps per day ('s',
+    '5s'; the bin limit of a levels cycle) give None, so the peak-calendar and step-cycle priors skip them
+    as they skip daily and coarser entries.
+    """
     if isinstance(freq, int):
         return None
     try:
@@ -453,7 +461,9 @@ def _steps_per_day(freq: str | int) -> int | None:
     except (TypeError, ValueError):
         return None
     n = pd.Timedelta(days=1) / step
-    return int(n) if n >= 2 and float(n).is_integer() else None
+    if not float(n).is_integer() or not 2 <= n <= _MAX_STEPS_PER_DAY:
+        return None
+    return int(n)
 
 
 def _bump_profile(
@@ -485,6 +495,11 @@ def _bump_profile(
     return sign * shape.reshape(n, fine).mean(1)
 
 
+_PEAK_JITTER = (
+    0.1  # per-series noise of peaked levels, as a share of the profile's peak deviation
+)
+
+
 def peak_calendar_overlays(
     rng: np.random.Generator, calendar: Calendar, steps_per_day: int
 ) -> Calendar:
@@ -498,6 +513,10 @@ def peak_calendar_overlays(
     (half of these draws) or a single midday bump. The new time-of-day cycle takes the old one's position,
     so the weekly cycle keeps its own random stream.
 
+    Peak positions, widths and heights are drawn once per entry, so the series of an entry share their rush
+    hours. Each series adds its own normal noise to every bin, of standard deviation 0.1 of the profile's
+    peak deviation from its mean (the cycle's ``jitter``), so the series do not share an identical day.
+
     Args:
         rng: Random stream that determines the profile.
         calendar: The calendar drawn by :func:`calendar_overlays`.
@@ -509,6 +528,7 @@ def peak_calendar_overlays(
     if steps_per_day < 2:
         raise ValueError(f"steps_per_day must be >= 2, got {steps_per_day}")
     day = _bump_profile(rng, steps_per_day)
+    jitter = _PEAK_JITTER * float(np.abs(day - day.mean()).max())
     if rng.random() < 0.3 and 7 * steps_per_day <= 10_000:
         if rng.random() < 0.5:
             weekend = day * float(rng.uniform(0.0, 0.4))
@@ -517,13 +537,21 @@ def peak_calendar_overlays(
         values = np.concatenate([np.tile(day, 5), np.tile(weekend, 2)])
         cycles = [
             CalendarCycle(
-                phase="week", profile="levels", bins=values.size, values=values.tolist()
+                phase="week",
+                profile="levels",
+                bins=values.size,
+                values=values.tolist(),
+                jitter=jitter,
             )
         ]
     else:
         cycles = [
             CalendarCycle(
-                phase="day", profile="levels", bins=steps_per_day, values=day.tolist()
+                phase="day",
+                profile="levels",
+                bins=steps_per_day,
+                values=day.tolist(),
+                jitter=jitter,
             )
             if c.phase == "day"
             else c
@@ -579,6 +607,7 @@ def step_cycle_overlays(
 def _build(
     specs: list[_Spec],
     members: Iterable[int] | None,
+    *,
     overlay_seed: int | None = None,
     calendar_rate: float = 0.0,
     observability_rate: float = 0.0,
@@ -1373,15 +1402,15 @@ def pretraining_pool(
     return _build(
         interpretable + meta + seasonal + extended,
         members,
-        overlay_seed,
-        calendar_rate,
-        observability_rate,
-        min(720, max(12, min_length // 3)),
-        halt_rate,
-        peak_calendar_rate,
-        step_cycle_rate,
-        _steps_per_day(freq),
-        min_length,
+        overlay_seed=overlay_seed,
+        calendar_rate=calendar_rate,
+        observability_rate=observability_rate,
+        max_period=min(720, max(12, min_length // 3)),
+        halt_rate=halt_rate,
+        peak_calendar_rate=peak_calendar_rate,
+        step_cycle_rate=step_cycle_rate,
+        steps_per_day=_steps_per_day(freq),
+        length=min_length,
     )
 
 

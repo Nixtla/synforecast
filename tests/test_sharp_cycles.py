@@ -55,7 +55,10 @@ def _day_draws(n: int, count: int = 60) -> list[Calendar]:
 def test_steps_per_day_covers_fixed_subdaily_frequencies_only() -> None:
     assert {f: _steps_per_day(f) for f in SUBDAILY} == SUBDAILY
     assert _steps_per_day("min") == 1440
+    assert _steps_per_day("10s") == 8640
     assert [_steps_per_day(f) for f in ("D", "W", "MS", "QS", 7)] == [None] * 5
+    # Days that are not a whole number of steps, and days of more than 10,000 bins.
+    assert [_steps_per_day(f) for f in ("7min", "5h", "s", "5s")] == [None] * 4
 
 
 @pytest.mark.parametrize(("freq", "n"), SUBDAILY.items())
@@ -66,9 +69,8 @@ def test_peak_profile_renders_its_template_exactly(
     sharp, widths = [], []
     for cal in _day_draws(n):
         template = np.asarray(cal.cycles[0].values)
-        y = _render(
-            cal.model_copy(update={"cycles": [cal.cycles[0]]}), freq, 6 * n, start
-        )
+        exact = cal.cycles[0].model_copy(update={"jitter": 0.0})
+        y = _render(cal.model_copy(update={"cycles": [exact]}), freq, 6 * n, start)
         offset = int(
             round(
                 (np.datetime64(start) - np.datetime64(start[:10]))
@@ -82,6 +84,32 @@ def test_peak_profile_renders_its_template_exactly(
         widths.append(int((a >= a.max() / 2).sum()))
     assert np.median(sharp) >= 2.5
     assert min(widths) >= 2
+
+
+def test_peaked_series_of_one_entry_share_peaks_but_not_an_identical_day() -> None:
+    for cal in _day_draws(48, count=20):
+        day = cal.cycles[0]
+        template = np.asarray(day.values)
+        assert day.jitter == pytest.approx(
+            0.1 * np.abs(template - template.mean()).max()
+        )
+        gen = RandomWalkGenerator(
+            min_length=48 * 7,
+            max_length=48 * 7,
+            freq="30min",
+            seed=0,
+            start_datetime="2000-01-03",
+            overlays=OverlayConfig(
+                base_weight=0.0,
+                calendar=cal.model_copy(update={"cycles": [day]}),
+            ),
+        )
+        profiles = [
+            np.asarray(v).reshape(7, 48).mean(0)
+            for v in gen.generate_values(2, n_jobs=1)
+        ]
+        assert not np.allclose(profiles[0], profiles[1])
+        assert all(np.corrcoef(p, template)[0, 1] > 0.9 for p in profiles)
 
 
 def test_peak_calendar_keeps_mode_amplitude_and_weekly_cycle() -> None:
@@ -170,6 +198,13 @@ def test_new_priors_leave_daily_and_coarser_entries_unchanged(freq: str) -> None
         np.testing.assert_array_equal(
             a.generate_values(1, n_jobs=1)[0], b.generate_values(1, n_jobs=1)[0]
         )
+
+
+@pytest.mark.parametrize("freq", ["s", "5s"])
+def test_new_priors_skip_frequencies_above_the_bin_limit(freq: str) -> None:
+    plain = _pool(freq)
+    with_priors = _pool(freq, peak_calendar_rate=1.0, step_cycle_rate=1.0)
+    assert [g.model_dump() for g in plain] == [g.model_dump() for g in with_priors]
 
 
 def test_new_priors_change_only_the_entries_they_draw_for() -> None:
