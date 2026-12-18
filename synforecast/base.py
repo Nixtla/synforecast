@@ -33,9 +33,10 @@ from .overlays import (
     LEGACY_DEFAULTS,
     OverlayConfig,
     absorb_legacy_kwargs,
-    cycle_phase,
+    apply_plan,
     cycle_supported,
     legacy_value,
+    plan_dict,
 )
 
 # Match Rayon's own default: all logical cores.
@@ -489,83 +490,13 @@ class BaseGenerator(BaseModel, ABC):
 
     def _overlay_plan_dict(self, length: int) -> dict | None:
         """Overlay plan for the native executor covering series up to ``length`` steps, or None with every stage off."""
-        config = self.overlays
-        if not config.active:
-            return None
-        plan: dict[str, Any] = {"base_weight": config.base_weight}
-        cp = config.changepoints
-        # Zero breaks draw nothing, as before.
-        if cp is not None and cp.count > 0:
-            plan["changepoints"] = {
-                "count": cp.count,
-                "kind": cp.kind,
-                "locations": cp.locations or [],
-                "level_changes": cp.level_changes or [],
-                "trend_changes": cp.trend_changes or [],
-                "variance_changes": cp.variance_changes or [],
-                "relative": cp.scale == "relative",
-            }
-        an = config.anomalies
-        if an is not None:
-            plan["anomalies"] = {
-                "types": list(an.types),
-                "fraction": an.fraction,
-                "spike_magnitude": an.spike_magnitude,
-                "dip_magnitude": an.dip_magnitude,
-                "level_shift_magnitude": an.level_shift_magnitude,
-                "level_shift_duration": an.level_shift_duration,
-                "relative": an.scale == "relative",
-            }
-        miss = config.missing
-        if miss is not None:
-            plan["missing"] = {
-                "pattern": miss.pattern,
-                "rate": miss.rate,
-                "block_size": miss.block_size,
-                "seasonal_period": miss.seasonal_period,
-            }
-        calendar = config.calendar
-        if calendar is not None:
-            cycles = [
-                cycle
-                for cycle in calendar.cycles
-                if cycle_supported(cycle, self.freq, self.start_datetime)
-            ]
-            if cycles:
-                timestamps = (
-                    None
-                    if all(cycle.phase == "step" for cycle in cycles)
-                    else self._timestamps(length)
-                )
-                plan["calendar"] = {
-                    "cycles": [
-                        {
-                            "profile": cycle.profile,
-                            "harmonics": cycle.harmonics,
-                            "bins": cycle.n_bins,
-                            "values": cycle.values,
-                            "jitter": cycle.jitter,
-                            "weight": cycle.weight,
-                            "phase": cycle_phase(cycle, timestamps, length),
-                        }
-                        for cycle in cycles
-                    ],
-                    "mode": calendar.mode,
-                    "amplitude": calendar.amplitude,
-                    "swing": calendar.swing,
-                    "relative": calendar.scale == "relative",
-                    "fallback_additive": calendar.fallback == "additive",
-                }
-        wave = config.waveform
-        if wave is not None:
-            plan["waveform"] = {
-                **wave.model_dump(exclude={"scale", "fallback"}),
-                "relative": wave.scale == "relative",
-                "fallback_additive": wave.fallback == "additive",
-            }
-        if config.observation is not None:
-            plan["observation"] = config.observation.model_dump()
-        return plan
+        return plan_dict(
+            self.overlays,
+            self.freq,
+            self.start_datetime,
+            lambda: self._timestamps(length),
+            length,
+        )
 
     def _overlay_plan(self, length: int) -> Any:
         """Parsed native overlay plan for series up to ``length`` steps, or None with every stage off."""
@@ -601,17 +532,16 @@ class BaseGenerator(BaseModel, ABC):
             plan = self._overlay_plan(len(values))
         if plan is None:
             return values, None, None, None
-        raw = tuple(int(s) for s in pi_seeds)
-        legacy = tuple(int(np.random.default_rng(s).integers(0, 2**63)) for s in raw)
-        values, cp_idx, anom_idx, miss_idx = _rs_ov.apply_overlays(
-            np.asarray(values, dtype=np.float64), plan, raw, legacy
-        )
+        a, b, c = (int(s) for s in pi_seeds)
+        values, idx = apply_plan(values, plan, (a, b, c))
         flags = self.exogenous
         return (
             values,
-            cp_idx if flags is not None and flags.changepoint_flags else None,
-            anom_idx if flags is not None and flags.anomaly_flags else None,
-            miss_idx if flags is not None and flags.missing_flags else None,
+            idx["changepoints"]
+            if flags is not None and flags.changepoint_flags
+            else None,
+            idx["anomalies"] if flags is not None and flags.anomaly_flags else None,
+            idx["missing"] if flags is not None and flags.missing_flags else None,
         )
 
     def _build_dataframe(
