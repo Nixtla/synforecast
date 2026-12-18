@@ -655,10 +655,10 @@ fn add_halt(
     let start = ((position * n as f64).floor() as usize).clamp(1, n - 1);
     let end = plan.duration.map_or(n, |d| start.saturating_add(d).min(n));
     let held = match plan.state {
-        HaltState::Freeze => match (0..start).rev().find(|&t| finite[t]) {
-            Some(t) => values[t],
-            None => return None,
-        },
+        HaltState::Freeze => {
+            let t = (0..start).rev().find(|&t| finite[t])?;
+            values[t]
+        }
         HaltState::Level => {
             let mut anomalous = vec![false; n];
             for &t in anomalies {
