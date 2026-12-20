@@ -25,7 +25,14 @@ from synforecast import (
     VARXTruth,
 )
 from synforecast.generators import SARIMAGenerator
-from synforecast.overlays import Changepoints, OverlayConfig, apply_plan, native_plan
+from synforecast.overlays import (
+    Changepoints,
+    Halt,
+    OverlayConfig,
+    apply_plan,
+    native_plan,
+    plan_dict,
+)
 from tests._group_reference import digest, reference_priors, same
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -372,6 +379,36 @@ def test_apply_plan_places_the_same_events_on_every_series():
     assert (
         native_plan(OverlayConfig(), "D", pd.Timestamp("2000-01-01"), None, 100) is None
     )
+
+
+def test_native_plan_matches_the_generator_plan_for_every_stage():
+    """native_plan and BaseGenerator share one plan builder, so a stage such as
+    Halt reaches group overlays and replay exactly as it reaches generators."""
+    config = OverlayConfig(
+        changepoints=Changepoints(count=1, kind="level"),
+        halt=Halt(state="freeze", start=(0.4, 0.4)),
+    )
+    gen = SARIMAGenerator(
+        **dict.fromkeys(("p", "d", "q", "P", "D", "Q"), 0),
+        min_length=100,
+        max_length=100,
+        freq="D",
+        seed=0,
+        overlays=config,
+    )
+    assert gen._overlay_plan_dict(100) == plan_dict(
+        config, "D", gen.start_datetime, None, 100
+    )
+    raw = np.random.default_rng(1).normal(size=100)
+    seeds = (11, 12, 13)
+    via_generator = gen._apply_pattern_injection(raw, seeds)[0]
+    via_group = apply_plan(
+        raw,
+        native_plan(config, "D", pd.Timestamp(gen.start_datetime), None, 100),
+        seeds,
+    )[0]
+    np.testing.assert_array_equal(via_generator, via_group)
+    assert np.all(via_group[40:] == via_group[40])  # the halt holds to the end
 
 
 def test_overlay_validation():
