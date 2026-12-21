@@ -489,8 +489,11 @@ def _bump_profile(
     fine = 16
     u = (np.arange(n * fine) + 0.5) / (n * fine)
     shape = sum(
-        h * np.exp(kap * (np.cos(2 * np.pi * (u - c)) - 1.0))
-        for h, kap, c in zip(heights, kappa, centers, strict=True)
+        (
+            h * np.exp(kap * (np.cos(2 * np.pi * (u - c)) - 1.0))
+            for h, kap, c in zip(heights, kappa, centers, strict=True)
+        ),
+        start=np.zeros_like(u),
     )
     return sign * shape.reshape(n, fine).mean(1)
 
