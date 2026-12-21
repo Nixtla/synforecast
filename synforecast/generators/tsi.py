@@ -3,6 +3,7 @@
 import numpy as np
 from pydantic import Field, model_validator
 
+from synforecast._numeric import MAX_ABS, MIN_STD
 from synforecast.base import BaseGenerator
 
 # Ordered tuples: default pool order must be stable across processes
@@ -17,8 +18,6 @@ _TREND_TYPES = (
 )
 _IRREGULAR_TYPES = ("gaussian", "ar1", "garch_like", "student_t", "laplace")
 
-_MAX_ABS = 1e8
-_MIN_STD = 1e-8
 _MAX_RETRIES = 8
 
 
@@ -449,9 +448,9 @@ class TSIGenerator(BaseGenerator):
             values = self._compose(length)
             if not np.all(np.isfinite(values)):
                 continue
-            if np.abs(values).max() >= _MAX_ABS:
+            if np.abs(values).max() >= MAX_ABS:
                 continue
-            if length > 1 and values.std() <= _MIN_STD:
+            if length > 1 and values.std() <= MIN_STD:
                 continue
             return values
         # Retry budget exhausted (pathological ranges): fall back to noise
