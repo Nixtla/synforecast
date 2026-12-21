@@ -1,39 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-21
 
 ### Added
-
-- `synforecast.simons_covariates` (opt-in, needs scipy): a port of the
-  Simons TSFM recipe's synthetic covariate curriculum. Five effect families
-  (`generic`, `classical`, `energy`, `retail`, `lagged`; `families.make_task`),
-  synthetic covariate effects on base windows (`synthetic_window`, the
-  stage-3/4 covariate pass), 32-slot effect rows (`effect_row`,
-  `EffectRowStream`), covariate roles, end blocks and future cuts on coupled
-  groups (`RolePlanner`, with `structure_from_recipes` for `CoupledSpec`
-  lead-lag recipes and `role_meta_from_roles` for `GroupPrior` roles) and the per-stage curriculum (`CovariateCurriculum.from_simons_stage`).
-  The numpy random stream is consumed as in the reference, so the same seed and
-  base windows give bitwise-equal outputs. Nothing is imported by default;
-  existing draws are unchanged.
-
-- Group overlays and observation plans (`synforecast.groups`).
-  `GroupPrior(overlays=GroupOverlaySpec(...))` draws, per group, shared
-  events (one changepoint and anomaly schedule from the
-  `pretraining_overlays` distribution, at the same locations on every
-  selected channel, sized on each channel and scaled by a per-channel factor
-  of random sign) and local overlays per channel (`pretraining_overlays`
-  changepoints, anomalies and missing values; `observability_overlays`;
-  `calendar_overlays`, each at its own rate and stream). Shared events apply
-  to the emitted channels or, with `apply_to='drivers'`, to the latent
-  series before composition so the target inherits them through its edges.
-  Recipes record every configuration, seed, factor and event index, and
-  `replay()` rebuilds them; `overlays=None` draws bitwise as before, with
-  the same recipes and fingerprints. `ObservationSpec` with `Group.observe()`
-  and `GroupBatch.observe()` makes covariates unavailable (all, or per slot)
-  or block-missing from a plan keyed by `(seed, group_id)`, never touching
-  targets; applied after `shuffle_covariates()`, a control keeps its
-  receiver's plan. `overlays.native_plan()` and `overlays.apply_plan()` run
-  an `OverlayConfig` on series no generator drew.
 
 - `GroupPrior` (`synforecast.groups`): grouped forecasting tasks of aligned
   target and covariate channels with known structure. `RegressionSpec`
@@ -92,12 +61,44 @@
   - Groups may hold several targets: `Group.target_indices`, and
     `shuffle_covariates()` keeps every target.
 
+- Group overlays and observation plans (`synforecast.groups`).
+  `GroupPrior(overlays=GroupOverlaySpec(...))` draws, per group, shared
+  events (one changepoint and anomaly schedule from the
+  `pretraining_overlays` distribution, at the same locations on every
+  selected channel, sized on each channel and scaled by a per-channel factor
+  of random sign) and local overlays per channel (`pretraining_overlays`
+  changepoints, anomalies and missing values; `observability_overlays`;
+  `calendar_overlays`, each at its own rate and stream). Shared events apply
+  to the emitted channels or, with `apply_to='drivers'`, to the latent
+  series before composition so the target inherits them through its edges.
+  Recipes record every configuration, seed, factor and event index, and
+  `replay()` rebuilds them; `overlays=None` draws bitwise as before, with
+  the same recipes and fingerprints. `ObservationSpec` with `Group.observe()`
+  and `GroupBatch.observe()` makes covariates unavailable (all, or per slot)
+  or block-missing from a plan keyed by `(seed, group_id)`, never touching
+  targets; applied after `shuffle_covariates()`, a control keeps its
+  receiver's plan. `overlays.native_plan()` and `overlays.apply_plan()` run
+  an `OverlayConfig` on series no generator drew.
+
+- `synforecast.simons_covariates` (opt-in, needs scipy): a port of the
+  Simons TSFM recipe's synthetic covariate curriculum. Five effect families
+  (`generic`, `classical`, `energy`, `retail`, `lagged`; `families.make_task`),
+  synthetic covariate effects on base windows (`synthetic_window`, the
+  stage-3/4 covariate pass), 32-slot effect rows (`effect_row`,
+  `EffectRowStream`), covariate roles, end blocks and future cuts on coupled
+  groups (`RolePlanner`, with `structure_from_recipes` for `CoupledSpec`
+  lead-lag recipes and `role_meta_from_roles` for `GroupPrior` roles) and
+  the per-stage curriculum (`CovariateCurriculum.from_simons_stage`).
+  The numpy random stream is consumed as in the reference, so the same seed and
+  base windows give bitwise-equal outputs. Nothing is imported by default;
+  existing draws are unchanged.
+
 - `overlays=OverlayConfig(...)` on every generator: one optional spec per
   stage (`Calendar`, `Waveform`, `Changepoints`, `Anomalies`, `Observation`,
   `Missing`, plus `base_weight`), all exported from `synforecast`. Stages run
   in a fixed order (base weight, calendar, waveform, changepoints, anomalies,
-  observation, missing) inside one native executor on every generation path:
-  the Rust batch kernels (in parallel), the per-series path, `SynSet`, and
+  halt, observation, missing) inside one native executor on every generation
+  path: the Rust batch kernels (in parallel), the per-series path, `SynSet`, and
   generators with their own generation scheme. Each stage draws from its own
   stream of the series' seeds, so switching one on never moves another and
   no stage advances the generator's own random stream.
@@ -250,7 +251,8 @@
 
 - **Breaking:** `Multivariatizer`, including `apply_overlays` and
   `last_recipe`. Use `GroupPrior(mechanism=CoupledSpec(...))`; recipes come
-  back with every group. Overlays are not applied inside groups yet.
+  back with every group, and `overlays=GroupOverlaySpec(...)` replaces
+  `apply_overlays=True`.
 - Python 3.10 support (end of life 2026-10-31). synforecast now requires
   Python 3.11 or newer.
 

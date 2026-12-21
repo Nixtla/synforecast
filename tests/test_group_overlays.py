@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 from pydantic import ValidationError
 
+import synforecast
 from synforecast import (
     CoupledSpec,
     FixedRegressionSpec,
@@ -91,7 +92,10 @@ def _same(a, b):
     sys.platform != "linux" or platform.machine() != "x86_64",
     reason="the fixture summarizes draws made on linux x86_64",
 )
-def test_no_overlays_draws_as_3b33546e():
+def test_no_overlays_draws_as_3b33546e(monkeypatch):
+    # Fingerprints (and the recipes that carry them) hash the package version;
+    # the fixture was recorded under 0.2.0, so pin it to compare them exactly.
+    monkeypatch.setattr(synforecast, "__version__", "0.2.0")
     reference = json.loads((FIXTURES / "group_draws_3b33546e.json").read_text())
     for name, prior in reference_priors().items():
         assert same(digest(prior), reference[name]), name
