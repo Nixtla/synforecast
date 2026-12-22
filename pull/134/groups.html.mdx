@@ -101,7 +101,7 @@ Name | Type | Description | Default
 `start_group` | <code>[int](#int)</code> | First group ID (default: 0). | <code>0</code>
 `n_jobs` | <code>[int](#int)</code> | Native worker threads; 1 is single-threaded, as data-loader and distributed workers need, and -1 uses all cores. Results do not depend on it (default: 1). | <code>1</code>
 `recipes` | <code>[bool](#bool)</code> | Build full recipes. With False, recipes hold only what :meth:`replay` needs, which is faster (default: True). | <code>True</code>
-`components` | <code>[bool](#bool)</code> | Attach the target's base and applied effect to regression groups (default: False). | <code>False</code>
+`components` | <code>[bool](#bool)</code> | Attach the target's base and applied effect to regression groups. A non-negative target is their additive or multiplicative composition floored at zero, before any rule or count (default: False). | <code>False</code>
 
 #### `GroupPrior.sample_onto`
 
@@ -1425,9 +1425,9 @@ Name | Type | Description | Default
 ---- | ---- | ----------- | -------
 `generator` | <code>[type](#type)[[BaseGenerator](#synforecast.base.BaseGenerator)]</code> | Generator class. | *required*
 `params` | <code>[dict](#dict)[[str](#str), [Any](#typing.Any)]</code> | Constructor keyword arguments, JSON serializable, other than ``min_length``, ``max_length``, ``freq``, ``seed``, ``engine``, ``exogenous`` and ``overlays`` (default: none). | *required*
-`positive` | <code>[bool](#bool)</code> | The generator's output is non-negative. Regression targets may then compose multiplicatively, and coupled channels are coupled in log space with their own zeros kept (default: False). | *required*
+`positive` | <code>[bool](#bool)</code> | The generator's output is non-negative, and so is every channel made from it: whatever an additive effect, noise, the error of an issued forecast or an overlay takes below zero becomes zero. Regression targets may then compose multiplicatively, and coupled channels are coupled in log space with their own zeros kept (default: False). | *required*
 `scale` | <code>[str](#str)</code> | How a covariate of :class:`RegressionSpec` enters its terms. ``'window'`` standardizes it on the calibration window. Sparse covariates have no usable window statistics, so ``'unit'`` takes the values as they are (event flags) and ``'relative'`` takes relative deviations from the calibration-window mean, 20% being one unit (prices). One unit of these has the effect one standard deviation of a calibrated effect has; they get linear or saturating edges (default: 'window'). | *required*
-`sign` | <code>[int](#int) \| None</code> | Sign of the coefficient of a covariate of :class:`RegressionSpec`, 1 or -1, e.g. -1 for a price; None draws it (default: None). | *required*
+`sign` | <code>[int](#int) \| None</code> | Sign of the coefficient of a covariate of :class:`RegressionSpec`, 1 or -1, e.g. -1 for a price; None draws it. It fixes the covariate's own effect, not that of an interaction it takes part in, which can outweigh it: set ``p_interaction=0`` for a response that never changes direction (default: None). | *required*
 
 <details class="example" open markdown="1">
 <summary>Example</summary>
