@@ -11,7 +11,12 @@ mechanism decides how the channels relate:
 - :class:`CoupledSpec`: related channels from one base generator, coupled by
   mixing and lead-lag;
 - :class:`VARXSpec`: a linear VAR panel of targets driven by regressors, with
-  an oracle forecast (:class:`VARXTruth`).
+  an oracle forecast (:class:`VARXTruth`);
+- :class:`EnergySpec`: load, solar, wind or price driven by latent weather,
+  with weather forecasts as covariates.
+
+A prior with a ``horizon`` gives every group a forecast origin, which
+covariates that are themselves forecasts and future cuts are relative to.
 
 The ground truth of every group is returned with it as a versioned recipe.
 
@@ -25,9 +30,12 @@ The idea of teaching a forecasting model to use covariates from synthetic
 regression problems follows TabPFN (Hollmann et al., 2025,
 https://doi.org/10.1038/s41586-024-08328-6) and the synthetic covariate data
 of Chronos-2 (Ansari et al., 2025, https://arxiv.org/abs/2510.15821). The
+range of covariate mechanisms (events with rebounds and anticipation, prices,
+closures, capacities, issued forecasts, weather-driven energy) was informed by
+the Simons TSFM recipe (https://github.com/Abel-ai-lab/Simons). The
 term sampler, the edge functions, the calibration of the effect strength and
 the role assignment are SynForecast's own design rather than a reproduction of
-either reference.
+any reference.
 """
 
 from __future__ import annotations
@@ -35,10 +43,10 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Any, Literal, get_args
+from typing import Any, ClassVar, Literal, NamedTuple, get_args
 
 import narwhals.stable.v2 as nw
 import numpy as np
@@ -50,9 +58,20 @@ from pydantic import (
     PrivateAttr,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
+from synforecast._energy import (
+    LoadResponse,
+    PriceResponse,
+    SiteCalendar,
+    SolarResponse,
+    Weather,
+    WindResponse,
+    draw_site,
+)
+from synforecast._energy import unit_ar1 as _unit_ar1
 from synforecast._lib import groups as _rs_groups
 from synforecast._numeric import (
     MAX_ABS,
@@ -64,7 +83,7 @@ from synforecast._numeric import (
 )
 from synforecast.base import _GEN_TYPE_MAP, BaseGenerator
 
-RECIPE_VERSION = 2
+RECIPE_VERSION = 3
 
 EdgeKind = Literal[
     "linear",
@@ -74,19 +93,49 @@ EdgeKind = Literal[
     "abs_sqrt",
     "threshold",
     "hinge",
+    "vshape",
+    "difference",
 ]
 InteractionKind = Literal["product", "gate"]
+RuleKind = Literal["switch", "capacity"]
 Role = Literal["future", "past"]
+DriverScale = Literal["window", "unit", "relative"]
+EnergyTarget = Literal["load", "solar", "wind", "price"]
 
-_EDGE_KINDS: tuple[str, ...] = get_args(EdgeKind)
+_EDGE_KINDS: tuple[EdgeKind, ...] = (
+    "linear",
+    "saturating",
+    "quadratic",
+    "signed_sqrt",
+    "abs_sqrt",
+    "threshold",
+    "hinge",
+)
 _INTERACTION_KINDS: tuple[str, ...] = get_args(InteractionKind)
-_KIND_CODES = {k: i for i, k in enumerate(_EDGE_KINDS + _INTERACTION_KINDS)}
+_RULE_KINDS: tuple[str, ...] = get_args(RuleKind)
+# Codes of rust/src/groups.rs, in the order of its KIND_* constants
+_KIND_CODES = {
+    k: i
+    for i, k in enumerate(
+        (*_EDGE_KINDS, *_INTERACTION_KINDS, "vshape", "difference", *_RULE_KINDS)
+    )
+}
+_SCALE_CODES = {k: i for i, k in enumerate(get_args(DriverScale))}
+# Edges that vanish at rest: the only ones sampled for unit and relative drivers
+_REST_KINDS = frozenset({"linear", "saturating"})
 # Kinds that read ``Term.param``: softness (saturating) or threshold
-_PARAM_KINDS = frozenset({"saturating", "threshold", "hinge", "gate"})
+_PARAM_KINDS = frozenset({"saturating", "threshold", "hinge", "vshape", "gate"})
 _RESERVED_PARAMS = frozenset(
     {"min_length", "max_length", "freq", "seed", "engine", "exogenous", "overlays"}
 )
-_CALIBRATIONS = ("calibrated", "null", "nominal_effect", "nominal_base", "fixed")
+_CALIBRATIONS = (
+    "calibrated",
+    "null",
+    "nominal_effect",
+    "nominal_base",
+    "fixed",
+    "unit",
+)
 _COMPOSITIONS = ("additive", "multiplicative")
 # Softness range of saturating edges, log-uniform, on the standardized scale
 _SOFTNESS_RANGE = (0.5, 4.0)
@@ -98,6 +147,22 @@ _COEF_RANGE = (0.5, 1.0)
 _P_LAG_ZERO = 0.5
 _P_LAG_SHORT = 0.35
 _SHORT_LAG = 8
+# AR(1) range of the errors of issued forecasts, and of the growth of their
+# variance over the horizon
+_ISSUE_PHI = (0.0, 0.97)
+_ISSUE_GROWTH = (0.0, 4.0)
+# Probability and ranges of a miscalibrated issued forecast: gain and offset
+_P_ISSUE_BIAS = 0.3
+_ISSUE_GAIN = (0.8, 1.2)
+_ISSUE_OFFSET = 0.3
+# Decay of the rebound after an effect
+_REBOUND_DECAY = (0.5, 0.95)
+# Largest expected count, and range of the shape of over-dispersed counts
+_MAX_COUNT = 1e7
+# Smallest mean of a count target on the calibration window, relative to the
+# mean of its base.
+_MIN_COUNT_SHARE = 0.1
+_COUNT_SHAPE = (1.0, 50.0)
 # Template length used to resolve a generator's native parameters
 _TEMPLATE_LENGTH = 64
 # Errors a single draw may raise; they trigger a redraw instead of aborting
@@ -105,6 +170,8 @@ _DRAW_ERRORS = (ValueError, ArithmeticError, np.linalg.LinAlgError)
 # Stream tags: group overlays draw from (seed, group_id, attempt, _OVERLAY_STREAM, ...), observation plans from (seed, group_id, _OBSERVATION_STREAM)
 _OVERLAY_STREAM = 0x6F76
 _OBSERVATION_STREAM = 29
+# Sub-stream of an observation plan's future cuts, separate so other draws stay
+_CUT_STREAM = 1
 # Sub-streams of one channel's local overlays, as pretraining_pool's (overlay_seed, index[, stream])
 _LOCAL_CALENDAR, _LOCAL_OBSERVABILITY, _LOCAL_SEEDS = 1, 2, 3
 
@@ -126,7 +193,36 @@ def _jsonable(value: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
-class GeneratorSpec(BaseModel):
+def _plain(value: Any) -> Any:
+    """``value`` with specs replaced by their JSON content, for comparison."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+class _Spec(BaseModel):
+    """Base of the specs: options in ``_optional`` are left out of dumps (and
+    so of recipes and fingerprints) while they are at their default, so a
+    prior that does not use an option is described as if it did not exist."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    _optional: ClassVar[frozenset[str]] = frozenset()
+
+    @model_serializer(mode="wrap")
+    def _drop_unused(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        fields = type(self).model_fields
+        for name in self._optional:
+            default = fields[name].get_default(call_default_factory=True)
+            if _plain(getattr(self, name)) == _plain(default):
+                data.pop(name, None)
+        return data
+
+
+class GeneratorSpec(_Spec):
     """A generator class plus explicit parameters, built fresh for every draw.
 
     The prior draws every series with its own seed. Generators whose native
@@ -148,10 +244,27 @@ class GeneratorSpec(BaseModel):
             serializable, other than ``min_length``, ``max_length``, ``freq``,
             ``seed``, ``engine``, ``exogenous`` and ``overlays`` (default:
             none).
-        positive (bool): The generator's output is non-negative. Regression
-            targets may then compose multiplicatively, and coupled channels
-            are coupled in log space with their own zeros kept
-            (default: False).
+        positive (bool): The generator's output is non-negative, and so is
+            every channel made from it: whatever an additive effect, noise,
+            the error of an issued forecast or an overlay takes below zero
+            becomes zero. Regression targets may then compose
+            multiplicatively, and coupled channels are coupled in log space
+            with their own zeros kept (default: False).
+        scale (str): How a covariate of :class:`RegressionSpec` enters its
+            terms. ``'window'`` standardizes it on the calibration window.
+            Sparse covariates have no usable window statistics, so
+            ``'unit'`` takes the values as they are (event flags) and
+            ``'relative'`` takes relative deviations from the
+            calibration-window mean, 20% being one unit (prices). One unit of
+            these has the effect one standard deviation of a calibrated
+            effect has; they get linear or saturating edges
+            (default: 'window').
+        sign (int | None): Sign of the coefficient of a covariate of
+            :class:`RegressionSpec`, 1 or -1, e.g. -1 for a price; None draws
+            it. It fixes the covariate's own effect, not that of an
+            interaction it takes part in, which can outweigh it: set
+            ``p_interaction=0`` for a response that never changes direction
+            (default: None).
 
     Example:
         >>> from synforecast.generators import SARIMAGenerator
@@ -162,9 +275,13 @@ class GeneratorSpec(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
 
+    _optional: ClassVar[frozenset[str]] = frozenset({"scale", "sign"})
+
     generator: type[BaseGenerator]
     params: dict[str, Any] = Field(default_factory=dict)
     positive: bool = False
+    scale: DriverScale = "window"
+    sign: Literal[-1, 1] | None = None
 
     _params_json: str = PrivateAttr(default="{}")
     _key: str = PrivateAttr(default="")
@@ -233,16 +350,31 @@ class GeneratorSpec(BaseModel):
         return dict(self.description)
 
 
-class Term(BaseModel):
-    """One additive term of the covariate effect.
+class Term(_Spec):
+    """One term of a regression: an additive effect, or a rule on the target.
 
     Main edges apply ``coef * f(x[t - lag])`` to one driver ``x``; ``param`` is
     the softness ``s`` of ``saturating`` (``s * tanh(x / s)``, default 1) or
-    the threshold ``tau`` of ``threshold`` (``1[x > tau]``) and ``hinge``
-    (``max(x - tau, 0)``), default 0. Interactions combine two drivers:
+    the threshold ``tau`` of ``threshold`` (``1[x > tau]``), ``hinge``
+    (``max(x - tau, 0)``) and ``vshape`` (``|x - tau|``), default 0;
+    ``difference`` is ``x[t] - x[t - 1]``. Interactions combine two drivers:
     ``product`` is ``coef * x[t - lag] * w[t - partner_lag]`` and ``gate`` is
     ``coef * x[t - lag] * 1[w[t - partner_lag] > tau]``. Lags read the
-    burn-in, holding the first value before the start.
+    burn-in, holding the first value before the start. A ``lead`` makes the
+    target anticipate the driver, ``x[t + lead]``.
+
+    ``adstock`` spreads a term over time with a geometric distributed lag of
+    unit gain; with ``period`` the response oscillates around its new level
+    with that period, damped by the same decay.
+
+    Rules act on the target after the effect and any target AR feedback, in
+    term order: ``switch`` closes the target while ``x > 0``, keeping the
+    share ``coef`` of its distance to the rest level (0 for non-negative
+    targets, else the calibration-window minimum), and ``capacity`` caps it at
+    ``coef * x``. Under :class:`RegressionSpec` both sides of a capacity are
+    relative to their calibration-window means. The recipe's ``reference`` is
+    the rest level, or the target units per driver unit, in the units of the
+    emitted target.
 
     Scale: under :class:`RegressionSpec`, terms act on drivers standardized
     with calibration-window statistics and ``coef`` is a relative weight
@@ -252,26 +384,36 @@ class Term(BaseModel):
     ``driver_scale``.
 
     Args:
-        kind (str): Edge or interaction kind.
+        kind (str): Edge, interaction or rule kind.
         driver (int): Index of the driver, in the mechanism's driver order.
-        coef (float): Coefficient.
+        coef (float): Coefficient; for rules the kept share or the capacity
+            per driver unit, non-negative.
         lag (int): Lag of the driver in time steps (default: 0).
         param (float | None): Softness or threshold, only for kinds that use
             one.
         partner (int | None): Second driver, required for interactions.
         partner_lag (int): Lag of the second driver, only for interactions
             (default: 0).
+        lead (int): Steps by which the effect anticipates the driver, only
+            for edges and rules without a lag (default: 0).
+        adstock (float | None): Decay of the distributed lag, in [0, 1)
+            (default: None).
+        period (float | None): Oscillation period in steps, at least 2; needs
+            ``adstock`` (default: None).
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    _optional: ClassVar[frozenset[str]] = frozenset({"lead", "adstock", "period"})
 
-    kind: EdgeKind | InteractionKind
+    kind: EdgeKind | InteractionKind | RuleKind
     driver: int = Field(ge=0)
     coef: float
     lag: int = Field(default=0, ge=0)
     param: float | None = None
     partner: int | None = Field(default=None, ge=0)
     partner_lag: int = Field(default=0, ge=0)
+    lead: int = Field(default=0, ge=0)
+    adstock: float | None = Field(default=None, ge=0.0, lt=1.0)
+    period: float | None = Field(default=None, ge=2.0)
 
     @model_validator(mode="after")
     def _check(self) -> Term:
@@ -284,12 +426,24 @@ class Term(BaseModel):
             raise ValueError(f"{self.kind} takes no param")
         if self.kind == "saturating" and self.param is not None and self.param <= 0:
             raise ValueError("saturating softness must be positive")
+        if self.lead and (interaction or self.lag):
+            raise ValueError("lead applies only to edges and rules without a lag")
+        if self.period is not None and self.adstock is None:
+            raise ValueError("period needs adstock, the decay of the oscillation")
+        if self.kind in _RULE_KINDS:
+            if self.adstock is not None:
+                raise ValueError(f"{self.kind} takes no adstock")
+            if self.coef < 0 or (self.kind == "switch" and self.coef > 1):
+                raise ValueError(
+                    "a switch keeps a share in [0, 1]; a capacity is non-negative"
+                )
         return self
 
     @property
     def max_lag(self) -> int:
         """Largest lag the term reads."""
-        return max(self.lag, self.partner_lag)
+        extra = 1 if self.kind == "difference" else 0
+        return max(self.lag + extra, self.partner_lag)
 
     def drivers(self) -> tuple[int, ...]:
         """Indices of the drivers the term reads."""
@@ -338,6 +492,146 @@ def default_target_pool() -> list[GeneratorSpec]:
     ]
 
 
+def event_driver_pool(period: int = 24) -> list[GeneratorSpec]:
+    """Covariates that people set or schedule: events, setpoints, prices and
+    schedules. Add it to :func:`default_driver_pool` for a broad mix.
+
+    Args:
+        period (int): Steps of the shortest calendar cycle, which recurring
+            events and schedules follow (default: 24, for hourly data).
+    """
+    from synforecast import generators as g
+
+    if period < 2:
+        raise ValueError("period must be at least 2")
+    recurring = {"period": period, "duration": (1.0, max(1.0, period / 4))}
+    return [
+        GeneratorSpec(generator=g.EventGenerator, positive=True, scale="unit"),
+        GeneratorSpec(
+            generator=g.EventGenerator,
+            params={"depth": (0.2, 1.0)},
+            positive=True,
+            scale="unit",
+        ),
+        GeneratorSpec(
+            generator=g.EventGenerator, params=recurring, positive=True, scale="unit"
+        ),
+        # Levels have unit std by construction, whatever the window shows
+        GeneratorSpec(generator=g.StepGenerator, scale="unit"),
+        GeneratorSpec(
+            generator=g.StepGenerator, params={"ramp": (2, 32)}, scale="unit"
+        ),
+        GeneratorSpec(
+            generator=g.StepGenerator,
+            params={"levels": "binary", "hold": (2.0, 200.0)},
+            positive=True,
+            scale="unit",
+        ),
+        GeneratorSpec(generator=g.PriceGenerator, positive=True, scale="relative"),
+        GeneratorSpec(
+            generator=g.ScheduleGenerator,
+            params={"period": period, "peak": (4, 12)},
+            positive=True,
+        ),
+    ]
+
+
+def retail_regression(period: int = 7, **overrides: Any) -> RegressionSpec:
+    """Sales driven by price and promotions, as a :class:`RegressionSpec`.
+
+    Non-negative demand responds multiplicatively to a price (a higher price
+    that lasts always lowers it, also net of a rebound), promotion flags of varying depth and recurring
+    events, without interactions between them. Effects may anticipate a known
+    event and rebound after it, closures stop sales, and most targets are
+    observed as counts.
+
+    Args:
+        period (int): Steps of the shortest calendar cycle (default: 7, for
+            daily data).
+        **overrides: :class:`RegressionSpec` fields to replace.
+    """
+    from synforecast import generators as g
+
+    if period < 2:
+        raise ValueError("period must be at least 2")
+    fields: dict[str, Any] = {
+        "target_pool": [
+            GeneratorSpec(generator=g.IntermittentDemandGenerator, positive=True),
+            GeneratorSpec(generator=g.PoissonProcessGenerator, positive=True),
+            GeneratorSpec(generator=g.DailyActiveUsersGenerator, positive=True),
+        ],
+        "driver_pool": [
+            GeneratorSpec(
+                generator=g.PriceGenerator, positive=True, scale="relative", sign=-1
+            ),
+            GeneratorSpec(
+                generator=g.EventGenerator,
+                params={"active_share": (0.05, 0.3), "duration": (1.0, 7.0)},
+                positive=True,
+                scale="unit",
+                sign=1,
+            ),
+            GeneratorSpec(
+                generator=g.EventGenerator,
+                params={"active_share": (0.05, 0.3), "depth": (0.2, 1.0)},
+                positive=True,
+                scale="unit",
+                sign=1,
+            ),
+            GeneratorSpec(
+                generator=g.EventGenerator,
+                params={"period": 4 * period, "duration": (1.0, 3.0)},
+                positive=True,
+                scale="unit",
+            ),
+        ],
+        "edge_kinds": ["linear", "saturating"],
+        "max_lag": 0,
+        "p_known_future": 0.9,
+        "p_multiplicative": 1.0,
+        "log_effect_std": (0.1, 0.7),
+        # A product with a price could turn its elasticity positive
+        "p_interaction": 0.0,
+        "p_lead": 0.15,
+        "max_lead": 3,
+        "p_rebound": 0.4,
+        "p_closure": 0.2,
+        "p_count": 0.7,
+    }
+    return RegressionSpec(**{**fields, **overrides})
+
+
+def default_closure_pool() -> list[GeneratorSpec]:
+    """Closure flags: rare events of one step to about a day of hourly data."""
+    from synforecast.generators import EventGenerator
+
+    params = {"active_share": (0.01, 0.08), "duration": (1.0, 24.0)}
+    return [
+        GeneratorSpec(
+            generator=EventGenerator, params=params, positive=True, scale="unit"
+        )
+    ]
+
+
+def default_capacity_pool() -> list[GeneratorSpec]:
+    """Capacities: positive levels that hold, then change."""
+    from synforecast.generators import StepGenerator
+
+    params = {"levels": "lognormal", "level_std": 0.3, "hold": (24.0, 200.0)}
+    return [GeneratorSpec(generator=StepGenerator, params=params, positive=True)]
+
+
+def default_modulator_pool() -> list[GeneratorSpec]:
+    """Hidden series behind time-varying coefficients: slow drifts and jumps."""
+    from synforecast.generators import OrnsteinUhlenbeckGenerator, StepGenerator
+
+    slow = {"theta": 0.02, "mu": 0.0, "sigma": 0.2, "dt": 1.0}
+    return [
+        GeneratorSpec(generator=OrnsteinUhlenbeckGenerator, params=slow),
+        GeneratorSpec(generator=StepGenerator, params={"hold": (50.0, 500.0)}),
+    ]
+
+
 def _check_range(
     name: str, value: tuple[float, float], low: float, high: float
 ) -> None:
@@ -346,7 +640,7 @@ def _check_range(
         raise ValueError(f"{name} must satisfy {low} <= low <= high <= {high}")
 
 
-class RegressionSpec(BaseModel):
+class RegressionSpec(_Spec):
     """Random structural regression of one target on sampled covariates.
 
     Per group: draw the covariate count, decide whether the group is null (no
@@ -358,6 +652,30 @@ class RegressionSpec(BaseModel):
     future with probability ``p_known_future`` and past-only otherwise,
     independently of whether it is informative. See :class:`GroupPrior` for
     the calibration of the effect strength.
+
+    Options, all off by default, widen the relations. They draw after
+    everything else, so switching one on leaves the other draws of a group in
+    place:
+
+    - **response shapes**: an effect that anticipates a known-future covariate
+      (``p_lead``), a damped oscillation (``p_oscillation``), an opposite
+      rebound that follows the effect (``p_rebound``), and a coefficient that
+      a hidden series moves over time (``p_modulation``);
+    - **informative covariates of another type**, which take the place of the
+      last informative covariates in this order: a closure flag that shuts the
+      target down (``p_closure``), a capacity that caps a non-negative target
+      (``p_capacity``), and a forecast of the target itself
+      (``p_target_forecast``);
+    - **observation**: known-future covariates that are forecasts rather than
+      the realized driver (``p_issued``), informative or not, and
+      non-negative targets observed as counts (``p_count``).
+
+    Issued forecasts carry autocorrelated errors with a relative standard
+    deviation drawn from ``forecast_error``, sometimes a wrong gain and
+    offset, and, when the prior has a ``horizon``, errors after the origin
+    that are fresh and grow with the lead time. A forecast of the target
+    carries information about its future on purpose: it teaches a model to use
+    such covariates.
 
     Args:
         target_pool (list[GeneratorSpec]): Target base dynamics (default:
@@ -373,7 +691,8 @@ class RegressionSpec(BaseModel):
             (default: 0.15).
         p_known_future (float): Probability that a covariate is known in the
             future (default: 0.5).
-        edge_kinds (list[str]): Main edge kinds (default: all).
+        edge_kinds (list[str]): Main edge kinds (default: all but
+            ``'vshape'`` and ``'difference'``).
         max_lag (int): Largest edge lag (default: 64).
         p_interaction (float): Probability of one product or gate interaction
             when at least two covariates are informative (default: 0.25).
@@ -398,9 +717,72 @@ class RegressionSpec(BaseModel):
         log_effect_std (tuple[float, float]): Range of the effect's standard
             deviation in log space under multiplicative composition, on the
             calibration window (default: (0.05, 0.7)).
+        p_lead (float): Per-edge probability that the target anticipates a
+            known-future covariate, instead of lagging it (default: 0).
+        max_lead (int): Largest lead in steps; at least 1 with ``p_lead``
+            (default: 0).
+        p_oscillation (float): Probability that a distributed lag oscillates
+            (default: 0).
+        oscillation_period (tuple[float, float]): Range of its period in
+            steps, log-uniform, at least 2 (default: (6, 48)).
+        p_rebound (float): Per-edge probability of a rebound (default: 0).
+        rebound (tuple[float, float]): Range of the rebound's size relative to
+            the effect (default: (0.1, 0.5)).
+        p_modulation (float): Per-edge probability of a time-varying
+            coefficient (default: 0).
+        modulation_depth (tuple[float, float]): Range of its relative
+            amplitude, in [0, 1] (default: (0.3, 1)).
+        modulator_pool (list[GeneratorSpec]): Hidden series that move
+            coefficients (default: :func:`default_modulator_pool`).
+        p_closure (float): Probability of a closure flag (default: 0).
+        closure_level (tuple[float, float]): Range of the share of the target
+            kept while closed, in [0, 1] (default: (0, 0.3)).
+        closure_pool (list[GeneratorSpec]): Closure flags, active when
+            positive (default: :func:`default_closure_pool`).
+        p_capacity (float): Probability of a capacity, for non-negative
+            targets (default: 0).
+        capacity_ratio (tuple[float, float]): Range of the mean capacity
+            relative to the mean target (default: (0.6, 1.6)).
+        capacity_pool (list[GeneratorSpec]): Non-negative capacities
+            (default: :func:`default_capacity_pool`).
+        p_target_forecast (float): Probability of a known-future forecast of
+            the target (default: 0).
+        p_issued (float): Probability that a known-future covariate with
+            ``scale='window'`` is a forecast of the driver (default: 0).
+        forecast_error (tuple[float, float]): Range of the error std of
+            issued forecasts relative to the forecast series, log-uniform
+            (default: (0.05, 1)).
+        p_count (float): Probability that a non-negative target is observed
+            as Poisson or negative-binomial counts (default: 0).
+        count_mean (tuple[float, float]): Range of the mean count on the
+            calibration window, log-uniform (default: (0.5, 50)). A group
+            whose effect leaves almost no demand there is redrawn.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    _optional: ClassVar[frozenset[str]] = frozenset(
+        {
+            "p_lead",
+            "max_lead",
+            "p_oscillation",
+            "oscillation_period",
+            "p_rebound",
+            "rebound",
+            "p_modulation",
+            "modulation_depth",
+            "modulator_pool",
+            "p_closure",
+            "closure_level",
+            "closure_pool",
+            "p_capacity",
+            "capacity_ratio",
+            "capacity_pool",
+            "p_target_forecast",
+            "p_issued",
+            "forecast_error",
+            "p_count",
+            "count_mean",
+        }
+    )
 
     kind: Literal["regression"] = "regression"
     target_pool: tuple[GeneratorSpec, ...] = Field(
@@ -425,6 +807,32 @@ class RegressionSpec(BaseModel):
     effect_share: tuple[float, float] = (0.1, 0.9)
     p_multiplicative: float = Field(default=0.3, ge=0.0, le=1.0)
     log_effect_std: tuple[float, float] = (0.05, 0.7)
+    p_lead: float = Field(default=0.0, ge=0.0, le=1.0)
+    max_lead: int = Field(default=0, ge=0)
+    p_oscillation: float = Field(default=0.0, ge=0.0, le=1.0)
+    oscillation_period: tuple[float, float] = (6.0, 48.0)
+    p_rebound: float = Field(default=0.0, ge=0.0, le=1.0)
+    rebound: tuple[float, float] = (0.1, 0.5)
+    p_modulation: float = Field(default=0.0, ge=0.0, le=1.0)
+    modulation_depth: tuple[float, float] = (0.3, 1.0)
+    modulator_pool: tuple[GeneratorSpec, ...] = Field(
+        default_factory=lambda: tuple(default_modulator_pool())
+    )
+    p_closure: float = Field(default=0.0, ge=0.0, le=1.0)
+    closure_level: tuple[float, float] = (0.0, 0.3)
+    closure_pool: tuple[GeneratorSpec, ...] = Field(
+        default_factory=lambda: tuple(default_closure_pool())
+    )
+    p_capacity: float = Field(default=0.0, ge=0.0, le=1.0)
+    capacity_ratio: tuple[float, float] = (0.6, 1.6)
+    capacity_pool: tuple[GeneratorSpec, ...] = Field(
+        default_factory=lambda: tuple(default_capacity_pool())
+    )
+    p_target_forecast: float = Field(default=0.0, ge=0.0, le=1.0)
+    p_issued: float = Field(default=0.0, ge=0.0, le=1.0)
+    forecast_error: tuple[float, float] = (0.05, 1.0)
+    p_count: float = Field(default=0.0, ge=0.0, le=1.0)
+    count_mean: tuple[float, float] = (0.5, 50.0)
 
     @model_validator(mode="after")
     def _check(self) -> RegressionSpec:
@@ -445,19 +853,46 @@ class RegressionSpec(BaseModel):
         lo, hi = self.log_effect_std
         if not 0 < lo <= hi:
             raise ValueError("log_effect_std must satisfy 0 < low <= high")
+        if self.p_lead > 0 and self.max_lead < 1:
+            raise ValueError("p_lead needs max_lead >= 1")
+        for name in ("modulator_pool", "closure_pool", "capacity_pool"):
+            if not getattr(self, name):
+                raise ValueError(f"{name} must not be empty")
+        if not all(spec.positive for spec in self.capacity_pool):
+            raise ValueError("capacity_pool needs specs with positive=True")
+        _check_range("oscillation_period", self.oscillation_period, 2.0, np.inf)
+        _check_range("rebound", self.rebound, 0.0, 1.0)
+        _check_range("modulation_depth", self.modulation_depth, 0.0, 1.0)
+        _check_range("closure_level", self.closure_level, 0.0, 1.0)
+        for name in ("capacity_ratio", "forecast_error", "count_mean"):
+            lo, hi = getattr(self, name)
+            if not 0 < lo <= hi:
+                raise ValueError(f"{name} must satisfy 0 < low <= high")
         return self
 
     @property
     def largest_lag(self) -> int:
         """Largest lag any term can read."""
-        return self.max_lag
+        extra = int("difference" in self.edge_kinds) + int(self.p_rebound > 0)
+        return self.max_lag + extra
+
+    @property
+    def largest_lead(self) -> int:
+        """Largest lead any term can read."""
+        return self.max_lead if self.p_lead > 0 else 0
 
     def generator_specs(self) -> list[GeneratorSpec]:
         """Every generator spec the mechanism can draw from."""
-        return [*self.target_pool, *self.driver_pool]
+        return [
+            *self.target_pool,
+            *self.driver_pool,
+            *(self.modulator_pool if self.p_modulation > 0 else ()),
+            *(self.closure_pool if self.p_closure > 0 else ()),
+            *(self.capacity_pool if self.p_capacity > 0 else ()),
+        ]
 
 
-class FixedRegressionSpec(BaseModel):
+class FixedRegressionSpec(_Spec):
     """A fully specified regression: explicit drivers, terms and noise.
 
     The target is
@@ -466,7 +901,8 @@ class FixedRegressionSpec(BaseModel):
 
     on the raw (unstandardized) driver values, with ``base = 0`` when
     ``target`` is None and Gaussian ``noise`` of std ``noise_std``. Used for
-    probes and controlled experiments. ``n_distractors`` extra covariates are
+    probes and controlled experiments. Rules (``switch``, ``capacity``) act on
+    ``y`` in its own units, with 0 as the rest level. ``n_distractors`` extra covariates are
     drawn from the driver specs in turn and enter no term. All covariates get
     the same ``role``.
 
@@ -482,8 +918,6 @@ class FixedRegressionSpec(BaseModel):
         role (str): Role of every covariate, 'future' or 'past'
             (default: 'future').
     """
-
-    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     kind: Literal["fixed"] = "fixed"
     drivers: tuple[GeneratorSpec, ...]
@@ -509,12 +943,17 @@ class FixedRegressionSpec(BaseModel):
         """Largest lag any term reads."""
         return max((t.max_lag for t in self.terms), default=0)
 
+    @property
+    def largest_lead(self) -> int:
+        """Largest lead any term reads."""
+        return max((t.lead for t in self.terms), default=0)
+
     def generator_specs(self) -> list[GeneratorSpec]:
         """Every generator spec the mechanism can draw from."""
         return [*self.drivers, *([self.target] if self.target else [])]
 
 
-class CoupledSpec(BaseModel):
+class CoupledSpec(_Spec):
     """Related channels from one base generator, coupled cotemporaneously
     and by lead-lag (a Chronos-2-style multivariatizer).
 
@@ -545,7 +984,10 @@ class CoupledSpec(BaseModel):
     the others are covariates, known in the future with probability
     ``p_known_future``. A covariate whose lead-lag chain passes through the
     target is a lagged copy of it; its recipe entry has
-    ``derived_from_target``.
+    ``derived_from_target``. With ``targets='followers'`` the leaders are the
+    covariates: channels some other channel follows and that follow none
+    themselves, known in the future with probability ``p_known_future``; every
+    other channel is a target.
     Coupling makes channels related, not causally informative.
 
     The recipe follows Chronos-2 (Ansari et al., 2025,
@@ -568,12 +1010,11 @@ class CoupledSpec(BaseModel):
             relative to unit-variance channels (default: (0.02, 0.2)).
         p_leadlag (float): Probability that a non-first channel becomes a
             lead-lag copy (default: 0.5).
-        targets (str): 'all' or 'one' (default: 'all').
+        targets (str): 'all', 'one' or 'followers', which needs the
+            'leadlag' coupling (default: 'all').
         p_known_future (float): Probability that a covariate is known in the
-            future under ``targets='one'`` (default: 0.5).
+            future under ``targets='one'`` and ``'followers'`` (default: 0.5).
     """
-
-    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     kind: Literal["coupled"] = "coupled"
     base_pool: tuple[GeneratorSpec, ...] = Field(
@@ -585,7 +1026,7 @@ class CoupledSpec(BaseModel):
     lag_range: tuple[int, int] = (1, 24)
     noise_scale: tuple[float, float] = (0.02, 0.2)
     p_leadlag: float = Field(default=0.5, ge=0.0, le=1.0)
-    targets: Literal["all", "one"] = "all"
+    targets: Literal["all", "one", "followers"] = "all"
     p_known_future: float = Field(default=0.5, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
@@ -594,6 +1035,8 @@ class CoupledSpec(BaseModel):
             raise ValueError("base_pool must not be empty")
         if not self.couplings:
             raise ValueError("couplings must not be empty")
+        if self.targets == "followers" and "leadlag" not in self.couplings:
+            raise ValueError("targets='followers' needs the 'leadlag' coupling")
         lo, hi = self.n_channels
         if not 1 <= lo <= hi:
             raise ValueError("n_channels must satisfy 1 <= low <= high")
@@ -619,7 +1062,7 @@ class CoupledSpec(BaseModel):
         return list(self.base_pool)
 
 
-class VARXSpec(BaseModel):
+class VARXSpec(_Spec):
     """A linear VAR panel of several targets driven by regressors with known
     effects, for benchmarking forecasters that use regressors.
 
@@ -743,7 +1186,84 @@ class VARXSpec(BaseModel):
         return []
 
 
-Mechanism = RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec
+class EnergySpec(_Spec):
+    """Load, solar, wind power or price driven by latent weather.
+
+    Per group, one site's cloud cover, temperature and wind are drawn as
+    latent processes on the prior's calendar, and one target responds to them:
+
+    - ``"load"``: a workday/weekend demand profile raised by heating and
+      cooling degrees with thermal inertia, sometimes net of embedded solar;
+    - ``"solar"``: photovoltaic output with temperature losses and clipping;
+    - ``"wind"``: a power curve with cut-in, rated and cut-out speeds;
+    - ``"price"``: a convex supply curve on load net of wind and solar.
+
+    A covariate known in the future is an issued *forecast*; one that is not
+    (probability ``1 - p_known_future``) is the past-only measurement. One
+    forecast system covers the group: errors enter the latent weather, and
+    derived covariates (irradiance, wind speed, the load and renewables
+    forecasts of a price group) follow from the forecast weather, so they are
+    consistent with each other. With a ``horizon`` on the prior, errors after
+    the origin are fresh and grow with the lead time. Distractors are weather
+    of an unrelated site.
+
+    Hours and weekdays follow the prior's timestamps, read as UTC and moved to
+    the site's own whole-hour offset. The position in the year is drawn per
+    group, since every group starts at the prior's ``start_datetime``. The
+    prior needs a fixed sub-daily frequency that divides a day.
+
+    Args:
+        targets (list[str]): Target kinds, equally likely (default: all).
+        n_covariates (tuple[int, int]): Inclusive range of the covariates of
+            the target's own site, capped at the kinds a target has (load
+            four, solar and price three, wind two); the first one always
+            enters the target's response (default: (1, 3)).
+        n_distractors (tuple[int, int]): Inclusive range of the covariates of
+            an unrelated site (default: (0, 1)).
+        p_known_future (float): Probability that a covariate is an issued
+            forecast (default: 0.9).
+        forecast_error (tuple[float, float]): Range of the error std relative
+            to the forecast variable, log-uniform (default: (0.05, 0.6)).
+        noise (tuple[float, float]): Range of the target noise relative to its
+            level (load, solar, wind) or std (price) (default: (0.005, 0.05)).
+        log10_scale (tuple[float, float]): Range of the log10 unit of load,
+            solar and wind targets (default: (0, 4)).
+    """
+
+    kind: Literal["energy"] = "energy"
+    targets: tuple[EnergyTarget, ...] = get_args(EnergyTarget)
+    n_covariates: tuple[int, int] = (1, 3)
+    n_distractors: tuple[int, int] = (0, 1)
+    p_known_future: float = Field(default=0.9, ge=0.0, le=1.0)
+    forecast_error: tuple[float, float] = (0.05, 0.6)
+    noise: tuple[float, float] = (0.005, 0.05)
+    log10_scale: tuple[float, float] = (0.0, 4.0)
+
+    @model_validator(mode="after")
+    def _check(self) -> EnergySpec:
+        if not self.targets:
+            raise ValueError("targets must not be empty")
+        if not 1 <= self.n_covariates[0] <= self.n_covariates[1]:
+            raise ValueError("n_covariates must satisfy 1 <= low <= high")
+        if not 0 <= self.n_distractors[0] <= self.n_distractors[1]:
+            raise ValueError("n_distractors must satisfy 0 <= low <= high")
+        if not 0 < self.forecast_error[0] <= self.forecast_error[1]:
+            raise ValueError("forecast_error must satisfy 0 < low <= high")
+        _check_range("noise", self.noise, 0.0, 1.0)
+        _check_range("log10_scale", self.log10_scale, -6.0, 7.0)
+        return self
+
+    @property
+    def largest_lag(self) -> int:
+        """The responses read no fixed lag."""
+        return 0
+
+    def generator_specs(self) -> list[GeneratorSpec]:
+        """Energy groups draw no generator series."""
+        return []
+
+
+Mechanism = RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec | EnergySpec
 
 
 class GroupOverlaySpec(BaseModel):
@@ -822,7 +1342,7 @@ class GroupOverlaySpec(BaseModel):
         return self
 
 
-class ObservationSpec(BaseModel):
+class ObservationSpec(_Spec):
     """Which covariates of a group are available: drops and block missingness.
 
     The plan is a pure function of ``(seed, group_id)`` and covers ``slots``
@@ -838,6 +1358,11 @@ class ObservationSpec(BaseModel):
     flag, rate, block length and block starts (drawn for every slot, used
     only where the flag is set).
 
+    A future cut makes a known-future covariate unknown from some step of the
+    horizon on, as a forecast that does not reach the end of the horizon. It
+    needs groups with a forecast origin (``GroupPrior(horizon=...)``) and has
+    its own random stream.
+
     Args:
         p_drop_all (float): Probability that no covariate is available
             (default: 0.0).
@@ -849,17 +1374,20 @@ class ObservationSpec(BaseModel):
             (default: (0.02, 0.2)).
         missing_block (tuple[int, int]): Range of the block length, inclusive
             (default: (2, 20)).
+        p_future_cut (float): Per-slot probability that a known-future
+            covariate ends at a uniform step after the origin (default: 0.0).
         slots (int): Covariate slots the plan covers; groups with more
             covariates are rejected.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    _optional: ClassVar[frozenset[str]] = frozenset({"p_future_cut"})
 
     p_drop_all: float = Field(default=0.0, ge=0.0, le=1.0)
     p_drop_channel: float = Field(default=0.0, ge=0.0, le=1.0)
     p_missing_channel: float = Field(default=0.0, ge=0.0, le=1.0)
     missing_rate: tuple[float, float] = (0.02, 0.2)
     missing_block: tuple[int, int] = (2, 20)
+    p_future_cut: float = Field(default=0.0, ge=0.0, le=1.0)
     slots: int = Field(ge=0)
 
     @model_validator(mode="after")
@@ -894,6 +1422,18 @@ class ObservationSpec(BaseModel):
                     missing[slot, start : start + block] = True
         return drop_all, dropped, missing
 
+    def cuts(self, seed: int, group_id: int, origin: int, length: int) -> np.ndarray:
+        """Per slot, the first unknown step of a future cut ``(slots,)``;
+        ``length`` where nothing is cut. At least the first step after the
+        origin stays known."""
+        rng = np.random.default_rng(
+            [int(seed), int(group_id), _OBSERVATION_STREAM, _CUT_STREAM]
+        )
+        cut = rng.random(self.slots) < self.p_future_cut
+        first = min(origin + 1, length)
+        steps = first + np.floor(rng.random(self.slots) * (length - first))
+        return np.where(cut, steps, length).astype(np.int64)
+
 
 # ---------------------------------------------------------------------------
 # Output containers
@@ -914,7 +1454,9 @@ class Group:
         components (dict | None): For regression mechanisms sampled with
             ``components=True``: the target's ``base`` and the applied
             ``effect`` on the emitted window (additive, or log-space under
-            multiplicative composition), before target AR feedback.
+            multiplicative composition), before target AR feedback and rules.
+        origin (int | None): First step after the forecast origin, for priors
+            with a ``horizon``.
     """
 
     group_id: int
@@ -923,6 +1465,7 @@ class Group:
     roles: tuple[str, ...]
     recipe: dict = field(repr=False)
     components: dict | None = field(default=None, repr=False)
+    origin: int | None = None
 
     @property
     def target_indices(self) -> list[int]:
@@ -958,7 +1501,8 @@ class Group:
         keyed by this group's ID, so a control group from
         :meth:`GroupBatch.shuffle_covariates` gets its receiver's plan. The
         recipe gains an ``observation`` record (spec, seed, drop-all flag,
-        ``unavailable`` channels, ``missing`` steps per channel);
+        ``unavailable`` channels, ``missing`` steps per channel, and with
+        ``p_future_cut`` the first unknown step of every cut channel);
         :meth:`GroupPrior.replay` re-applies it.
         """
         if "observation" in self.recipe:
@@ -970,6 +1514,15 @@ class Group:
                 f"{spec.slots} observation slots"
             )
         drop_all, dropped, missing = spec.plan(seed, self.group_id, self.length)
+        cuts = None
+        if spec.p_future_cut > 0:
+            if self.origin is None:
+                raise ValueError(
+                    "p_future_cut needs a forecast origin; sample the group from "
+                    "a GroupPrior with a horizon"
+                )
+            cuts = spec.cuts(seed, self.group_id, self.origin, self.length)
+        future_cut = {}
         values = np.array(self.values, dtype=np.float64, copy=True)
         unavailable, missing_steps = [], {}
         for slot, channel in enumerate(covariates):
@@ -979,6 +1532,13 @@ class Group:
                 continue
             values[channel] = np.where(missing[slot], np.nan, values[channel])
             missing_steps[str(channel)] = int(missing[slot].sum())
+            if (
+                cuts is not None
+                and cuts[slot] < self.length
+                and self.roles[channel] == "future"
+            ):
+                values[channel, cuts[slot] :] = np.nan
+                future_cut[str(channel)] = int(cuts[slot])
         recipe = dict(self.recipe)
         recipe["observation"] = {
             "spec": spec.model_dump(mode="json"),
@@ -987,6 +1547,8 @@ class Group:
             "unavailable": unavailable,
             "missing": missing_steps,
         }
+        if cuts is not None:
+            recipe["observation"]["future_cut"] = future_cut
         return replace(self, values=values, recipe=recipe)
 
 
@@ -1035,11 +1597,14 @@ class GroupBatch:
         Returns a dict with ``values`` ``(B, C, T)`` (padding is 0),
         ``observed`` ``(B, C, T)`` (False for padding and missing values),
         ``target_mask``, ``known_future_mask`` and ``channel_mask``
-        ``(B, C)``, and ``lengths`` ``(B,)``. ``align='end'`` right-aligns
-        series (left padding) so the last observed steps line up; longer
-        groups keep their last ``max_length`` steps (``'end'``) or first
-        steps (``'start'``). Groups with more channels than ``max_channels``
-        raise.
+        ``(B, C)``, and ``lengths`` ``(B,)``. Groups with a forecast origin add
+        ``horizon`` ``(B,)``, the forecast steps among the kept steps (0 for
+        groups without an origin). ``align='end'`` right-aligns series (left
+        padding) so the last observed steps line up; longer groups keep their
+        last ``max_length`` steps (``'end'``) or first steps (``'start'``). On
+        the time axis of the arrays the origin is therefore at ``T - horizon``
+        with ``align='end'`` and at ``lengths - horizon`` with ``'start'``.
+        Groups with more channels than ``max_channels`` raise.
         """
         if align not in ("end", "start"):
             raise ValueError("align must be 'end' or 'start'")
@@ -1058,6 +1623,7 @@ class GroupBatch:
         known_future = np.zeros((n, c), dtype=bool)
         channel_mask = np.zeros((n, c), dtype=bool)
         lengths = np.zeros(n, dtype=np.int64)
+        horizon = np.zeros(n, dtype=np.int64)
         for i, group in enumerate(self.groups):
             k = group.values.shape[0]
             if k > c:
@@ -1075,7 +1641,10 @@ class GroupBatch:
             known_future[i, :k] = roles == "future"
             channel_mask[i, :k] = True
             lengths[i] = length
-        return {
+            if group.origin is not None:
+                first = group.length - length if align == "end" else 0
+                horizon[i] = max(first + length - max(group.origin, first), 0)
+        out = {
             "values": values,
             "observed": observed,
             "target_mask": target_mask,
@@ -1083,6 +1652,9 @@ class GroupBatch:
             "channel_mask": channel_mask,
             "lengths": lengths,
         }
+        if any(g.origin is not None for g in self.groups):
+            out["horizon"] = horizon
+        return out
 
     def to_long(
         self,
@@ -1223,7 +1795,8 @@ class GroupBatch:
         are cropped to the receiver's length (their first steps, which keeps
         the crop causal). If no donor is that long, the longest other group is
         used and the control group is cropped to its length (recorded as
-        ``cropped_to``). Every (target count, covariate count) bucket needs at
+        ``cropped_to``) and takes its forecast origin, which its issued
+        forecasts are built around (recorded as ``origin``). Every (target count, covariate count) bucket needs at
         least two groups. Whole covariate sets move together, so relations
         between covariates are preserved while their relation to the targets
         is broken. Targets keep their channel positions; the donor's
@@ -1274,8 +1847,12 @@ class GroupBatch:
                 "covariates_from": donor.group_id,
                 "covariate_sources": sources,
             }
+            origin = group.origin
             if length < group.length:
                 recipe["cropped_to"] = length
+                if origin is not None:
+                    origin = donor.origin
+                    recipe["origin"] = origin
             shuffled.append(
                 replace(
                     group,
@@ -1284,6 +1861,7 @@ class GroupBatch:
                     roles=tuple(roles),
                     recipe=recipe,
                     components=None,
+                    origin=origin,
                 )
             )
         return GroupBatch(tuple(shuffled), self.time_dtype)
@@ -1613,6 +2191,26 @@ class _Plan:
     total: int
     requests: list[tuple[GeneratorSpec, int]]
     data: dict[str, Any]
+    origin: int | None = None
+    # Series supplied by the caller, by request index: not drawn
+    given: dict[int, np.ndarray] = field(default_factory=dict)
+
+
+class _TermPlan(NamedTuple):
+    """One sampled term, by driver row; ``modulator`` is a hidden driver row."""
+
+    kind: str
+    driver: int
+    partner: int | None = None
+    lag: int = 0
+    partner_lag: int = 0
+    coef: float = 1.0
+    param: float | None = None
+    adstock: float | None = None
+    lead: int = 0
+    period: float | None = None
+    modulator: int | None = None
+    depth: float = 0.0
 
 
 def _lagged(x: np.ndarray, lag: int) -> np.ndarray:
@@ -1639,20 +2237,7 @@ def _ok(values: np.ndarray) -> bool:
     return bool(np.isfinite(values).all() and np.abs(values).max(initial=0.0) < MAX_ABS)
 
 
-def _unit_ar1(shocks: np.ndarray, phi: float) -> np.ndarray:
-    """Unit-variance AR(1) along axis 0 of ``shocks``, started from its
-    stationary law."""
-    if shocks.size == 0:
-        return shocks
-    shape = shocks.shape
-    m = int(np.prod(shape[1:]))
-    x = np.sqrt(1.0 - phi**2) * shocks.reshape(shape[0], m)
-    x[0] = shocks.reshape(shape[0], m)[0]
-    out = _rs_groups.ar_columns(x.ravel(), m, float(phi), np.zeros(m))
-    return out.reshape(shape)
-
-
-class GroupPrior(BaseModel):
+class GroupPrior(_Spec):
     """Sample groups of aligned target and covariate channels.
 
     Every group is generated over ``burn_in + length`` steps. The first
@@ -1660,8 +2245,9 @@ class GroupPrior(BaseModel):
     lags and AR filters read it, the standardization of drivers and the
     strength of the effect are fixed on it, and it is then discarded. No
     statistic of the emitted window feeds back into the composition, so the
-    covariate effect at time ``t`` uses no later value. Latent series come
-    from the wrapped generators as whole paths.
+    covariate effect at time ``t`` uses no later value, except for terms with
+    a ``lead``, which read their covariate that many steps ahead. Latent
+    series come from the wrapped generators as whole paths.
 
     Effect strength (``RegressionSpec``): under additive composition the
     centered effect is scaled so that its variance on the calibration window
@@ -1705,7 +2291,7 @@ class GroupPrior(BaseModel):
     replayed individually with :meth:`replay`.
 
     Args:
-        mechanism (RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec):
+        mechanism (RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec | EnergySpec):
             How the channels are generated and related
             (default: ``RegressionSpec()``).
         length (tuple[int, int]): Inclusive range of emitted lengths
@@ -1721,6 +2307,10 @@ class GroupPrior(BaseModel):
         overlays (GroupOverlaySpec | None): Shared events and local overlays
             on the channels (default: None, which draws exactly as a prior
             without the field: same values, recipes and fingerprint).
+        horizon (tuple[int, int] | None): Inclusive range of forecast
+            horizons. Every group then has an ``origin``, ``horizon`` steps
+            before its end, that issued forecasts and future cuts refer to
+            (default: None, no origin).
 
     Example:
         >>> prior = GroupPrior(length=(128, 128), freq="D")
@@ -1740,6 +2330,9 @@ class GroupPrior(BaseModel):
     max_redraws: int = Field(default=5, ge=0)
     on_generator_fallback: Literal["record", "redraw"] = "record"
     overlays: GroupOverlaySpec | None = None
+    horizon: tuple[int, int] | None = None
+
+    _optional: ClassVar[frozenset[str]] = frozenset({"overlays", "horizon"})
 
     _sources: dict[str, _Source] = PrivateAttr(default_factory=dict)
     _fingerprint: str = PrivateAttr(default="")
@@ -1754,15 +2347,34 @@ class GroupPrior(BaseModel):
             raise ValueError(
                 f"burn_in must exceed the largest lag ({self.mechanism.largest_lag})"
             )
+        if self.burn_in - self._tail < 16:
+            raise ValueError(
+                f"burn_in must be at least 16 more than the largest lead ({self._tail})"
+            )
         if (
             self.overlays is not None
             and self.overlays.apply_to == "drivers"
-            and self.mechanism.kind == "varx"
+            and self.mechanism.kind in ("varx", "energy")
         ):
             raise ValueError(
                 "apply_to='drivers' needs drawn latent series (regression, fixed "
-                "or coupled); VARX regressors are internal shocks"
+                "or coupled); VARX regressors are internal shocks and energy "
+                "groups draw weather"
             )
+        if self.horizon is not None and not (
+            1 <= self.horizon[0] <= self.horizon[1] < lo
+        ):
+            raise ValueError(
+                "horizon must satisfy 1 <= low <= high < the shortest length"
+            )
+        if self.mechanism.kind == "energy":
+            from synforecast.presets import _steps_per_day
+
+            if _steps_per_day(self.freq) is None:
+                raise ValueError(
+                    "energy groups need a fixed sub-daily freq that divides a day "
+                    f"('h', '30min', '15min', ...), got {self.freq!r}"
+                )
         return self
 
     @field_validator("freq")
@@ -1795,14 +2407,16 @@ class GroupPrior(BaseModel):
             if spec._key not in sources:
                 sources[spec._key] = _resolve(spec, self.freq)
         self._sources = sources
-        # A prior without overlays keeps the fingerprint it had before the field existed.
-        dump = self.model_dump(
-            mode="json", exclude={"overlays"} if self.overlays is None else None
-        )
+        dump = self.model_dump(mode="json")
         payload = json.dumps(
             {"prior": dump, "synforecast": __version__}, sort_keys=True
         )
         self._fingerprint = hashlib.sha256(payload.encode()).hexdigest()[:32]
+
+    @property
+    def _tail(self) -> int:
+        """Steps drawn past the emitted window so that leads can read ahead."""
+        return getattr(self.mechanism, "largest_lead", 0)
 
     @property
     def fingerprint(self) -> str:
@@ -1811,8 +2425,9 @@ class GroupPrior(BaseModel):
 
     def _timestamps(self, length: int) -> np.ndarray:
         cache = self._timestamps_cache
-        if cache is None:
-            periods = self.length[1]
+        if cache is None or cache.shape[0] < length:
+            # Given series may be longer than the prior's own lengths
+            periods = max(self.length[1], length)
             if isinstance(self.freq, int):
                 cache = np.arange(periods, dtype=np.int64) * self.freq
             else:
@@ -1850,12 +2465,91 @@ class GroupPrior(BaseModel):
             recipes (bool): Build full recipes. With False, recipes hold only
                 what :meth:`replay` needs, which is faster (default: True).
             components (bool): Attach the target's base and applied effect to
-                regression groups (default: False).
+                regression groups. A non-negative target is their additive
+                or multiplicative composition floored at zero, before any
+                rule or count (default: False).
         """
         if n_groups < 0:
             raise ValueError("n_groups must be >= 0")
         ids = list(range(start_group, start_group + n_groups))
         groups = self._sample_ids(seed, ids, n_jobs, recipes, components)
+        return GroupBatch(tuple(groups), self._time_dtype)
+
+    def sample_onto(
+        self,
+        series: Sequence[np.ndarray],
+        seed: int,
+        start_group: int = 0,
+        *,
+        n_jobs: int = 1,
+        recipes: bool = True,
+        components: bool = False,
+    ) -> GroupBatch:
+        """Sample one group per given series, with the series as the target's
+        base: known covariate effects on real dynamics.
+
+        Only for :class:`RegressionSpec`. Group ``i`` keeps the length of
+        ``series[i]`` (the prior's ``length`` and ``target_pool`` are unused),
+        and depends only on ``(seed, start_group + i)`` and that series. The
+        effect is sized on the first ``burn_in`` observed values of the series
+        before the forecast origin, repeated if there are fewer, and leaving
+        out a constant start (a product that is not sold yet). A series
+        without two different values there is rejected. Non-negative series compose, close and
+        saturate as positive targets; the target gets no AR feedback and no
+        count noise, which would change the series' own dynamics. Missing
+        values are interpolated for the composition and are missing in the
+        target.
+
+        Timestamps are the prior's, not those of the series. The recipes
+        record ``base = 'given'``, and :meth:`replay` rejects them because
+        they do not hold the series.
+        """
+        if self.mechanism.kind != "regression":
+            raise ValueError("sample_onto needs a RegressionSpec mechanism")
+        ids = list(range(start_group, start_group + len(series)))
+        bases = {}
+        for i, values in enumerate(series):
+            base = _given_base(values, self.horizon, self.burn_in)
+            if isinstance(base, str):
+                raise ValueError(f"series {i} needs {base}")
+            bases[start_group + i] = base
+        groups = []
+        for group, base in zip(
+            self._sample_ids(seed, ids, n_jobs, True, components, bases),
+            bases.values(),
+            strict=True,
+        ):
+            unit = base.unit
+            values = np.array(group.values)
+            for entry in group.recipe["channels"]:
+                if entry["kind"] in ("target", "target_forecast"):
+                    values[entry["channel"]] *= unit
+            values[group.target_index, ~base.observed] = np.nan
+            parts = group.components
+            additive = group.recipe["composition"] == "additive"
+            if parts is not None:
+                parts = {
+                    "base": parts["base"] * unit,
+                    "effect": parts["effect"] * (unit if additive else 1.0),
+                }
+            recipe = {**group.recipe, "base": "given"}
+            _rescale_truth(recipe, unit, additive)
+            if not recipes:
+                recipe = {
+                    k: recipe[k]
+                    for k in (
+                        "version",
+                        "prior",
+                        "seed",
+                        "group_id",
+                        "attempt",
+                        "mechanism",
+                        "base",
+                    )
+                }
+            groups.append(
+                replace(group, values=values, recipe=recipe, components=parts)
+            )
         return GroupBatch(tuple(groups), self._time_dtype)
 
     def replay(self, recipe: dict, *, components: bool = False) -> Group:
@@ -1866,6 +2560,11 @@ class GroupPrior(BaseModel):
             raise ValueError(
                 "control groups cannot be replayed; replay recipe['source'] and "
                 "the donor group instead"
+            )
+        if recipe.get("base") == "given":
+            raise ValueError(
+                "groups sampled onto given series cannot be replayed from their "
+                "recipe; call sample_onto with the same series, seed and group ID"
             )
         if recipe.get("version") != RECIPE_VERSION:
             raise ValueError("recipe version does not match this SynForecast")
@@ -1913,6 +2612,7 @@ class GroupPrior(BaseModel):
         n_jobs: int,
         recipes: bool,
         components: bool,
+        bases: dict[int, _GivenBase] | None = None,
     ) -> list[Group]:
         workers = 0 if n_jobs == -1 else max(int(n_jobs), 1)
         pending = dict.fromkeys(ids, 0)
@@ -1927,7 +2627,13 @@ class GroupPrior(BaseModel):
             for gid, attempt in pending.items():
                 rng = np.random.default_rng([seed, gid, attempt])
                 try:
-                    plans.append(_PLANNERS[mech.kind](self, mech, rng, gid, attempt))
+                    if bases is None:
+                        plan = _PLANNERS[mech.kind](self, mech, rng, gid, attempt)
+                    else:
+                        plan = _plan_regression(
+                            self, mech, rng, gid, attempt, bases[gid]
+                        )
+                    plans.append(plan)
                 except _DRAW_ERRORS as exc:
                     fail(gid, attempt, f"plan: {exc}")
 
@@ -1979,6 +2685,13 @@ class GroupPrior(BaseModel):
                         fail(gid, attempt, overlaid)
                         continue
                     channels, overlay_record = overlaid
+                floored = _nonnegative_rows(mech, plan)
+                if floored.any():
+                    # In channel order; keeps missing values
+                    at = floored[np.asarray(plan.data["order"])]
+                    channels = np.where(
+                        at[:, None], np.maximum(channels, 0.0), channels
+                    )
                 header = {
                     "version": RECIPE_VERSION,
                     "prior": self.fingerprint,
@@ -1989,10 +2702,15 @@ class GroupPrior(BaseModel):
                 }
                 if recipes:
                     header["failures"] = list(failures[gid])
-                    channel_of = plan.data.get("request_channels", [])
+                    # Hidden series (modulators) have no channel
+                    channel_of = dict(enumerate(plan.data.get("request_channels", [])))
                     header["generator_fallbacks"] = [
-                        channel_of[i] for i, f in enumerate(flag) if f
+                        channel_of[i]
+                        for i, f in enumerate(flag)
+                        if f and i in channel_of
                     ]
+                    if plan.origin is not None:
+                        header["origin"] = plan.origin
                     header.update(recipe)
                     if overlay_record is not None:
                         header["overlays"] = overlay_record
@@ -2003,6 +2721,7 @@ class GroupPrior(BaseModel):
                     roles=roles,
                     recipe=header,
                     components=parts,
+                    origin=plan.origin,
                 )
             pending = retry
         return [done[gid] for gid in ids]
@@ -2041,6 +2760,9 @@ class GroupPrior(BaseModel):
 
         for pi, plan in enumerate(plans):
             for ri, (spec, rseed) in enumerate(plan.requests):
+                if ri in plan.given:
+                    series[pi][ri] = plan.given[ri]
+                    continue
                 source = self._source(spec)
                 try:
                     if source.mode == "python":
@@ -2098,7 +2820,11 @@ class GroupPrior(BaseModel):
         for pi, plan in enumerate(plans):
             if errors[pi] is not None:
                 continue
-            for (spec, _), s in zip(plan.requests, series[pi], strict=True):
+            for ri, ((spec, _), s) in enumerate(
+                zip(plan.requests, series[pi], strict=True)
+            ):
+                if ri in plan.given:
+                    continue
                 if self._source(spec).mode == "python" and not _ok(s):
                     errors[pi] = "latent series not finite or too large"
                     break
@@ -2128,16 +2854,22 @@ class GroupPrior(BaseModel):
             n_drivers.append(drv.shape[0])
             term_counts.append(len(d["terms"]))
             for t in d["terms"]:
-                cols["kind"].append(_KIND_CODES[t[0]])
-                cols["driver"].append(t[1])
-                cols["partner"].append(-1 if t[2] is None else t[2])
-                cols["lag"].append(t[3])
-                cols["partner_lag"].append(t[4])
-                cols["coef"].append(t[5])
-                cols["param"].append(np.nan if t[6] is None else t[6])
-                cols["adstock"].append(np.nan if t[7] is None else t[7])
+                cols["kind"].append(_KIND_CODES[t.kind])
+                cols["driver"].append(t.driver)
+                cols["partner"].append(-1 if t.partner is None else t.partner)
+                cols["lag"].append(t.lag)
+                cols["partner_lag"].append(t.partner_lag)
+                cols["coef"].append(t.coef)
+                cols["param"].append(np.nan if t.param is None else t.param)
+                cols["adstock"].append(np.nan if t.adstock is None else t.adstock)
+                cols["lead"].append(t.lead)
+                cols["period"].append(np.nan if t.period is None else t.period)
+                cols["modulator"].append(-1 if t.modulator is None else t.modulator)
+                cols["depth"].append(t.depth)
+            cols["scale"].extend(d.get("scales") or [0] * drv.shape[0])
             for key in ("persistence", "target_ar", "share", "log_std", "composition"):
                 per_group[key].append(d[key])
+            per_group["positive"].append(d.get("positive", False))
         lens = [b.shape[0] for b in base]
         t_off = np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
         res = _rs_groups.compose_batch(
@@ -2154,17 +2886,38 @@ class GroupPrior(BaseModel):
             np.asarray(cols["coef"], dtype=np.float64),
             np.asarray(cols["param"], dtype=np.float64),
             np.asarray(cols["adstock"], dtype=np.float64),
+            np.asarray(cols["lead"], dtype=np.int64),
+            np.asarray(cols["period"], dtype=np.float64),
+            np.asarray(cols["modulator"], dtype=np.int64),
+            np.asarray(cols["depth"], dtype=np.float64),
+            np.asarray(cols["scale"], dtype=np.uint8),
             np.asarray(per_group["persistence"], dtype=np.float64),
             np.asarray(per_group["target_ar"], dtype=np.float64),
             np.asarray(per_group["composition"], dtype=np.int32),
             np.asarray(per_group["share"], dtype=np.float64),
             np.asarray(per_group["log_std"], dtype=np.float64),
+            np.asarray(per_group["positive"], dtype=np.uint8),
+            np.full(len(keep), self._tail, dtype=np.int64),
             self.burn_in,
             calibrate,
             workers,
         )
-        y, effect, cal_mean, cal_std, center, scale, calib, comp, ok, realized = res
+        (
+            y,
+            effect,
+            cal_mean,
+            cal_std,
+            center,
+            scale,
+            calib,
+            comp,
+            ok,
+            realized,
+            unit_scale,
+            reference,
+        ) = res
         d_off = np.concatenate([[0], np.cumsum(n_drivers)])
+        r_off = np.concatenate([[0], np.cumsum(term_counts)])
         for j, i in enumerate(keep):
             out[i] = {
                 "base": base[j],
@@ -2178,18 +2931,20 @@ class GroupPrior(BaseModel):
                 "composition": _COMPOSITIONS[int(comp[j])],
                 "ok": bool(ok[j]),
                 "realized": float(realized[j]),
+                "unit_scale": float(unit_scale[j]),
+                "reference": reference[r_off[j] : r_off[j + 1]].tolist(),
             }
         return out
 
     def _emit(
-        self, latent: np.ndarray, roles: list[str], order: np.ndarray
+        self, latent: np.ndarray, roles: list[str], order: np.ndarray, length: int
     ) -> tuple[np.ndarray, tuple[str, ...], list[int]]:
-        """Drop the burn-in and put the channels in the planned order.
+        """Cut to the emitted window and put the channels in the planned order.
 
         Returns the emitted channels, their roles and, for every latent
         channel, its emitted position.
         """
-        channels = latent[order, self.burn_in :]
+        channels = latent[order, self.burn_in : self.burn_in + length]
         position = np.empty(len(order), dtype=np.int64)
         position[order] = np.arange(len(order))
         return channels, tuple(roles[i] for i in order), position.tolist()
@@ -2243,8 +2998,9 @@ class GroupPrior(BaseModel):
         shared: dict,
         length: int,
     ) -> tuple[list[np.ndarray], dict]:
-        """Add the shared change of every selected series (each series' last
-        ``length`` steps), scaled by its factor."""
+        """Add the shared change to the emitted window of every selected series
+        (steps past it, read by leads, keep the last change), scaled by its
+        factor."""
         from synforecast.overlays import apply_plan
 
         plan = self._overlay_plan(shared["config"], length)
@@ -2252,12 +3008,13 @@ class GroupPrior(BaseModel):
         indices: dict[str, np.ndarray] = {}
         for i in selected:
             series = np.asarray(values[i], dtype=np.float64)
-            window = series[series.shape[0] - length :]
+            stop = series.shape[0] - (self._tail if series.shape[0] > length else 0)
+            window = series[stop - length : stop]
             moved, indices = apply_plan(window, plan, shared["seeds"])
             new = series.copy()
-            new[series.shape[0] - length :] = window + shared["scales"][i] * (
-                moved - window
-            )
+            new[stop - length : stop] = window + shared["scales"][i] * (moved - window)
+            if stop < series.shape[0]:
+                new[stop:] += new[stop - 1] - window[-1]
             out[i] = new
         record = {
             "config": shared["config"].model_dump(mode="json", exclude_none=True),
@@ -2287,6 +3044,14 @@ class GroupPrior(BaseModel):
         record["items_are"] = "latent requests"
         if not all(_ok(out[i]) for i in selected):
             return "overlaid latent series not finite or too large"
+        for i in selected:
+            # A given base replaces the draw its request describes
+            if (
+                plan.data["positive"]
+                if i in plan.given
+                else plan.requests[i][0].positive
+            ):
+                out[i] = np.maximum(out[i], 0.0)
         plan.data["shared_overlay"] = record
         return out
 
@@ -2348,9 +3113,16 @@ class GroupPrior(BaseModel):
             return "overlaid channels not finite or too large"
         return out, record
 
-    def _draw_length(self, rng: np.random.Generator) -> tuple[int, int]:
-        length = int(rng.integers(self.length[0], self.length[1] + 1))
-        return length, self.burn_in + length
+    def _draw_length(
+        self, rng: np.random.Generator, length: int | None = None
+    ) -> tuple[int, int, int | None]:
+        """Emitted length (drawn unless given), drawn length and origin."""
+        if length is None:
+            length = int(rng.integers(self.length[0], self.length[1] + 1))
+        origin = None
+        if self.horizon is not None:
+            origin = length - int(rng.integers(self.horizon[0], self.horizon[1] + 1))
+        return length, self.burn_in + length + self._tail, origin
 
 
 # ---------------------------------------------------------------------------
@@ -2387,14 +3159,84 @@ def _stack_drivers(
     return np.stack(ser[start:stop])
 
 
+@dataclass(frozen=True)
+class _GivenBase:
+    """A given target base, in units of ``unit``."""
+
+    values: np.ndarray  # missing values interpolated
+    observed: np.ndarray
+    unit: float
+    start: int  # observed values before the last one of the constant start
+
+    def calibration_window(self, burn_in: int, origin: int | None) -> np.ndarray:
+        """``burn_in`` observed values from before the origin, which only
+        serve to size the effect: the first ones after a constant start,
+        repeated if there are fewer."""
+        history = self.values[:origin][self.observed[:origin]][self.start :]
+        # Symmetric padding keeps the first change inside the window
+        return np.pad(history, (burn_in, 0), mode="symmetric")[:burn_in]
+
+
+def _power_of_two(x: float) -> float:
+    """Smallest power of two at or above ``x > 0``: an exact change of units."""
+    return float(2.0 ** np.ceil(np.log2(x)))
+
+
+def _given_base(
+    values: Any, horizon: tuple[int, int] | None, burn_in: int
+) -> _GivenBase | str:
+    """Prepare a series for :meth:`GroupPrior.sample_onto`, or say what it
+    lacks."""
+    x = np.array(values, dtype=np.float64).reshape(-1)
+    observed = np.isfinite(x)
+    longest = 0 if horizon is None else horizon[1]
+    shortest = max(2, longest + 1)
+    if x.size < shortest or not observed.any():
+        return f"at least {shortest} steps and one finite value"
+    if not observed.all():
+        steps = np.arange(x.size)
+        x = np.interp(steps, steps[observed], x[observed])
+    # Whether and from where the history is usable, and the magnitude it is
+    # composed at, must not depend on values after the origin
+    known = slice(x.size - longest)
+    history = x[known][observed[known]]
+    level = float(np.abs(history).max(initial=0.0))
+    unit = _power_of_two(level / 100.0) if level > 0 else 1.0
+    # One change of this size in ``burn_in`` steps has a std above MIN_STD
+    moved = np.flatnonzero(np.abs(history - history[:1]) > MIN_STD * burn_in * unit)
+    if not moved.size:
+        return "two different values before the forecast origin"
+    # Only a peak near the magnitude limit asks for a larger unit
+    unit = max(unit, _power_of_two(float(np.abs(x).max()) / (MAX_ABS / 100.0)))
+    return _GivenBase(x / unit, observed, unit, int(moved[0]) - 1)
+
+
+def _rescale_truth(recipe: dict[str, Any], unit: float, additive: bool) -> None:
+    """Express a recipe's target-sized numbers in a target unit that is
+    ``unit`` times smaller (replaces the entries, does not mutate them)."""
+    if additive:
+        for name in ("effect_scale", "unit_effect_scale"):
+            if name in recipe:
+                recipe[name] = recipe[name] * unit
+    recipe["terms"] = [
+        {**term, "reference": term["reference"] * unit}
+        if term.get("reference") is not None
+        else term
+        for term in recipe["terms"]
+    ]
+
+
 def _plan_regression(
     prior: GroupPrior,
     spec: RegressionSpec,
     rng: np.random.Generator,
     gid: int,
     attempt: int,
+    given: _GivenBase | None = None,
 ) -> _Plan:
-    length, total = prior._draw_length(rng)
+    length, total, origin = prior._draw_length(
+        rng, None if given is None else given.values.shape[0]
+    )
     n_cov = int(rng.integers(spec.n_covariates[0], spec.n_covariates[1] + 1))
     is_null = bool(rng.random() < spec.p_null)
     n_inf = 0
@@ -2419,7 +3261,7 @@ def _plan_regression(
         if kind == "saturating":
             lo, hi = np.log(_SOFTNESS_RANGE)
             param = float(np.exp(rng.uniform(lo, hi)))
-        elif kind in ("threshold", "hinge"):
+        elif kind in ("threshold", "hinge", "vshape"):
             param = float(rng.uniform(*_THRESHOLD_RANGE))
         terms.append(
             [kind, j, None, _draw_lag(spec.max_lag, rng), 0, _draw_coef(rng), param]
@@ -2454,32 +3296,226 @@ def _plan_regression(
         if rng.random() < spec.p_target_ar
         else 0.0
     )
-    multiplicative = bool(target_spec.positive and rng.random() < spec.p_multiplicative)
+    positive = target_spec.positive if given is None else bool(given.values.min() >= 0)
+    multiplicative = bool(positive and rng.random() < spec.p_multiplicative)
     share = float(rng.uniform(*spec.effect_share))
     log_std = float(rng.uniform(*spec.log_effect_std))
     order = rng.permutation(1 + n_cov)
 
-    requests = [(target_spec, seeds[0])] + [
-        (driver_specs[j], seeds[1 + j]) for j in range(n_cov)
+    # Options draw after everything above, so they leave it in place
+    options = _draw_options(
+        spec,
+        rng,
+        [_TermPlan(*t) for t in terms],
+        driver_specs,
+        roles,
+        n_inf,
+        positive,
+    )
+    driver_specs, roles = options["driver_specs"], options["roles"]
+    if given is not None:
+        target_ar, options["count"] = 0.0, None
+
+    requests = [
+        (target_spec, seeds[0]),
+        *((driver_specs[j], seeds[1 + j]) for j in range(n_cov)),
+        *options["modulators"],
     ]
+    n_rows = n_cov + len(options["modulators"])
     data = {
+        **options,
         "n_inf": n_inf,
-        "target_spec": target_spec,
-        "driver_specs": driver_specs,
-        "roles": roles,
-        "seeds": seeds,
-        "terms": [tuple(t) for t in terms],
+        "target_spec": None if given is not None else target_spec,
+        "seeds": [None, *seeds[1:]] if given is not None else seeds,
         "persistence": persistence,
         "target_ar": target_ar,
         "composition": int(multiplicative),
         "share": share,
         "log_std": log_std,
         "order": order,
+        "positive": positive,
+        "scales": [_SCALE_CODES[driver_specs[j].scale] for j in range(n_cov)]
+        + [0] * (n_rows - n_cov),
         "request_channels": list(range(1 + n_cov)),
         "base_fn": lambda ser: ser[0],
-        "driver_fn": lambda ser: _stack_drivers(ser, 1, 1 + n_cov, total),
+        "driver_fn": lambda ser: _stack_drivers(ser, 1, 1 + n_rows, total),
     }
-    return _Plan(gid, attempt, length, total, requests, data)
+    plan = _Plan(gid, attempt, length, total, requests, data, origin)
+    if given is not None:
+        window = given.calibration_window(prior.burn_in, origin)
+        plan.given[0] = np.concatenate(
+            [window, np.pad(given.values, (0, prior._tail), mode="edge")]
+        )
+    return plan
+
+
+def _draw_options(
+    spec: RegressionSpec,
+    rng: np.random.Generator,
+    terms: list[_TermPlan],
+    driver_specs: list[GeneratorSpec],
+    roles: list[str],
+    n_inf: int,
+    positive: bool,
+) -> dict[str, Any]:
+    """The opt-in relations of a regression group (see :class:`RegressionSpec`).
+
+    ``terms`` holds one edge per informative covariate, in order, and at most
+    one interaction.
+    """
+    driver_specs, roles = list(driver_specs), list(roles)
+    rules: list[_TermPlan] = []
+    issued: dict[int, dict[str, Any]] = {}
+    left = n_inf
+    if left and rng.random() < spec.p_closure:
+        left -= 1
+        driver_specs[left] = _pick(spec.closure_pool, rng)
+        level = float(rng.uniform(*spec.closure_level))
+        rules.append(_TermPlan("switch", left, coef=level))
+    if left and positive and rng.random() < spec.p_capacity:
+        left -= 1
+        driver_specs[left] = _pick(spec.capacity_pool, rng)
+        ratio = float(rng.uniform(*spec.capacity_ratio))
+        rules.append(_TermPlan("capacity", left, coef=ratio))
+    # A closed target stays closed whatever the capacity: apply switches last
+    rules.reverse()
+    target_forecast = None
+    if left and rng.random() < spec.p_target_forecast:
+        left -= 1
+        target_forecast = left
+        roles[left] = "future"
+        issued[left] = _draw_issue(spec.forecast_error, rng)
+
+    edges, modulators = [], []
+    n_cov = len(driver_specs)
+    for term in terms:
+        if max(term.driver, term.partner or 0) >= left:
+            continue
+        driver = driver_specs[term.driver]
+        if driver.sign is not None:
+            term = term._replace(coef=driver.sign * abs(term.coef))
+        if term.partner is not None:
+            edges.append(term)
+            continue
+        if driver.scale != "window" and term.kind not in _REST_KINDS:
+            term = term._replace(kind="linear", param=None)
+        if roles[term.driver] == "future" and rng.random() < spec.p_lead:
+            lead = int(rng.integers(1, spec.max_lead + 1))
+            term = term._replace(lag=0, lead=lead)
+        if term.adstock is not None and rng.random() < spec.p_oscillation:
+            lo, hi = np.log(spec.oscillation_period)
+            term = term._replace(period=float(np.exp(rng.uniform(lo, hi))))
+        if rng.random() < spec.p_modulation:
+            depth = float(rng.uniform(*spec.modulation_depth))
+            term = term._replace(modulator=n_cov + len(modulators), depth=depth)
+            modulators.append((_pick(spec.modulator_pool, rng), _seeds(rng, 1)[0]))
+        edges.append(term)
+        if rng.random() < spec.p_rebound:
+            edges.append(
+                term._replace(
+                    coef=-float(rng.uniform(*spec.rebound)) * term.coef,
+                    lag=term.lag + 1,
+                    lead=0,
+                    adstock=float(rng.uniform(*_REBOUND_DECAY)),
+                    period=None,
+                )
+            )
+
+    special = {r.driver for r in rules} | {target_forecast}
+    for j in range(n_cov):
+        if j in special or roles[j] != "future" or driver_specs[j].scale != "window":
+            continue
+        if rng.random() < spec.p_issued:
+            issued[j] = _draw_issue(spec.forecast_error, rng)
+    count = None
+    if positive and rng.random() < spec.p_count:
+        lo, hi = np.log(spec.count_mean)
+        shape_lo, shape_hi = np.log(_COUNT_SHAPE)
+        count = {
+            "mean": float(np.exp(rng.uniform(lo, hi))),
+            "shape": float(np.exp(rng.uniform(shape_lo, shape_hi)))
+            if rng.random() < 0.5
+            else None,
+            "seed": _seeds(rng, 1)[0],
+        }
+    return {
+        "terms": [*edges, *rules],
+        "driver_specs": driver_specs,
+        "roles": roles,
+        "modulators": modulators,
+        "issued": issued,
+        "target_forecast": target_forecast,
+        "count": count,
+    }
+
+
+def _pick(pool: Sequence[GeneratorSpec], rng: np.random.Generator) -> GeneratorSpec:
+    return pool[int(rng.integers(len(pool)))]
+
+
+def _draw_issue(error: tuple[float, float], rng: np.random.Generator) -> dict[str, Any]:
+    """Configuration of one issued forecast."""
+    biased = rng.random() < _P_ISSUE_BIAS
+    return {
+        "error": float(np.exp(rng.uniform(*np.log(error)))),
+        "phi": float(rng.uniform(*_ISSUE_PHI)),
+        "growth": float(rng.uniform(*_ISSUE_GROWTH)),
+        "gain": float(rng.uniform(*_ISSUE_GAIN)) if biased else 1.0,
+        "offset": float(rng.normal(0.0, _ISSUE_OFFSET)) if biased else 0.0,
+        "seed": _seeds(rng, 1)[0],
+    }
+
+
+def _issue(
+    truth: np.ndarray,
+    mean: float,
+    std: float,
+    origin: int | None,
+    config: dict[str, Any],
+    stream: int = 0,
+) -> np.ndarray:
+    """An issued forecast of ``truth`` on the emitted window.
+
+    Before the origin (everywhere without one) it is an archive of forecasts
+    at a fixed lead: stationary AR(1) errors of relative std ``error``. After
+    it, one forecast run: fresh errors whose variance grows with the lead by
+    the factor ``1 + growth * lead / horizon``.
+    """
+    rng = np.random.default_rng([config["seed"], stream])
+    n = truth.shape[0]
+    errors = _unit_ar1(rng.standard_normal(n), config["phi"])
+    if origin is not None:
+        h = n - origin
+        fresh = _unit_ar1(rng.standard_normal(h), config["phi"])
+        lead = np.arange(1, h + 1) / h
+        errors[origin:] = fresh * np.sqrt(1.0 + config["growth"] * lead)
+    centered = config["gain"] * (truth - mean) + config["offset"] * std
+    return mean + centered + config["error"] * std * errors
+
+
+def _window_stats(x: np.ndarray, burn_in: int) -> tuple[float, float]:
+    """Mean and std on the calibration window; a degenerate std becomes 1."""
+    std = float(x[:burn_in].std())
+    return float(x[:burn_in].mean()), std if std >= MIN_STD else 1.0
+
+
+def _counts(
+    y: np.ndarray, burn_in: int, count: dict[str, Any], base: np.ndarray
+) -> tuple[np.ndarray, float] | None:
+    """Counts with expectation proportional to the non-negative ``y``, and the
+    factor used; None if the effect leaves too little of the ``base`` on the
+    calibration window to set a mean."""
+    rng = np.random.default_rng(count["seed"])
+    level = float(y[:burn_in].mean())
+    if level < max(MIN_STD, _MIN_COUNT_SHARE * float(base[:burn_in].mean())):
+        return None
+    factor = count["mean"] / level
+    expected = np.minimum(y * factor, _MAX_COUNT)
+    if count["shape"] is not None:
+        shape = count["shape"]
+        expected = expected * rng.gamma(shape, 1.0 / shape, size=y.shape[0])
+    expected = np.minimum(expected, _MAX_COUNT)
+    return rng.poisson(expected).astype(np.float64), factor
 
 
 def _plan_fixed(
@@ -2489,7 +3525,7 @@ def _plan_fixed(
     gid: int,
     attempt: int,
 ) -> _Plan:
-    length, total = prior._draw_length(rng)
+    length, total, origin = prior._draw_length(rng)
     n_inf = len(spec.drivers)
     specs = list(spec.drivers) + [
         spec.drivers[k % n_inf] for k in range(spec.n_distractors)
@@ -2508,10 +3544,7 @@ def _plan_fixed(
         base = base + spec.intercept
         return base + noise if noise is not None else base
 
-    terms = [
-        (t.kind, t.driver, t.partner, t.lag, t.partner_lag, t.coef, t.param, None)
-        for t in spec.terms
-    ]
+    terms = [_TermPlan(**t.__dict__) for t in spec.terms]
     data = {
         "specs": specs,
         "seeds": seeds,
@@ -2520,6 +3553,7 @@ def _plan_fixed(
         "persistence": 0.0,
         "target_ar": spec.target_ar,
         "composition": 0,
+        "positive": spec.target is not None and spec.target.positive,
         "share": 0.0,
         "log_std": 0.0,
         "order": order,
@@ -2528,41 +3562,60 @@ def _plan_fixed(
         "base_fn": base_fn,
         "driver_fn": lambda ser: _stack_drivers(ser, 0, n_drv, total),
     }
-    return _Plan(gid, attempt, length, total, requests, data)
+    return _Plan(gid, attempt, length, total, requests, data, origin)
 
 
 def _term_records(
-    terms: list[tuple], positions: list[int], offset: int
+    plan: _Plan, comp: dict, positions: list[int], offset: int
 ) -> list[dict[str, Any]]:
     """Recipe entries for terms whose drivers are recipe channels
     ``offset + driver``."""
     out = []
-    for kind, driver, partner, lag, partner_lag, coef, param, adstock in terms:
-        out.append(
-            {
-                "kind": kind,
-                "driver": offset + driver,
-                "partner": None if partner is None else offset + partner,
-                "lag": lag,
-                "partner_lag": partner_lag,
-                "coef": coef,
-                "param": param,
-                "adstock": adstock,
-                "driver_channel": positions[offset + driver],
-                "partner_channel": None
-                if partner is None
-                else positions[offset + partner],
+    hidden = plan.data.get("modulators", [])
+    n_drivers = len(positions) - offset
+    for term, reference in zip(plan.data["terms"], comp["reference"], strict=True):
+        partner = term.partner
+        entry = {
+            "kind": term.kind,
+            "driver": offset + term.driver,
+            "partner": None if partner is None else offset + partner,
+            "lag": term.lag,
+            "partner_lag": term.partner_lag,
+            "coef": term.coef,
+            "param": term.param,
+            "adstock": term.adstock,
+            "driver_channel": positions[offset + term.driver],
+            "partner_channel": None if partner is None else positions[offset + partner],
+        }
+        if term.lead:
+            entry["lead"] = term.lead
+        if term.period is not None:
+            entry["period"] = term.period
+        if term.modulator is not None:
+            spec, seed = hidden[term.modulator - n_drivers]
+            entry["modulator"] = {
+                "spec": spec.describe(),
+                "seed": seed,
+                "depth": term.depth,
+                "calibration_mean": float(comp["cal_mean"][term.modulator]),
+                "calibration_std": float(comp["cal_std"][term.modulator]),
             }
-        )
+        if term.kind in _RULE_KINDS:
+            # A capacity without a usable level on the calibration window is off
+            entry["reference"] = reference if np.isfinite(reference) else None
+        out.append(entry)
     return out
 
 
-def _regression_parts(comp: dict, burn_in: int, components: bool) -> dict | None:
+def _regression_parts(
+    comp: dict, burn_in: int, length: int, components: bool
+) -> dict | None:
     if not components:
         return None
+    window = slice(burn_in, burn_in + length)
     return {
-        "base": comp["base"][burn_in:].copy(),
-        "effect": comp["effect"][burn_in:].copy(),
+        "base": comp["base"][window].copy(),
+        "effect": comp["effect"][window].copy(),
     }
 
 
@@ -2578,55 +3631,95 @@ def _finish_regression(
     if comp is None or not comp["ok"]:
         return "composed target not finite or too large"
     d = plan.data
-    b = prior.burn_in
-    latent = np.vstack([comp["y"][None], *[s[None] for s in series[1:]]])
+    b, length, n_cov = prior.burn_in, plan.length, len(d["roles"])
+    multiplicative = comp["composition"] == "multiplicative"
+    parts = _regression_parts(comp, b, length, components)
+    # Leads bring emitted driver values into the last burn-in steps of the target
+    window = b - max((t.lead for t in d["terms"]), default=0)
+    expected = target = comp["y"]
+    factor = None
+    if d["count"] is not None:
+        counted = _counts(expected, window, d["count"], comp["base"])
+        if counted is None:
+            return "effect leaves no demand to count on the calibration window"
+        target, factor = counted
+        expected = expected * factor
+        if parts is not None:
+            parts["base"] *= factor
+            parts["effect"] *= 1.0 if multiplicative else factor
+    latent = np.vstack([target[None], *[s[None] for s in series[1 : 1 + n_cov]]])
+    for j, config in d["issued"].items():
+        of_target = j == d["target_forecast"]
+        truth = expected if of_target else series[1 + j]
+        mean, std = _window_stats(truth, window if of_target else b)
+        latent[1 + j, b : b + length] = _issue(
+            truth[b : b + length], mean, std, plan.origin, config
+        )
+    if (d["issued"] or factor is not None) and not _ok(latent[:, b : b + length]):
+        return "observed channels not finite or too large"
     roles = ["target", *d["roles"]]
-    channels, out_roles, position = prior._emit(latent, roles, d["order"])
-    parts = _regression_parts(comp, b, components)
+    channels, out_roles, position = prior._emit(latent, roles, d["order"], length)
     if not recipes:
         return channels, out_roles, {}, parts
-    multiplicative = comp["composition"] == "multiplicative"
+    informative = [j < d["n_inf"] for j in range(n_cov)]
+    for term, reference in zip(d["terms"], comp["reference"], strict=True):
+        if term.kind in _RULE_KINDS and not np.isfinite(reference):
+            informative[term.driver] = False
+    entries: list[dict[str, Any]] = [
+        {
+            "channel": position[0],
+            "role": "target",
+            "kind": "target",
+            "spec": d["target_spec"] and d["target_spec"].describe(),
+            "seed": d["seeds"][0],
+        }
+    ]
+    for j in range(n_cov):
+        entry = {
+            "channel": position[1 + j],
+            "role": d["roles"][j],
+            "kind": "covariate",
+            "informative": informative[j],
+            "spec": d["driver_specs"][j].describe(),
+            "seed": d["seeds"][1 + j],
+            "calibration_mean": float(comp["cal_mean"][j]),
+            "calibration_std": float(comp["cal_std"][j]),
+        }
+        if j == d["target_forecast"]:
+            entry = {k: entry[k] for k in ("channel", "role", "informative")}
+            entry["kind"] = "target_forecast"
+        if j in d["issued"]:
+            entry["issued"] = d["issued"][j]
+        entries.append(entry)
+    calibration = comp["calibration"]
+    if calibration == "null" and d["n_inf"]:
+        # Informative, but only through rules or a forecast of the target
+        calibration = "no_effect"
     recipe = {
-        "length": plan.length,
+        "length": length,
         "burn_in": b,
         "null": d["n_inf"] == 0,
         "driver_scale": "standardized",
-        "channels": [
-            {
-                "channel": position[0],
-                "role": "target",
-                "kind": "target",
-                "spec": d["target_spec"].describe(),
-                "seed": d["seeds"][0],
-            },
-            *[
-                {
-                    "channel": position[1 + j],
-                    "role": d["roles"][j],
-                    "kind": "covariate",
-                    "informative": j < d["n_inf"],
-                    "spec": d["driver_specs"][j].describe(),
-                    "seed": d["seeds"][1 + j],
-                    "calibration_mean": float(comp["cal_mean"][j]),
-                    "calibration_std": float(comp["cal_std"][j]),
-                }
-                for j in range(len(d["roles"]))
-            ],
-        ],
-        "terms": _term_records(d["terms"], position, offset=1),
+        "channels": entries,
+        "terms": _term_records(plan, comp, position, offset=1),
         "persistence": d["persistence"],
         "target_ar": d["target_ar"],
         "composition": comp["composition"],
         "fallback": "additive"
         if d["composition"] == 1 and not multiplicative
         else None,
-        "calibration": comp["calibration"],
+        "calibration": calibration,
         "effect_center": comp["center"],
         "effect_scale": comp["scale"],
         "requested_share": None if multiplicative else d["share"],
         "requested_log_std": d["log_std"] if multiplicative else None,
         "realized": comp["realized"],
     }
+    if any(d["scales"]):
+        recipe["unit_effect_scale"] = comp["unit_scale"]
+    if factor is not None:
+        recipe["count"] = {**d["count"], "factor": factor}
+        _rescale_truth(recipe, factor, not multiplicative)
     return channels, out_roles, recipe, parts
 
 
@@ -2646,8 +3739,8 @@ def _finish_fixed(
     n_drv = len(d["specs"])
     latent = np.vstack([comp["y"][None], *[s[None] for s in series[:n_drv]]])
     roles = ["target"] + [spec.role] * n_drv
-    channels, out_roles, position = prior._emit(latent, roles, d["order"])
-    parts = _regression_parts(comp, b, components)
+    channels, out_roles, position = prior._emit(latent, roles, d["order"], plan.length)
+    parts = _regression_parts(comp, b, plan.length, components)
     if not recipes:
         return channels, out_roles, {}, parts
     used = {i for t in spec.terms for i in t.drivers()}
@@ -2676,7 +3769,7 @@ def _finish_fixed(
                 for j in range(n_drv)
             ],
         ],
-        "terms": _term_records(d["terms"], position, offset=1),
+        "terms": _term_records(plan, comp, position, offset=1),
         "intercept": spec.intercept,
         "noise_std": spec.noise_std,
         "target_ar": spec.target_ar,
@@ -2692,7 +3785,7 @@ def _plan_coupled(
     gid: int,
     attempt: int,
 ) -> _Plan:
-    length, total = prior._draw_length(rng)
+    length, total, origin = prior._draw_length(rng)
     n = int(rng.integers(spec.n_channels[0], spec.n_channels[1] + 1))
     base_spec = spec.base_pool[int(rng.integers(len(spec.base_pool)))]
     seeds = _seeds(rng, n)
@@ -2718,9 +3811,15 @@ def _plan_coupled(
                     "eps": rng.normal(size=total),
                 }
             )
+    target = None
     if spec.targets == "all":
         roles = ["target"] * n
-        target = None
+    elif spec.targets == "followers":
+        followers = {pair["dst"] for pair in leadlag}
+        leaders = {pair["src"] for pair in leadlag} - followers
+        roles = ["target"] * n
+        for j in sorted(leaders):
+            roles[j] = "future" if rng.random() < spec.p_known_future else "past"
     else:
         target = int(rng.integers(n))
         roles = [
@@ -2740,7 +3839,9 @@ def _plan_coupled(
         "order": order,
         "request_channels": list(range(n)),
     }
-    return _Plan(gid, attempt, length, total, [(base_spec, s) for s in seeds], data)
+    return _Plan(
+        gid, attempt, length, total, [(base_spec, s) for s in seeds], data, origin
+    )
 
 
 def _finish_coupled(
@@ -2798,7 +3899,9 @@ def _finish_coupled(
             out = np.where(occurs, np.exp(out), 0.0)
     if not _ok(out[:, b:]):
         return "coupled channels not finite or too large"
-    channels, out_roles, position = prior._emit(out, d["roles"], d["order"])
+    channels, out_roles, position = prior._emit(
+        out, d["roles"], d["order"], plan.length
+    )
     if not recipes:
         return channels, out_roles, {}, None
     target = d["target"]
@@ -2873,7 +3976,7 @@ def _plan_varx(
     gid: int,
     attempt: int,
 ) -> _Plan:
-    length, total = prior._draw_length(rng)
+    length, total, origin = prior._draw_length(rng)
     n = int(rng.integers(spec.n_targets[0], spec.n_targets[1] + 1))
     clusters = None if spec.n_clusters is None else np.arange(n) * spec.n_clusters // n
     if spec.coef_matrices is not None:
@@ -2900,7 +4003,7 @@ def _plan_varx(
     }
     n_channels = n + spec.n_shared + n * (spec.n_future + spec.n_past)
     data["order"] = rng.permutation(n_channels)
-    return _Plan(gid, attempt, length, total, [], data)
+    return _Plan(gid, attempt, length, total, [], data, origin)
 
 
 def _finish_varx(
@@ -2947,7 +4050,9 @@ def _finish_varx(
                 latent.append(values[:, i, k])
                 layout.append({"kind": kind, "series": i, "index": k})
                 roles.append(role)
-    channels, out_roles, position = prior._emit(np.stack(latent), roles, d["order"])
+    channels, out_roles, position = prior._emit(
+        np.stack(latent), roles, d["order"], plan.length
+    )
     if not recipes:
         return channels, out_roles, {}, None
     for j, entry in enumerate(layout):
@@ -2975,6 +4080,214 @@ def _finish_varx(
     return channels, out_roles, recipe, None
 
 
+def _plan_energy(
+    prior: GroupPrior,
+    spec: EnergySpec,
+    rng: np.random.Generator,
+    gid: int,
+    attempt: int,
+) -> _Plan:
+    """Lengths, roles and seeds; the weather itself is drawn at the finish."""
+    length, total, origin = prior._draw_length(rng)
+    target = spec.targets[int(rng.integers(len(spec.targets)))]
+    kinds = _ENERGY_COVARIATES[target]
+    lo, hi = spec.n_covariates
+    n_cov = min(int(rng.integers(lo, hi + 1)), len(kinds))
+    chosen = [kinds[0], *(kinds[1 + i] for i in rng.permutation(len(kinds) - 1))]
+    lo, hi = spec.n_distractors
+    n_far = int(rng.integers(lo, hi + 1))
+    far = [
+        _ENERGY_WEATHER[int(rng.integers(len(_ENERGY_WEATHER)))] for _ in range(n_far)
+    ]
+    layout = [(kind, False) for kind in chosen[:n_cov]] + [(k, True) for k in far]
+    data = {
+        "target": target,
+        "layout": layout,
+        "roles": [
+            "future" if rng.random() < spec.p_known_future else "past" for _ in layout
+        ],
+        "issue": _draw_issue(spec.forecast_error, rng),
+        "noise": float(rng.uniform(*spec.noise)),
+        "scale": float(10.0 ** rng.uniform(*spec.log10_scale)),
+        "utc_offset": int(rng.integers(-11, 13)),
+        "season_shift": int(rng.integers(365)),
+        "order": rng.permutation(1 + len(layout)),
+        "rng": rng,
+    }
+    return _Plan(gid, attempt, length, total, [], data, origin)
+
+
+# Covariates of each energy target; the first always enters its response
+_ENERGY_COVARIATES: dict[str, tuple[str, ...]] = {
+    "load": ("temperature", "irradiance", "cloud", "wind_speed"),
+    "solar": ("irradiance", "cloud", "temperature"),
+    "wind": ("wind_speed", "temperature"),
+    "price": ("load", "renewables", "wind_speed"),
+}
+_ENERGY_WEATHER = ("temperature", "irradiance", "cloud", "wind_speed")
+_ENERGY_NONNEGATIVE = frozenset(
+    {"load", "solar", "wind", "renewables", "irradiance", "cloud", "wind_speed"}
+)
+
+
+def _finish_energy(
+    prior: GroupPrior,
+    spec: EnergySpec,  # noqa: ARG001 (shared finisher signature)
+    plan: _Plan,
+    series: list[np.ndarray],  # noqa: ARG001 (shared finisher signature)
+    comp: dict | None,  # noqa: ARG001 (shared finisher signature)
+    recipes: bool,
+    components: bool,  # noqa: ARG001 (shared finisher signature)
+):
+    from synforecast.presets import _steps_per_day
+
+    d, b, rng = plan.data, prior.burn_in, plan.data["rng"]
+    steps_per_day = _steps_per_day(prior.freq)
+    assert steps_per_day is not None
+    start = pd.Timestamp(prior._timestamps(1)[0])
+    calendar = SiteCalendar.build(
+        start.hour + start.minute / 60.0 + start.second / 3600.0 + d["utc_offset"],
+        start.day_of_week,
+        start.day_of_year + d["season_shift"],
+        steps_per_day,
+        -b,
+        plan.total,
+    )
+    weather, site = draw_site(rng, calendar)
+
+    def issued(truth: Weather, stream: int) -> Weather:
+        """The group's forecast system applied to a site's latent weather."""
+        fields = {}
+        for k, name in enumerate(("cloud_z", "temperature", "wind_z")):
+            x = getattr(truth, name)
+            mean, std = _window_stats(x, b)
+            fields[name] = x.copy()
+            fields[name][b:] = _issue(
+                x[b:], mean, std, plan.origin, d["issue"], stream + k
+            )
+        return replace(truth, **fields)
+
+    forecast = issued(weather, 0)
+    kind = d["target"]
+    record: dict[str, Any]
+    solar_share = 0.0
+    response: Any
+    if kind == "load":
+        load = LoadResponse(rng, calendar)
+        solar = SolarResponse(rng)
+        if rng.random() < 0.3:
+            solar_share = float(rng.uniform(0.05, 0.4))
+
+        def response(w: Weather) -> np.ndarray:
+            out = load(w)
+            return out - solar_share * solar(w) if solar_share else out
+
+        record = {**load.record, "embedded_solar_share": solar_share}
+        d["net_load"] = solar_share > 0
+        if solar_share:
+            record["solar"] = solar.record
+    elif kind == "solar":
+        response = SolarResponse(rng)
+        record = response.record
+    elif kind == "wind":
+        response = WindResponse(rng)
+        record = response.record
+    else:
+        response = PriceResponse(rng, calendar, weather, b)
+        record = response.record
+    signal = response(weather)
+    phi = calendar.per_step(float(rng.uniform(0.3, 0.9)))
+    noise = d["noise"] * _unit_ar1(rng.standard_normal(plan.total), phi)
+    if kind == "price":
+        y = signal + noise * _window_stats(signal, b)[1]
+        scale = 1.0
+    else:
+        y = signal * (1.0 + noise)
+        scale = d["scale"]
+    y = y * scale
+
+    def covariate(name: str, w: Weather) -> np.ndarray:
+        if name == "load":
+            return response.load(w)
+        if name == "renewables":
+            return response.renewables(w)
+        return getattr(w, name)
+
+    relevant = {
+        "load": {"temperature"} | ({"irradiance", "cloud"} if solar_share else set()),
+        "solar": {"irradiance", "cloud", "temperature"},
+        "wind": {"wind_speed"},
+        "price": {"load", "renewables", "wind_speed"},
+    }[kind]
+    far = far_forecast = None
+    far_site = None
+    if any(distractor for _, distractor in d["layout"]):
+        far, far_site = draw_site(rng, calendar)
+        far_forecast = issued(far, 3)
+    latent = [y]
+    for (name, distractor), role in zip(d["layout"], d["roles"], strict=True):
+        if distractor:
+            source = far_forecast if role == "future" else far
+        else:
+            source = forecast if role == "future" else weather
+        assert source is not None
+        latent.append(covariate(name, source))
+    values = np.stack(latent)
+    if not _ok(values[:, b:]):
+        return "energy channels not finite or too large"
+    channels, out_roles, position = prior._emit(
+        values, ["target", *d["roles"]], d["order"], plan.length
+    )
+    informative = [
+        not distractor and name in relevant for name, distractor in d["layout"]
+    ]
+    d["informative"] = {j for j, used in enumerate(informative) if used}
+    if not recipes:
+        return channels, out_roles, {}, None
+    entries: list[dict[str, Any]] = [
+        {
+            "channel": position[0],
+            "role": "target",
+            "kind": "target",
+            "variable": kind,
+        }
+    ]
+    for j, ((name, distractor), role) in enumerate(
+        zip(d["layout"], d["roles"], strict=True)
+    ):
+        entries.append(
+            {
+                "channel": position[1 + j],
+                "role": role,
+                "kind": "covariate",
+                "variable": name,
+                "informative": informative[j],
+                "site": "unrelated" if distractor else "target",
+                "observed_as": "forecast" if role == "future" else "measurement",
+            }
+        )
+    process = {
+        "site": site,
+        "response": record,
+        "noise": d["noise"],
+        "scale": scale,
+        "utc_offset": d["utc_offset"],
+        "season_shift": d["season_shift"],
+        "issued": d["issue"],
+    }
+    if far_site is not None:
+        process["unrelated_site"] = far_site
+    recipe = {
+        "length": plan.length,
+        "burn_in": b,
+        "null": False,
+        "channels": entries,
+        "process": _jsonable(process),
+        "fallback": None,
+    }
+    return channels, out_roles, recipe, None
+
+
 # ---------------------------------------------------------------------------
 # Overlays: which channels receive shared events, and local draws
 # ---------------------------------------------------------------------------
@@ -2984,23 +4297,27 @@ def _informative_drivers(mechanism: Mechanism, plan: _Plan) -> set[int]:
     """Driver indices (0-based) that enter the target, for regression mechanisms."""
     if mechanism.kind == "regression":
         return set(range(plan.data["n_inf"]))
+    if mechanism.kind == "energy":
+        return plan.data["informative"]
     used = set()
     for term in plan.data["terms"]:
-        used.add(int(term[1]))
-        if term[2] is not None:
-            used.add(int(term[2]))
+        used.add(int(term.driver))
+        if term.partner is not None:
+            used.add(int(term.partner))
     return used
 
 
 def _request_kinds(mechanism: Mechanism, plan: _Plan) -> list[str]:
-    """'target', 'informative' or 'covariate' for every latent series a plan
+    """'target', 'informative', 'covariate' or 'hidden' for every latent series a plan
     draws (shared events with ``apply_to='drivers'``)."""
     kind = mechanism.kind
     if kind == "regression":
         informative = _informative_drivers(mechanism, plan)
-        return ["target"] + [
-            "informative" if j in informative else "covariate"
-            for j in range(len(plan.requests) - 1)
+        n_cov = len(plan.data["roles"])
+        return [
+            "target",
+            *("informative" if j in informative else "covariate" for j in range(n_cov)),
+            *["hidden"] * (len(plan.requests) - 1 - n_cov),
         ]
     if kind == "fixed":
         informative = _informative_drivers(mechanism, plan)
@@ -3010,12 +4327,32 @@ def _request_kinds(mechanism: Mechanism, plan: _Plan) -> list[str]:
         ]
         return kinds + ["target"] * (len(plan.requests) - n_drv)
     if kind == "coupled":
-        target = plan.data["target"]
         return [
-            "target" if target is None or j == target else "informative"
-            for j in range(len(plan.requests))
+            "target" if role == "target" else "informative"
+            for role in plan.data["roles"]
         ]
     raise ValueError(f"{kind} groups have no drawn latent series to overlay")
+
+
+def _nonnegative_rows(mechanism: Mechanism, plan: _Plan) -> np.ndarray:
+    """Which channels, in latent order (before the shuffle), are non-negative by
+    definition: they are never emitted below zero."""
+    d = plan.data
+    if mechanism.kind == "coupled":
+        return np.full(len(d["roles"]), d["base_spec"].positive)
+    if mechanism.kind == "energy":
+        names = [d["target"], *(name for name, _ in d["layout"])]
+        rows = np.array([name in _ENERGY_NONNEGATIVE for name in names])
+        # Load net of the site's own solar generation can be negative
+        rows[0] &= not d.get("net_load", False)
+        return rows
+    if mechanism.kind in ("regression", "fixed"):
+        specs = d["driver_specs"] if mechanism.kind == "regression" else d["specs"]
+        rows = np.array([d["positive"], *(spec.positive for spec in specs)])
+        if d.get("target_forecast") is not None:
+            rows[1 + d["target_forecast"]] = d["positive"]
+        return rows
+    return np.zeros(len(plan.data["order"]), dtype=bool)
 
 
 def _channel_kinds(
@@ -3023,7 +4360,7 @@ def _channel_kinds(
 ) -> list[str]:
     """'target', 'informative' or 'covariate' for every emitted channel;
     every covariate of coupled and VARX groups counts as informative."""
-    if mechanism.kind not in ("regression", "fixed"):
+    if mechanism.kind not in ("regression", "fixed", "energy"):
         return ["target" if r == "target" else "informative" for r in roles]
     informative = _informative_drivers(mechanism, plan)
     order = np.asarray(plan.data["order"])
@@ -3037,6 +4374,8 @@ def _channel_kinds(
 
 
 def _receives(kind: str, channels: str) -> bool:
+    if kind == "hidden":
+        return False
     if channels == "all":
         return True
     if channels == "covariates":
@@ -3077,12 +4416,14 @@ _PLANNERS = {
     "fixed": _plan_fixed,
     "coupled": _plan_coupled,
     "varx": _plan_varx,
+    "energy": _plan_energy,
 }
 _FINISHERS = {
     "regression": _finish_regression,
     "fixed": _finish_fixed,
     "coupled": _finish_coupled,
     "varx": _finish_varx,
+    "energy": _finish_energy,
 }
 
 

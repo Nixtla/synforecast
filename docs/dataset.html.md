@@ -35,6 +35,11 @@ description: Dataset composition and augmentation
       members:
         - apply
 
+::: synforecast.augment.CovariateEffects
+    options:
+      members:
+        - apply
+
 ::: synforecast.augment.analyze
 
 ::: synforecast.dataset.SynAugment

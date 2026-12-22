@@ -1,6 +1,6 @@
 ---
 title: Domain-Specific Generators
-description: IntermittentDemand, IoTSensor, EnergyLoad, StateSpace, DailyActiveUsers, VitalSigns, and Clickstream generators
+description: IntermittentDemand, IoTSensor, EnergyLoad, StateSpace, DailyActiveUsers, VitalSigns, Clickstream, Event, Step, Price, and Schedule generators
 ---
 
 ::: synforecast.generators.intermittent_demand.IntermittentDemandGenerator
@@ -45,3 +45,23 @@ description: IntermittentDemand, IoTSensor, EnergyLoad, StateSpace, DailyActiveU
         - generate_full_metrics
         - generate_funnel
         - get_model_info
+
+::: synforecast.generators.event.EventGenerator
+    options:
+      members:
+        - generate_single_series
+
+::: synforecast.generators.step.StepGenerator
+    options:
+      members:
+        - generate_single_series
+
+::: synforecast.generators.price.PriceGenerator
+    options:
+      members:
+        - generate_single_series
+
+::: synforecast.generators.schedule.ScheduleGenerator
+    options:
+      members:
+        - generate_single_series

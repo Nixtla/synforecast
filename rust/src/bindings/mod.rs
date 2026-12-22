@@ -1,5 +1,6 @@
 pub mod augmentation;
 pub mod batch;
+pub mod covariates;
 pub mod distributions;
 pub mod domain;
 pub mod groups;

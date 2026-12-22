@@ -1,9 +1,10 @@
 //! Kernels behind `synforecast.groups`: pooled series draws, effect
 //! composition, and the recursive filters of grouped tasks.
 //!
-//! Every kernel is causal: the output at time `t` reads inputs at or before
-//! `t`, plus statistics of the first `burn_in` steps (the calibration window),
-//! which the Python side discards.
+//! Apart from terms with a lead, which read their driver ahead, every kernel is
+//! causal: the output at time `t` reads inputs at or before `t`, plus
+//! statistics of the first `burn_in` steps (the calibration window), which the
+//! Python side discards.
 
 use rayon::prelude::*;
 
@@ -28,12 +29,29 @@ pub const KIND_THRESHOLD: u8 = 5;
 pub const KIND_HINGE: u8 = 6;
 pub const KIND_PRODUCT: u8 = 7;
 pub const KIND_GATE: u8 = 8;
+pub const KIND_VSHAPE: u8 = 9;
+pub const KIND_DIFFERENCE: u8 = 10;
+/// Rules act on the composed target instead of adding to the effect.
+pub const KIND_SWITCH: u8 = 11;
+pub const KIND_CAPACITY: u8 = 12;
+
+/// Drivers are standardized with calibration-window statistics.
+pub const SCALE_WINDOW: u8 = 0;
+/// Drivers enter terms as they are (events, indicators).
+pub const SCALE_UNIT: u8 = 1;
+/// Drivers enter as relative deviations from their calibration-window mean,
+/// in units of [`RELATIVE_UNIT`].
+pub const SCALE_RELATIVE: u8 = 2;
+/// The relative change that counts as one unit under [`SCALE_RELATIVE`].
+pub const RELATIVE_UNIT: f64 = 0.2;
 
 pub const CAL_CALIBRATED: i32 = 0;
 pub const CAL_NULL: i32 = 1;
 pub const CAL_NOMINAL_EFFECT: i32 = 2;
 pub const CAL_NOMINAL_BASE: i32 = 3;
 pub const CAL_FIXED: i32 = 4;
+/// Every term reads a unit or relative driver, so nothing was calibrated.
+pub const CAL_UNIT: i32 = 5;
 
 pub const COMP_ADDITIVE: i32 = 0;
 pub const COMP_MULTIPLICATIVE: i32 = 1;
@@ -199,17 +217,37 @@ fn ok(x: &[f64]) -> bool {
     x.iter().all(|v| v.is_finite() && v.abs() < MAX_ABS)
 }
 
-/// Whether every applied log multiplier `scale * e` is within [-MAX_LOG_MULTIPLIER, MAX_LOG_MULTIPLIER].
-fn multiplier_ok(effect: &[f64], scale: f64) -> bool {
-    effect
-        .iter()
-        .all(|e| (scale * e).abs() <= MAX_LOG_MULTIPLIER)
+/// Whether every applied log multiplier is within [-MAX_LOG_MULTIPLIER, MAX_LOG_MULTIPLIER].
+fn multiplier_ok(applied: &[f64]) -> bool {
+    applied.iter().all(|e| e.abs() <= MAX_LOG_MULTIPLIER)
+}
+
+/// Second-order filter with unit gain and poles `decay * exp(+-2 pi i / period)`,
+/// started at the steady state of `x[0]`: a damped oscillation around the input.
+pub fn oscillation_filter(x: &mut [f64], decay: f64, period: f64) {
+    let Some(&first) = x.first() else { return };
+    let a1 = 2.0 * decay * (std::f64::consts::TAU / period).cos();
+    let a2 = -decay * decay;
+    let gain = 1.0 - a1 - a2;
+    let (mut y1, mut y2) = (first, first);
+    for v in x.iter_mut() {
+        let y = a1 * y1 + a2 * y2 + gain * *v;
+        y2 = y1;
+        y1 = y;
+        *v = y;
+    }
 }
 
 /// `x[t - lag]`, holding the first value before the start (no wrap-around).
 #[inline]
 fn lagged(x: &[f64], t: usize, lag: usize) -> f64 {
     x[t.saturating_sub(lag)]
+}
+
+/// `x[t - lag + lead]`, holding the first and last values outside the path.
+#[inline]
+fn shifted(x: &[f64], t: usize, lag: usize, lead: usize) -> f64 {
+    x[(t + lead).saturating_sub(lag).min(x.len() - 1)]
 }
 
 /// One effect term (see `synforecast.groups.Term`).
@@ -223,6 +261,20 @@ pub struct Term {
     pub coef: f64,
     pub param: Option<f64>,
     pub adstock: Option<f64>,
+    /// Steps by which the effect anticipates the driver.
+    pub lead: usize,
+    /// Period of a damped oscillation; needs `adstock` (the decay).
+    pub period: Option<f64>,
+    /// Hidden driver row and depth of a slowly varying coefficient,
+    /// `coef * (1 + depth * tanh(z))`.
+    pub modulator: Option<(usize, f64)>,
+}
+
+impl Term {
+    /// Whether the term is a rule on the composed target.
+    fn is_rule(&self) -> bool {
+        matches!(self.kind, KIND_SWITCH | KIND_CAPACITY)
+    }
 }
 
 fn edge(kind: u8, x: f64, param: Option<f64>) -> f64 {
@@ -237,6 +289,7 @@ fn edge(kind: u8, x: f64, param: Option<f64>) -> f64 {
         KIND_ABS_SQRT => x.abs().sqrt(),
         KIND_THRESHOLD => f64::from(u8::from(x > param.unwrap_or(0.0))),
         KIND_HINGE => (x - param.unwrap_or(0.0)).max(0.0),
+        KIND_VSHAPE => (x - param.unwrap_or(0.0)).abs(),
         _ => f64::NAN,
     }
 }
@@ -266,14 +319,29 @@ fn term_values(term: &Term, z: &[f64], t_len: usize) -> Vec<f64> {
                 })
                 .collect()
         }
+        (KIND_DIFFERENCE, _) => (0..t_len)
+            .map(|t| {
+                let now = shifted(x, t, term.lag, term.lead);
+                now - shifted(x, t, term.lag + 1, term.lead)
+            })
+            .collect(),
         _ => (0..t_len)
-            .map(|t| edge(term.kind, lagged(x, t, term.lag), term.param))
+            .map(|t| edge(term.kind, shifted(x, t, term.lag, term.lead), term.param))
             .collect(),
     };
     out.iter_mut().for_each(|v| *v *= term.coef);
-    if let Some(decay) = term.adstock {
-        ar_filter_steady(&mut out, decay);
-        out.iter_mut().for_each(|v| *v *= 1.0 - decay);
+    match (term.adstock, term.period) {
+        (Some(decay), Some(period)) => oscillation_filter(&mut out, decay, period),
+        (Some(decay), None) => {
+            ar_filter_steady(&mut out, decay);
+            out.iter_mut().for_each(|v| *v *= 1.0 - decay);
+        }
+        _ => {}
+    }
+    if let Some((m, depth)) = term.modulator {
+        out.iter_mut()
+            .zip(row(m))
+            .for_each(|(v, z)| *v *= 1.0 + depth * z.tanh());
     }
     out
 }
@@ -291,6 +359,12 @@ pub struct ComposeInput<'a> {
     pub composition: i32,
     pub share: f64,
     pub log_std: f64,
+    /// Scale mode of every driver row; empty means [`SCALE_WINDOW`].
+    pub driver_scale: &'a [u8],
+    /// The target rests at zero, so switches close it to zero.
+    pub positive: bool,
+    /// Trailing steps drawn for leads and discarded with the burn-in.
+    pub tail: usize,
 }
 
 /// Outputs of one group's composition.
@@ -306,6 +380,57 @@ pub struct ComposeOutput {
     pub composition: i32,
     pub ok: bool,
     pub realized: f64,
+    /// Scale of the terms on unit and relative drivers.
+    pub unit_scale: f64,
+    /// Per term: the rest level of a switch, the target units per driver unit
+    /// of a capacity (NaN when it could not be applied), NaN otherwise.
+    pub rule_reference: Vec<f64>,
+}
+
+/// Apply switches and capacities to the composed target, in term order.
+///
+/// A switch closes the target while its driver is positive: `coef` is the
+/// share of the distance to the rest level that is kept. A capacity caps the
+/// target at `coef` times the driver; with `calibrate` both sides are first
+/// expressed relative to their calibration-window means.
+fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -> Vec<f64> {
+    let t_len = y.len();
+    let mut reference = vec![f64::NAN; input.terms.len()];
+    for (r, term) in reference.iter_mut().zip(input.terms) {
+        let x = &input.drivers[term.driver * t_len..(term.driver + 1) * t_len];
+        let at = |t: usize| shifted(x, t, term.lag, term.lead);
+        match term.kind {
+            KIND_SWITCH => {
+                let rest = if input.positive || !calibrate {
+                    0.0
+                } else {
+                    y[..b].iter().copied().fold(f64::INFINITY, f64::min)
+                };
+                for (t, v) in y.iter_mut().enumerate() {
+                    if at(t) > 0.0 {
+                        *v = rest + term.coef * (*v - rest);
+                    }
+                }
+                *r = rest;
+            }
+            KIND_CAPACITY => {
+                let mut units = term.coef;
+                if calibrate {
+                    let (my, mx) = (mean(&y[..b]), mean(&x[..b]));
+                    if my < MIN_STD || mx < MIN_STD {
+                        continue;
+                    }
+                    units *= my / mx;
+                }
+                for (t, v) in y.iter_mut().enumerate() {
+                    *v = v.min(units * at(t));
+                }
+                *r = units;
+            }
+            _ => {}
+        }
+    }
+    reference
 }
 
 /// Compose one group's target from its base and drivers.
@@ -316,19 +441,36 @@ pub struct ComposeOutput {
 /// composition (a non-finite or too large target, or a multiplier outside
 /// [1/MAX_ABS, MAX_ABS] on the emitted window) falls back to additive. Without `calibrate` (fixed
 /// regressions), terms act on raw drivers with their literal coefficients.
+///
+/// Terms on unit or relative drivers are not calibrated: events are too sparse
+/// for window statistics, so one unit of such a term has the size one standard
+/// deviation of a calibrated effect has. A `positive` target is floored at zero
+/// after target AR feedback; rules then act on it.
 pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> ComposeOutput {
     let t_len = input.base.len();
     let b = burn_in.min(t_len);
+    let end = t_len.saturating_sub(input.tail).max(b);
     let k = input.n_drivers;
+    let mode = |i: usize| input.driver_scale.get(i).copied().unwrap_or(SCALE_WINDOW);
+    // Leads read ahead: keep statistics of the effect and of the composed
+    // target off the emitted window.
+    let ahead = input.terms.iter().map(|t| t.lead).max().unwrap_or(0);
+    let eb = b.saturating_sub(ahead);
 
     let mut cal_mean = vec![0.0; k];
     let mut cal_std = vec![1.0; k];
     let z: Vec<f64> = if calibrate {
         let mut z = input.drivers.to_vec();
         for i in 0..k {
+            if mode(i) == SCALE_UNIT {
+                continue;
+            }
             let row = &mut z[i * t_len..(i + 1) * t_len];
             let m = mean(&row[..b]);
             let mut s = std(&row[..b]);
+            if mode(i) == SCALE_RELATIVE {
+                s = RELATIVE_UNIT * m.abs();
+            }
             if s < MIN_STD {
                 s = 1.0;
             }
@@ -342,19 +484,39 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
     };
 
     let mut effect = vec![0.0; t_len];
-    for term in input.terms {
+    let mut unit_effect: Option<Vec<f64>> = None;
+    let mut calibrated_terms = 0usize;
+    for term in input.terms.iter().filter(|t| !t.is_rule()) {
         let v = term_values(term, &z, t_len);
-        effect.iter_mut().zip(&v).for_each(|(e, x)| *e += x);
+        let unit = calibrate
+            && (mode(term.driver) != SCALE_WINDOW
+                || term.partner.is_some_and(|p| mode(p) != SCALE_WINDOW));
+        let sum = if unit {
+            unit_effect.get_or_insert_with(|| vec![0.0; t_len])
+        } else {
+            calibrated_terms += 1;
+            &mut effect
+        };
+        sum.iter_mut().zip(&v).for_each(|(e, x)| *e += x);
     }
     ar_filter_steady(&mut effect, input.persistence);
+    if let Some(u) = unit_effect.as_mut() {
+        ar_filter_steady(u, input.persistence);
+        // Unit gain, so persistence spreads an event without inflating it.
+        u.iter_mut().for_each(|v| *v *= 1.0 - input.persistence);
+    }
 
     let (center, effect_std, base_calibration) = if calibrate {
-        let center = mean(&effect[..b]);
+        let center = mean(&effect[..eb]);
         effect.iter_mut().for_each(|v| *v -= center);
-        let mut effect_std = std(&effect[..b]);
+        let mut effect_std = std(&effect[..eb]);
         let mut calibration = CAL_CALIBRATED;
-        if input.terms.is_empty() {
-            calibration = CAL_NULL;
+        if calibrated_terms == 0 {
+            calibration = if unit_effect.is_some() {
+                CAL_UNIT
+            } else {
+                CAL_NULL
+            };
             effect_std = 1.0;
         } else if effect_std < MIN_STD {
             calibration = CAL_NOMINAL_EFFECT;
@@ -365,8 +527,8 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
         (0.0, 1.0, CAL_FIXED)
     };
 
-    // Returns (target, scale, calibration) for one composition.
-    let compose_with = |composition: i32| -> (Vec<f64>, f64, i32) {
+    // Returns (target, applied effect, scale, calibration) for one composition.
+    let compose_with = |composition: i32| -> (Vec<f64>, Vec<f64>, f64, i32) {
         let mut calibration = base_calibration;
         let scale = if !calibrate {
             1.0
@@ -382,41 +544,57 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
             }
             (input.share / (1.0 - input.share)).sqrt() * base_std / effect_std
         };
+        let mut applied: Vec<f64> = effect.iter().map(|e| scale * e).collect();
+        if let Some(u) = &unit_effect {
+            let unit_scale = scale * effect_std;
+            applied
+                .iter_mut()
+                .zip(u)
+                .for_each(|(a, e)| *a += unit_scale * e);
+        }
         let mut y: Vec<f64> = if composition == COMP_MULTIPLICATIVE {
             input
                 .base
                 .iter()
-                .zip(&effect)
-                .map(|(b, e)| b * (scale * e).exp())
+                .zip(&applied)
+                .map(|(b, e)| b * e.exp())
                 .collect()
         } else {
             input
                 .base
                 .iter()
-                .zip(&effect)
-                .map(|(b, e)| b + scale * e)
+                .zip(&applied)
+                .map(|(b, e)| b + e)
                 .collect()
         };
         ar_filter_steady(&mut y, input.target_ar);
-        (y, scale, calibration)
+        if input.positive {
+            // Before the rules, whose references then describe the real target.
+            // NaN and values past the limit stay, for the check to reject.
+            y.iter_mut()
+                .filter(|v| (-MAX_ABS..0.0).contains(*v))
+                .for_each(|v| *v = 0.0);
+        }
+        (y, applied, scale, calibration)
     };
 
     let mut composition = input.composition;
-    let (mut y, mut scale, mut calibration) = compose_with(composition);
+    let (mut y, mut applied, mut scale, mut calibration) = compose_with(composition);
     let mut good =
-        ok(&y[b..]) && (composition != COMP_MULTIPLICATIVE || multiplier_ok(&effect[b..], scale));
+        ok(&y[b..end]) && (composition != COMP_MULTIPLICATIVE || multiplier_ok(&applied[b..end]));
     if !good && composition == COMP_MULTIPLICATIVE {
         composition = COMP_ADDITIVE;
-        (y, scale, calibration) = compose_with(composition);
-        good = ok(&y[b..]);
+        (y, applied, scale, calibration) = compose_with(composition);
+        good = ok(&y[b..end]);
     }
+    let rule_reference = apply_rules(input, &mut y, eb, calibrate);
+    good = good && ok(&y[b..end]);
 
-    let applied: Vec<f64> = effect.iter().map(|e| scale * e).collect();
     let realized = if composition == COMP_MULTIPLICATIVE {
-        std(&applied[b..])
+        std(&applied[b..end])
     } else {
-        let ve = var(&applied[b..]);
-        let vb = var(&input.base[b..]);
+        let ve = var(&applied[b..end]);
+        let vb = var(&input.base[b..end]);
         if ve + vb > 0.0 {
             ve / (ve + vb)
         } else {
@@ -434,6 +612,8 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
         composition,
         ok: good,
         realized,
+        unit_scale: scale * effect_std,
+        rule_reference,
     }
 }
 
@@ -504,7 +684,150 @@ mod tests {
             coef: 1.0,
             param: None,
             adstock: None,
+            lead: 0,
+            period: None,
+            modulator: None,
         }
+    }
+
+    /// An uncalibrated group: zero base, one driver, one term.
+    fn fixed<'a>(base: &'a [f64], drivers: &'a [f64], terms: &'a [Term]) -> ComposeInput<'a> {
+        ComposeInput {
+            base,
+            drivers,
+            n_drivers: drivers.len() / base.len(),
+            terms,
+            persistence: 0.0,
+            target_ar: 0.0,
+            composition: COMP_ADDITIVE,
+            share: 0.5,
+            log_std: 0.2,
+            driver_scale: &[],
+            positive: false,
+            tail: 0,
+        }
+    }
+
+    #[test]
+    fn flooring_keeps_invalid_targets_invalid() {
+        let base = [1.0; 6];
+        let drivers = [2.0; 6];
+        let linear = |coef: f64| Term {
+            coef,
+            ..term(KIND_LINEAR)
+        };
+        let run = |terms: &[Term]| {
+            let input = ComposeInput {
+                positive: true,
+                ..fixed(&base, &drivers, terms)
+            };
+            compose(&input, 2, false)
+        };
+        let floored = run(&[linear(-1.0)]);
+        assert!(floored.ok && floored.y.iter().all(|v| *v == 0.0));
+        // inf - inf, -inf and a value past the limit
+        assert!(!run(&[linear(1e308), linear(-1e308)]).ok);
+        assert!(!run(&[linear(-1e308)]).ok);
+        assert!(!run(&[linear(-1e9)]).ok);
+    }
+
+    #[test]
+    fn leads_and_differences_read_the_right_steps() {
+        let z: Vec<f64> = (0..6).map(|i| f64::from(i * i)).collect();
+        let lead = Term {
+            lead: 2,
+            ..term(KIND_LINEAR)
+        };
+        assert_eq!(
+            term_values(&lead, &z, 6),
+            vec![4.0, 9.0, 16.0, 25.0, 25.0, 25.0]
+        );
+        let diff = term_values(&term(KIND_DIFFERENCE), &z, 6);
+        assert_eq!(diff, vec![0.0, 1.0, 3.0, 5.0, 7.0, 9.0]);
+    }
+
+    #[test]
+    fn oscillation_has_unit_gain_and_overshoots() {
+        let t = Term {
+            adstock: Some(0.9),
+            period: Some(12.0),
+            ..term(KIND_LINEAR)
+        };
+        let mut z = vec![0.0; 10];
+        z.extend(vec![1.0; 390]);
+        let v = term_values(&t, &z, 400);
+        assert!(v[..10].iter().all(|x| x.abs() < 1e-12));
+        assert!((v[399] - 1.0).abs() < 1e-9);
+        assert!(v.iter().copied().fold(0.0, f64::max) > 1.3);
+    }
+
+    #[test]
+    fn rule_references_ignore_the_emitted_window() {
+        // A leading edge brings emitted driver values into the last burn-in
+        // steps of the target; no rule reference may use them.
+        let (b, n, lead) = (32, 64, 4);
+        let base: Vec<f64> = (0..n).map(|t| 10.0 + (t as f64 * 0.7).sin()).collect();
+        let terms = |kind| {
+            let mut edge = term(KIND_LINEAR);
+            edge.lead = lead;
+            let mut rule = term(kind);
+            rule.driver = 1;
+            [edge, rule]
+        };
+        let mut drivers: Vec<f64> = (0..n).map(|t| (t as f64 * 1.3).cos()).collect();
+        drivers.extend((0..n).map(|t| 1.0 + (t % 3) as f64));
+        let mut changed = drivers.clone();
+        changed[b..n].iter_mut().for_each(|v| *v -= 50.0);
+        for kind in [KIND_SWITCH, KIND_CAPACITY] {
+            let terms = terms(kind);
+            let reference = |d: &[f64]| {
+                let mut input = fixed(&base, d, &terms);
+                input.share = 0.5;
+                compose(&input, b, true).rule_reference[1]
+            };
+            let r = reference(&drivers);
+            assert!(r.is_finite());
+            assert_eq!(r, reference(&changed));
+        }
+    }
+
+    #[test]
+    fn switches_and_capacities_act_on_the_target() {
+        let base = [4.0, 4.0, 4.0, 4.0];
+        let drivers = [0.0, 1.0, 1.0, 0.0, 3.0, 3.0, 9.0, 9.0];
+        let terms = [
+            Term {
+                coef: 0.25,
+                ..term(KIND_SWITCH)
+            },
+            Term {
+                driver: 1,
+                ..term(KIND_CAPACITY)
+            },
+        ];
+        let out = compose(&fixed(&base, &drivers, &terms), 1, false);
+        assert_eq!(out.y, vec![3.0, 1.0, 1.0, 4.0]);
+        assert_eq!(out.rule_reference, vec![0.0, 1.0]);
+        assert!(out.effect.iter().all(|e| *e == 0.0));
+    }
+
+    #[test]
+    fn events_keep_their_size_when_the_window_has_none() {
+        let t_len = 200;
+        let base: Vec<f64> = (0..t_len).map(|i| ((i as f64) * 0.3).sin()).collect();
+        let mut event = vec![0.0; t_len];
+        event[150..160].fill(1.0);
+        let terms = [term(KIND_LINEAR)];
+        let input = ComposeInput {
+            driver_scale: &[SCALE_UNIT],
+            ..fixed(&base, &event, &terms)
+        };
+        let out = compose(&input, 50, true);
+        assert_eq!(out.calibration, CAL_UNIT);
+        // share 0.5: one unit moves the target by one base standard deviation.
+        let base_std = std(&base[..50]);
+        assert!((out.effect[155] - base_std).abs() < 1e-12);
+        assert_eq!(out.effect[100], 0.0);
     }
 
     #[test]
@@ -600,6 +923,9 @@ mod tests {
                     composition,
                     share: 0.6,
                     log_std: 0.2,
+                    driver_scale: &[],
+                    positive: false,
+                    tail: 0,
                 },
                 50,
                 true,
@@ -647,6 +973,9 @@ mod tests {
                     composition: COMP_MULTIPLICATIVE,
                     share: 0.6,
                     log_std: 0.2,
+                    driver_scale: &[],
+                    positive: false,
+                    tail: 0,
                 },
                 burn_in,
                 true,

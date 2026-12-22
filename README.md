@@ -15,7 +15,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/Nixtla/synforecast/blob/main/LICENSE)
 [![Docs](https://github.com/Nixtla/synforecast/actions/workflows/build-docs.yaml/badge.svg)](https://github.com/Nixtla/synforecast/actions/workflows/build-docs.yaml)
 
-**SynForecast** generates synthetic time-series panels with 32
+**SynForecast** generates synthetic time-series panels with 36
 statistical, stochastic, multivariate, domain-specific, and pretraining
 generators. It follows the Nixtla long format and supports controlled
 changepoints, anomalies, missing data, exogenous variables, covariate groups
@@ -94,6 +94,9 @@ columns through. `apply(df, source_col="source")` names each row's input
 series; for `Mixup` (the anchor) and `DBA` (the reference) other series also
 contribute values, so grouping CV folds by it does not prevent leakage. The
 `SynAugment` facade below keeps one random stream across calls, as before.
+
+`CovariateEffects` keeps each observed series and adds generated covariates with
+a known effect on it, as `exog_0, exog_1, ...` columns.
 
 For non-parametric augmentation, bootstrap local remainder blocks or construct
 panel-aware DTW barycenters:
@@ -204,13 +207,14 @@ pretraining choices can be evaluated against observed-only baselines.
 
 ## Features
 
-- 32 generators across statistical, stochastic, multivariate, domain-specific,
+- 36 generators across statistical, stochastic, multivariate, domain-specific,
   and pretraining categories
 - Long-format output following Nixtla conventions
 - pandas, Polars, cuDF, Modin, and PyArrow output through Narwhals
 - Changepoint, anomaly, missingness, and exogenous-variable injection
 - Covariate groups (`GroupPrior`): targets with informative and distractor
-  covariates, coupled channels and VARX panels, each with its recipe
+  covariates, coupled channels, VARX panels and weather-driven energy, each with
+  its recipe
 - Dataset composition with `SynSet` and augmentation with `SynAugment`
 - Fit-and-simulate, TSMixup, moving-block-bootstrap, and DTW-barycenter
   augmentation strategies

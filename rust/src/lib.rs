@@ -33,6 +33,7 @@ fn _lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     bindings::volatility::register(m)?;
     bindings::multivariate::register(m)?;
     bindings::domain::register(m)?;
+    bindings::covariates::register(m)?;
     bindings::batch::register(m)?;
     bindings::groups::register(m)?;
     Ok(())

@@ -612,11 +612,18 @@ class groups:
         coef: npt.NDArray[np.float64],
         param: npt.NDArray[np.float64],
         adstock: npt.NDArray[np.float64],
+        lead: npt.NDArray[np.int64],
+        period: npt.NDArray[np.float64],
+        modulator: npt.NDArray[np.int64],
+        depth: npt.NDArray[np.float64],
+        driver_scale: npt.NDArray[np.uint8],
         persistence: npt.NDArray[np.float64],
         target_ar: npt.NDArray[np.float64],
         composition: npt.NDArray[np.int32],
         share: npt.NDArray[np.float64],
         log_std: npt.NDArray[np.float64],
+        positive: npt.NDArray[np.uint8],
+        tail: npt.NDArray[np.int64],
         burn_in: int,
         calibrate: bool,
         n_workers: int = 0,
@@ -634,6 +641,24 @@ class groups:
         n: int,
         lags: npt.NDArray[np.float64],
         p: int,
+    ) -> npt.NDArray[np.float64]: ...
+
+class covariates:
+    @staticmethod
+    def event(
+        length: int, params: list[float], seed: int
+    ) -> npt.NDArray[np.float64]: ...
+    @staticmethod
+    def step(
+        length: int, params: list[float], seed: int
+    ) -> npt.NDArray[np.float64]: ...
+    @staticmethod
+    def price(
+        length: int, params: list[float], seed: int
+    ) -> npt.NDArray[np.float64]: ...
+    @staticmethod
+    def schedule(
+        length: int, params: list[float], seed: int
     ) -> npt.NDArray[np.float64]: ...
 
 class distributions:

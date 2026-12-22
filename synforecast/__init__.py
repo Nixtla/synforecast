@@ -19,6 +19,7 @@ except ImportError as exc:
 from synforecast.augment import (
     DBA,
     BaseAugmenter,
+    CovariateEffects,
     FitAndSimulate,
     Mixup,
     MovingBlockBootstrap,
@@ -34,6 +35,7 @@ from synforecast.evaluation import (
 )
 from synforecast.groups import (
     CoupledSpec,
+    EnergySpec,
     FixedRegressionSpec,
     GeneratorSpec,
     Group,
@@ -47,7 +49,9 @@ from synforecast.groups import (
     VARXTruth,
     default_driver_pool,
     default_target_pool,
+    event_driver_pool,
     probe_suite,
+    retail_regression,
 )
 from synforecast.overlays import (
     Anomalies,
@@ -83,8 +87,10 @@ __all__ = [
     "CalendarCycle",
     "Changepoints",
     "CoupledSpec",
+    "CovariateEffects",
     "CoverageDiagnostics",
     "CoverageResult",
+    "EnergySpec",
     "FitAndSimulate",
     "FixedRegressionSpec",
     "GeneratorSpec",
@@ -112,6 +118,7 @@ __all__ = [
     "compute_features",
     "default_driver_pool",
     "default_target_pool",
+    "event_driver_pool",
     "feature_coverage",
     "generate_series",
     "halt_overlays",
@@ -121,6 +128,7 @@ __all__ = [
     "pretraining_overlays",
     "pretraining_pool",
     "probe_suite",
+    "retail_regression",
     "seasonal_pool",
     "step_cycle_overlays",
 ]

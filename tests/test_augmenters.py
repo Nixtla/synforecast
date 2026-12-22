@@ -14,9 +14,12 @@ from pydantic import Field, ValidationError
 
 from synforecast import (
     DBA,
+    CovariateEffects,
     FitAndSimulate,
+    GroupPrior,
     Mixup,
     MovingBlockBootstrap,
+    RegressionSpec,
     SynAugment,
     augment,
     generate_series,
@@ -31,6 +34,7 @@ SPECS = [
     Mixup(seed=1, n_series=4),
     MovingBlockBootstrap(seed=1, n_augment=2),
     DBA(seed=1, n_augment=2),
+    CovariateEffects(seed=1, n_augment=2),
 ]
 SPEC_CLASSES = [type(spec) for spec in SPECS]
 
@@ -64,6 +68,11 @@ def _sorted(df):
         .sort_values(["unique_id", "ds"])
         .reset_index(drop=True)
     )
+
+
+def _shared(df):
+    """The frame without the covariate columns CovariateEffects adds."""
+    return df[[c for c in df.columns if not str(c).startswith("exog_")]]
 
 
 def _assert_rows_from_source(out, d, blended, cols=("ds", "x", "label")):
@@ -107,7 +116,7 @@ def test_include_original_false_drops_sources(aug):
 
 
 def test_include_original_keeps_input_rows(aug):
-    out = _sorted(aug.apply(src_x))
+    out = _shared(_sorted(aug.apply(src_x)))
     real = out[out["unique_id"].isin(src_x["unique_id"].astype(str))]
     assert_frame_equal(real.reset_index(drop=True), _sorted(src_x))
 
@@ -145,6 +154,11 @@ def test_custom_columns(aug):
         (Mixup, {"alpha": 0}),
         (Mixup, {"alpha": float("nan")}),
         (Mixup, {"alpha": float("inf")}),
+        (CovariateEffects, {"n_augment": 0}),
+        (CovariateEffects, {"horizon": 0}),
+        (CovariateEffects, {"burn_in": 8}),
+        (CovariateEffects, {"n_jobs": 0}),
+        (CovariateEffects, {"n_jobs": -2}),
         (FitAndSimulate, {"n_augment": 0}),
         (FitAndSimulate, {"generator_override": {"0": "NotAGenerator"}}),
         (FitAndSimulate, {"preserve_timestamps": True}),
@@ -504,7 +518,11 @@ def test_rows_come_from_source(aug, nan_target):
     d = src_x.assign(y=src_x["y"].where(src_x.index % 5 != 0)) if nan_target else src_x
     out = to_pandas(aug.apply(d, include_original=False, source_col="src"))
     _assert_rows_from_source(out, d, blended=isinstance(aug, Mixup))
-    assert np.isfinite(out["y"]).all()
+    if isinstance(aug, CovariateEffects):
+        # Copies keep the dynamics of their source, gaps included
+        assert out["y"].isna().sum() == aug.n_augment * d["y"].isna().sum()
+    else:
+        assert np.isfinite(out["y"]).all()
 
 
 def test_extra_columns_keep_values_and_dtypes(aug):
@@ -514,7 +532,7 @@ def test_extra_columns_keep_values_and_dtypes(aug):
         when=src_x["ds"] - pd.Timedelta(days=1),
     )
     out = to_pandas(aug.apply(d, include_original=False, source_col="src"))
-    assert list(out.columns) == [*d.columns, "src"]
+    assert list(_shared(out).columns) == [*d.columns, "src"]
     assert out["x"].isna().any()
     _assert_rows_from_source(
         out, d, blended=isinstance(aug, Mixup), cols=("ds", "x", "label", "cat", "when")
@@ -523,13 +541,13 @@ def test_extra_columns_keep_values_and_dtypes(aug):
 
 def test_extras_and_source_col_add_no_draws(aug):
     full = to_pandas(aug.apply(src_x, source_col="src"))
-    plain = to_pandas(aug.apply(src_x[["unique_id", "ds", "y"]]))
+    plain = _shared(to_pandas(aug.apply(src_x[["unique_id", "ds", "y"]])))
     assert_frame_equal(full[["unique_id", "ds", "y"]], plain)
 
 
 def test_source_col_names_origin(aug):
     out = to_pandas(aug.apply(src_x, source_col="src"))
-    assert list(out.columns) == [*src_x.columns, "src"]
+    assert list(_shared(out).columns) == [*src_x.columns, "src"]
     real = set(src_x["unique_id"].astype(str))
     assert set(out["src"].astype(str)) <= real
     orig = out[out["unique_id"].astype(str).isin(real)]
@@ -782,3 +800,110 @@ def test_short_series_emit_no_runtime_warning(y):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         FitAndSimulate(seed=0, on_error="ar1").apply(df)
+
+
+def test_covariate_effects_match_sample_onto():
+    """The frame holds the groups of the prior the spec describes."""
+    spec = CovariateEffects(seed=3, n_augment=2, horizon=12)
+    out = to_pandas(spec.apply(src, include_original=False))
+    source = to_pandas(src).astype({"unique_id": str})
+    prior = GroupPrior(
+        mechanism=spec.mechanism, length=(13, 13), freq=1, horizon=(12, 12)
+    )
+    bases = [
+        g["y"].to_numpy() for _, g in source.groupby("unique_id") for _ in range(2)
+    ]
+    seed = int(np.random.default_rng(3).integers(0, 2**63))
+    groups = prior.sample_onto(bases, seed)
+    ids = [
+        f"{uid}_cov_{k}" for uid in sorted(source["unique_id"].unique()) for k in (0, 1)
+    ]
+    assert sorted(out["unique_id"].astype(str).unique()) == sorted(ids)
+    for uid, group in zip(ids, groups, strict=True):
+        rows = out[out["unique_id"].astype(str) == uid]
+        np.testing.assert_array_equal(rows["y"], group.values[group.target_index])
+        for k, channel in enumerate(group.covariate_indices):
+            np.testing.assert_array_equal(rows[f"exog_{k}"], group.values[channel])
+        unused = [c for c in rows if c.startswith("exog_")][k + 1 :]
+        assert rows[unused].isna().all().all()
+
+
+def test_covariate_effects_null_copies_equal_their_source():
+    spec = CovariateEffects(seed=0, mechanism=RegressionSpec(p_null=1.0))
+    out = to_pandas(spec.apply(src))
+    copies = out["unique_id"].astype(str).str.endswith("_cov_0")
+    assert out.loc[~copies, "exog_0"].isna().all()
+    assert out.loc[copies, "exog_0"].notna().any()
+    np.testing.assert_allclose(out.loc[copies, "y"], out.loc[~copies, "y"])
+
+
+def test_covariate_effects_skips_unusable_series_and_checks_columns(caplog):
+    d = src_x.copy()
+    d.loc[d["unique_id"] == d["unique_id"].iloc[0], "y"] = np.nan
+    out = to_pandas(CovariateEffects(seed=0).apply(d, include_original=False))
+    assert out["unique_id"].nunique() == 2
+    assert "covariate effects" in caplog.text
+    with pytest.raises(ValueError, match="at least 1 usable series"):
+        CovariateEffects(horizon=500).apply(src)
+    with pytest.raises(ValueError, match="clash"):
+        CovariateEffects(seed=0).apply(src_x.assign(exog_0=1.0))
+
+
+def test_covariate_effects_mark_missing_values_as_null():
+    rng = np.random.default_rng(0)
+    y = pl.Series(rng.normal(size=200)).scatter(range(20, 25), None)
+    df = pl.DataFrame({"unique_id": "a", "ds": range(200), "y": y})
+    out = CovariateEffects(seed=0, n_augment=6).apply(df)
+    exog = [c for c in out.columns if c.startswith("exog_")]
+    assert not any(out[c].is_nan().any() for c in [*exog, "y"])
+    original = out.filter(pl.col("unique_id") == "a")
+    assert all(original[c].is_null().all() for c in exog)
+    copies = out.filter(pl.col("unique_id") != "a")
+    assert copies["y"].null_count() == 6 * 5
+    # Copies have different numbers of covariates: a column is full or null
+    counts = copies.group_by("unique_id").agg(pl.col(exog).null_count())
+    assert set(counts.select(exog).to_numpy().ravel()) == {0, 200}
+
+
+def test_covariate_effects_handle_late_starts_and_skip_constants(caplog):
+    rng = np.random.default_rng(0)
+    late = np.r_[np.zeros(150), 0.01 * (5 + rng.normal(size=150))]
+    df = pd.DataFrame(
+        {
+            "unique_id": np.repeat(["constant", "late"], 300),
+            "ds": np.tile(np.arange(300), 2),
+            "y": np.r_[np.full(300, 7.0), late],
+        }
+    )
+    out = to_pandas(CovariateEffects(seed=0, n_augment=20).apply(df))
+    assert "constant" in caplog.text
+    copies = out[out["unique_id"].astype(str).str.contains("_cov_")]
+    assert copies["unique_id"].astype(str).str.startswith("late_").all()
+    effects = copies["y"].to_numpy().reshape(20, 300) - late
+    assert 0 < np.median(effects[:, 150:].std(axis=1)) < 0.1
+
+
+def test_covariate_effects_do_not_depend_on_threads_or_chunks(monkeypatch):
+    spec = CovariateEffects(seed=4, n_augment=3)
+    expected = to_pandas(spec.apply(src))
+    threaded = spec.model_copy(update={"n_jobs": -1})
+    assert_frame_equal(to_pandas(threaded.apply(src)), expected)
+    calls = []
+    original = GroupPrior.sample_onto
+
+    def spy(self, series, *args, **kwargs):
+        calls.append(len(series))
+        return original(self, series, *args, **kwargs)
+
+    monkeypatch.setattr(GroupPrior, "sample_onto", spy)
+    monkeypatch.setattr("synforecast.augment._MAX_CHUNK_STEPS", 200)
+    assert_frame_equal(to_pandas(spec.apply(src)), expected)
+    assert calls == [2, 2, 2, 2, 1]
+
+
+def test_covariate_effects_without_covariates():
+    spec = CovariateEffects(
+        seed=0, mechanism=RegressionSpec(n_covariates=(0, 0), p_target_ar=0.0)
+    )
+    out = to_pandas(spec.apply(src))
+    assert not any(str(c).startswith("exog_") for c in out)

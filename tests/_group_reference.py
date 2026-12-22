@@ -1,7 +1,8 @@
-"""Priors and digests for the overlays=None identity fixture (tests/fixtures/group_draws_3b33546e.json).
+"""Priors and digests for the fixture of default draws (tests/fixtures/group_draws.json).
 
-Uses only API that existed at 3b33546e, so the fixture can be regenerated there:
-``python -c "import tests._group_reference as r; r.write('tests/fixtures/group_draws_3b33546e.json')"``.
+New options must leave these draws in place. When a draw changes on purpose, bump
+``RECIPE_VERSION`` and regenerate the fixture:
+``python -c "import tests._group_reference as r; r.write('tests/fixtures/group_draws.json')"``.
 
 Float bits of coupled draws differ across CPUs (BLAS kernels and NumPy's
 AVX-512 ``exp``/``log``), so a digest hashes only what floats cannot move

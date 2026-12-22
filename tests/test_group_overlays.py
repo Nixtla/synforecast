@@ -91,8 +91,8 @@ def _same(a, b):
     sys.platform != "linux" or platform.machine() != "x86_64",
     reason="the fixture summarizes draws made on linux x86_64",
 )
-def test_no_overlays_draws_as_3b33546e():
-    reference = json.loads((FIXTURES / "group_draws_3b33546e.json").read_text())
+def test_no_overlays_draws_as_the_fixture():
+    reference = json.loads((FIXTURES / "group_draws.json").read_text())
     for name, prior in reference_priors().items():
         assert same(digest(prior), reference[name]), name
 
@@ -191,6 +191,13 @@ def test_shared_events_coincide_across_channels_and_follow_shared_scale():
         assert shared["items"] == list(range(group.values.shape[0]))
         assert all(0.5 <= abs(s) <= 1.5 for s in shared["scales"])
         signs.update(np.sign(shared["scales"]).tolist())
+        # Channels that are non-negative by definition are floored at zero
+        signed = [
+            not (e.get("spec") or {}).get("positive", False)
+            for e in sorted(group.recipe["channels"], key=lambda e: e["channel"])
+        ]
+        assert (group.values[~np.array(signed)] >= 0).all()
+        delta, scales = delta[signed], np.asarray(shared["scales"])[signed]
         support = delta != 0
         events = sorted(shared["changepoints"] + shared["anomalies"])
         if not events:
@@ -203,7 +210,9 @@ def test_shared_events_coincide_across_channels_and_follow_shared_scale():
         if shared["anomalies"] or cp is None or cp["kind"] != "level":
             continue
         # A level-only schedule: the final change is (sum of level jumps) * channel std * channel factor.
-        unit = delta[:, -1] / (plain.values.std(axis=1) * np.asarray(shared["scales"]))
+        if not len(delta):
+            continue
+        unit = delta[:, -1] / (plain.values[signed].std(axis=1) * scales)
         np.testing.assert_allclose(unit, unit[0], rtol=1e-9)
         checked += 1
     assert checked >= 3 and signs == {-1.0, 1.0}
