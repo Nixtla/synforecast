@@ -389,15 +389,96 @@ fn term_values(term: &Term, z: &[f64], t_len: usize) -> Vec<f64> {
     out
 }
 
-/// What a series shows of its cause: `parent`, standardized over the whole path,
-/// through `term` (an edge with its lag, distributed lag and coefficient) and
-/// standardized again. All zeros if the parent is constant.
-pub fn link_signal(parent: &[f64], term: &Term) -> Vec<f64> {
-    let mut z = parent.to_vec();
-    standardize(&mut z);
-    let mut out = term_values(term, &z, z.len());
-    standardize(&mut out);
-    out
+/// One cause of a linked series.
+pub struct Cause<'a> {
+    pub parent: &'a [f64],
+    /// The edge, with its lag, distributed lag and direction, through which the
+    /// standardized cause enters; `None` takes part in its events as they are.
+    pub edge: Option<Term>,
+    /// Lag behind the events, without an edge.
+    pub lag: usize,
+    /// Variance of the cause relative to the others.
+    pub weight: f64,
+    /// Share of the steps that count as events.
+    pub event_share: f64,
+}
+
+impl Cause<'_> {
+    /// What a follower sees of the cause: zero mean and unit variance over the
+    /// whole path, or all zeros if it is constant.
+    fn signal(&self, edge: &Term) -> Vec<f64> {
+        let mut z = self.parent.to_vec();
+        standardize(&mut z);
+        let mut out = term_values(edge, &z, z.len());
+        standardize(&mut out);
+        out
+    }
+
+    /// Mark the steps of `active` in which the cause has an event.
+    fn mark_events(&self, active: &mut [f64]) {
+        let Some(edge) = &self.edge else {
+            for (t, a) in active.iter_mut().enumerate() {
+                if lagged(self.parent, t, self.lag) != 0.0 {
+                    *a = 1.0;
+                }
+            }
+            return;
+        };
+        let x = self.signal(edge);
+        if x.iter().all(|v| *v == 0.0) {
+            return;
+        }
+        let rank = ((x.len() - 1) as f64 * (1.0 - self.event_share)) as usize;
+        let bar = *x.clone().select_nth_unstable_by(rank, f64::total_cmp).1;
+        let top = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for (a, v) in active.iter_mut().zip(&x) {
+            // A highest value that lasts longer than the share is all events
+            if *v > bar || (bar == top && *v == top) {
+                *a = 1.0;
+            }
+        }
+    }
+}
+
+/// 1 while any of the `causes` has an event, over `t_len` steps.
+pub fn linked_events(causes: &[Cause], t_len: usize) -> Vec<f64> {
+    let mut active = vec![0.0; t_len];
+    causes.iter().for_each(|c| c.mark_events(&mut active));
+    active
+}
+
+/// `own` with a `share` of its variance taken from its causes. It keeps its
+/// mean and, as far as the two are uncorrelated, its variance. `in_logs` blends
+/// the logs of the positive values and keeps the others.
+pub fn follow(own: &[f64], causes: &[Cause], share: f64, in_logs: bool) -> Vec<f64> {
+    let mut signal = vec![0.0; own.len()];
+    for cause in causes {
+        let Some(edge) = &cause.edge else { continue };
+        let gain = cause.weight.sqrt();
+        for (s, v) in signal.iter_mut().zip(cause.signal(edge)) {
+            *s += gain * v;
+        }
+    }
+    standardize(&mut signal);
+    let sizes: Vec<f64> = if in_logs {
+        own.iter().filter(|v| **v > 0.0).map(|v| v.ln()).collect()
+    } else {
+        own.to_vec()
+    };
+    let (level, scale) = (mean(&sizes), std(&sizes));
+    if scale < MIN_STD || signal.iter().all(|v| *v == 0.0) {
+        return own.to_vec();
+    }
+    let (kept, taken) = ((1.0 - share).sqrt(), share.sqrt() * scale);
+    let blend = |x: f64, s: f64| level + kept * (x - level) + taken * s;
+    own.iter()
+        .zip(&signal)
+        .map(|(&x, &s)| match in_logs {
+            true if x > 0.0 => blend(x.ln(), s).exp(),
+            true => x,
+            false => blend(x, s),
+        })
+        .collect()
 }
 
 /// Zero mean and unit variance in place; zeros if `x` is constant.
@@ -1057,19 +1138,68 @@ mod tests {
         assert!(v.iter().all(|x| (x - 1.0).abs() < 1e-12));
     }
 
+    fn cause(parent: &[f64], edge: Option<Term>, event_share: f64) -> Cause<'_> {
+        Cause {
+            parent,
+            edge,
+            lag: 1,
+            weight: 1.0,
+            event_share,
+        }
+    }
+
     #[test]
-    fn link_signal_is_a_standardized_edge() {
-        let x: Vec<f64> = (0..50).map(|i| 5.0 + 3.0 * f64::from(i)).collect();
-        let t = Term {
-            lag: 2,
-            coef: -1.0,
-            ..term(KIND_LINEAR)
+    fn follow_takes_a_share_of_the_variance() {
+        let parent: Vec<f64> = (0..400).map(|i| (f64::from(i) * 0.7).sin()).collect();
+        let own: Vec<f64> = (0..400)
+            .map(|i| 5.0 + 2.0 * (f64::from(i) * 0.31).cos())
+            .collect();
+        let causes = [cause(&parent, Some(term(KIND_LINEAR)), 0.1)];
+        let none = follow(&own, &causes, 0.0, false);
+        assert!(none.iter().zip(&own).all(|(a, b)| (a - b).abs() < 1e-12));
+        let all = follow(&own, &causes, 1.0, false);
+        assert!((mean(&all) - mean(&own)).abs() < 1e-12);
+        assert!((std(&all) - std(&own)).abs() < 1e-12);
+        let mut z = parent.clone();
+        standardize(&mut z);
+        let expected = |t: usize| mean(&own) + std(&own) * z[t];
+        assert!((0..400).all(|t| (all[t] - expected(t)).abs() < 1e-12));
+        // A constant cause has nothing to follow
+        let flat = [cause(&[3.0; 400], Some(term(KIND_LINEAR)), 0.1)];
+        assert_eq!(follow(&own, &flat, 0.8, false), own);
+        // Zeros stay in logs
+        let sparse: Vec<f64> = own
+            .iter()
+            .map(|v| if *v > 5.0 { *v } else { 0.0 })
+            .collect();
+        let out = follow(&sparse, &causes, 0.8, true);
+        assert!(out
+            .iter()
+            .zip(&sparse)
+            .all(|(a, b)| (*a == 0.0) == (*b == 0.0)));
+    }
+
+    #[test]
+    fn linked_events_are_the_highest_steps_of_any_cause() {
+        let ramp: Vec<f64> = (0..10).map(f64::from).collect();
+        let flag = [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let edge = || Some(term(KIND_LINEAR));
+        let top = linked_events(&[cause(&ramp, edge(), 0.2)], 10);
+        assert_eq!(top, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+        // The events of a flag as they are, behind a lag
+        let both = linked_events(&[cause(&ramp, edge(), 0.2), cause(&flag, None, 0.2)], 10);
+        assert_eq!(both, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+        // A threshold that is exceeded for longer than the share
+        let half = Term {
+            param: Some(0.0),
+            ..term(KIND_THRESHOLD)
         };
-        let v = link_signal(&x, &t);
-        assert!(mean(&v).abs() < 1e-12 && (std(&v) - 1.0).abs() < 1e-12);
-        assert_eq!(v[0], v[2]);
-        assert!(v[2..].windows(2).all(|w| w[1] < w[0]));
-        assert!(link_signal(&[4.0; 20], &t).iter().all(|v| *v == 0.0));
+        let long = linked_events(&[cause(&ramp, Some(half), 0.1)], 10);
+        assert_eq!(long, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(
+            linked_events(&[cause(&[2.0; 10], edge(), 0.2)], 10),
+            [0.0; 10]
+        );
     }
 
     #[test]

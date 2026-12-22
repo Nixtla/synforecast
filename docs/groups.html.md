@@ -10,6 +10,7 @@ description: Grouped targets and covariates with known structure: regression pri
         - sample_onto
         - replay
         - draw_channel
+        - draw_covariates
         - fingerprint
 
 ::: synforecast.groups.RegressionSpec

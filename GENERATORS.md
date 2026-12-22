@@ -1076,10 +1076,12 @@ common, the `source`. Here it is a promotion: the price drops while the flag is
 on. A `Link` says how a covariate follows its cause: events and prices take part
 in a `share` of its events, and other covariates get that share of their variance
 from it, with a shape, lag and direction. With `p_chain` a covariate follows
-another one instead of the source, and with `p_proxy` the target responds to the
-hidden source, so that the covariates predict it without an effect of their own.
-Otherwise each keeps its own effect, or none if it is drawn as a distractor, so a
-model has to learn how to divide an effect between covariates that move together.
+another one instead of the source, and with `n_causes` it follows several. Each
+keeps its own effect, or none if it is drawn as a distractor, so a model has to
+learn how to divide an effect between covariates that move together. The target
+can respond to the hidden source too: instead of to the covariates (`p_proxy`),
+which then predict it without an effect of their own, or as well
+(`p_confounded`), so that a covariate seems to do more or less than it does.
 
 `event_driver_pool()` holds events, setpoints, prices and schedules,
 `linked_driver_pool()` covariates that move together, and `retail_regression()`

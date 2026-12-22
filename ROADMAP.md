@@ -24,14 +24,18 @@
 ## Covariate groups
 
 - ~~**Related covariates**~~ — done: `LinkedDrivers` holds covariates that follow
-  a hidden cause or each other, and a target that may respond to that cause.
+  a hidden cause or each other, with one or more causes each, and a target that
+  may respond to the hidden cause as well or instead.
 - **Usefulness** — nothing shows yet that these mechanisms improve a trained
   model. Train with and without them and compare on real tasks with covariates,
   such as those in fev-bench. Do this before adding mechanisms.
+- **Probes for linked covariates** — `probe_suite()` has no case that shows
+  whether a model tells a cause from a proxy, or from a confounded covariate.
+  The comparison above needs one.
 - **Recommended prior** — every new mechanism is off by default, and a
   `GroupPrior` has one mechanism. Add a covariate counterpart of
   `pretraining_pool()` that mixes them, with weights that the comparison above
-  supports.
+  supports. The default pool draws its covariates independently.
 - **Fidelity to real covariates** — compare how covariates relate to the target
   and to each other in sampled groups and in real panels.
 - **Categorical covariates** — only flags and numbers are generated.
@@ -66,12 +70,13 @@
 
 ## Performance
 
-- **`GroupPrior` planning** — the default prior takes about a third more CPU time
-  per group of 1,024 steps than before the covariate mechanisms, because of a
-  random stream per covariate and the projection onto supports. Skip projections
-  that change nothing and make streams cheaper. Groups of `linked_driver_pool()`
-  take almost twice the time of the same covariates unlinked; blend linked series
-  natively.
+- **`GroupPrior` planning** — the default prior takes about 30% more CPU time
+  per group of 1,024 steps than before the covariate mechanisms, and groups of
+  `linked_driver_pool()` a bit under twice the time of the same covariates
+  unlinked. Most of what is left is Python planning and a random generator per
+  covariate. Draw one table of random numbers per group with a row per covariate,
+  which keeps covariates independent of each other's settings but changes every
+  draw, so do it before 0.3.0. Then plan in Rust, which also lets threads help.
 - **`EnergySpec` and group overlays** — energy groups are drawn at a bit over a
   third of the speed of the default prior, and overlays halve it.
 - **Group benchmarks** — `benchmark_groups.py` leaves out energy, linked

@@ -425,44 +425,101 @@ pub fn compose_batch<'py>(
     )
 }
 
-/// What a series shows of its cause ``parent`` (see ``groups::link_signal``).
-///
-/// ``kind`` is the code of an edge, with its ``param``, ``lag`` and
-/// distributed lag ``adstock`` (NaN for none), and ``sign`` its direction.
+/// ``(parent, kind, lag, param, adstock, sign, weight, event_share)`` of a cause.
+/// ``kind`` is the code of an edge, or ``None`` for events taken as they are.
+type CauseArgs<'py> = (
+    PyReadonlyArray1<'py, f64>,
+    Option<u8>,
+    usize,
+    Option<f64>,
+    Option<f64>,
+    f64,
+    f64,
+    f64,
+);
+
+fn extract_causes<'a>(args: &'a [CauseArgs<'_>], t_len: usize) -> PyResult<Vec<groups::Cause<'a>>> {
+    args.iter()
+        .map(
+            |(parent, kind, lag, param, adstock, sign, weight, event_share)| {
+                let parent = parent.as_slice()?;
+                if parent.len() != t_len || t_len == 0 {
+                    return Err(PyValueError::new_err(
+                        "a cause must have the length of the series, at least 1",
+                    ));
+                }
+                if kind.is_some_and(|k| !groups::is_edge(k)) {
+                    return Err(PyValueError::new_err("the kind of a cause must be an edge"));
+                }
+                if adstock.is_some_and(|a| !(0.0..1.0).contains(&a)) {
+                    return Err(PyValueError::new_err("adstock must be in [0, 1)"));
+                }
+                if !(0.0..=1.0).contains(event_share) || !(0.0..=1.0).contains(weight) {
+                    return Err(PyValueError::new_err(
+                        "weight and event_share must be in [0, 1]",
+                    ));
+                }
+                let edge = kind.map(|kind| groups::Term {
+                    kind,
+                    driver: 0,
+                    partner: None,
+                    lag: *lag,
+                    partner_lag: 0,
+                    coef: *sign,
+                    param: *param,
+                    adstock: *adstock,
+                    lead: 0,
+                    period: None,
+                    modulator: None,
+                    factor: None,
+                    backlog: 0.0,
+                });
+                Ok(groups::Cause {
+                    parent,
+                    edge,
+                    lag: *lag,
+                    weight: *weight,
+                    event_share: *event_share,
+                })
+            },
+        )
+        .collect()
+}
+
+/// A series with a ``share`` of its variance taken from its ``causes`` (see
+/// ``groups::follow``), each as ``(parent, kind, lag, param, adstock, sign,
+/// weight, event_share)``.
 #[pyfunction]
-pub fn link_signal<'py>(
+pub fn follow<'py>(
     py: Python<'py>,
-    parent: PyReadonlyArray1<'py, f64>,
-    kind: u8,
-    param: f64,
-    lag: usize,
-    adstock: f64,
-    sign: f64,
+    own: PyReadonlyArray1<'py, f64>,
+    causes: Vec<CauseArgs<'py>>,
+    share: f64,
+    in_logs: bool,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    if !groups::is_edge(kind) {
-        return Err(PyValueError::new_err(format!("kind {kind} is not an edge")));
+    if !(0.0..=1.0).contains(&share) {
+        return Err(PyValueError::new_err("share must be in [0, 1]"));
     }
-    if !(adstock.is_nan() || (0.0..1.0).contains(&adstock)) {
-        return Err(PyValueError::new_err("adstock must be in [0, 1)"));
-    }
-    let term = groups::Term {
-        kind,
-        driver: 0,
-        partner: None,
-        lag,
-        partner_lag: 0,
-        coef: sign,
-        param: (!param.is_nan()).then_some(param),
-        adstock: (!adstock.is_nan()).then_some(adstock),
-        lead: 0,
-        period: None,
-        modulator: None,
-        factor: None,
-        backlog: 0.0,
-    };
-    let parent = parent.as_slice()?.to_vec();
-    let out = py.detach(|| groups::link_signal(&parent, &term));
-    Ok(PyArray1::from_vec(py, out))
+    let own = own.as_slice()?;
+    let causes = extract_causes(&causes, own.len())?;
+    Ok(PyArray1::from_vec(
+        py,
+        groups::follow(own, &causes, share, in_logs),
+    ))
+}
+
+/// 1 in the steps in which any of the ``causes`` (as in ``follow``) has an event.
+#[pyfunction]
+pub fn linked_events<'py>(
+    py: Python<'py>,
+    causes: Vec<CauseArgs<'py>>,
+    length: usize,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let causes = extract_causes(&causes, length)?;
+    Ok(PyArray1::from_vec(
+        py,
+        groups::linked_events(&causes, length),
+    ))
 }
 
 /// Column-wise AR(1) of a row-major ``(T, m)`` array with initial state ``init``.
@@ -547,7 +604,8 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let m = PyModule::new(parent.py(), "groups")?;
     m.add_function(wrap_pyfunction!(draw_series, &m)?)?;
     m.add_function(wrap_pyfunction!(compose_batch, &m)?)?;
-    m.add_function(wrap_pyfunction!(link_signal, &m)?)?;
+    m.add_function(wrap_pyfunction!(follow, &m)?)?;
+    m.add_function(wrap_pyfunction!(linked_events, &m)?)?;
     m.add_function(wrap_pyfunction!(ar_columns, &m)?)?;
     m.add_function(wrap_pyfunction!(var_filter, &m)?)?;
     m.add_function(wrap_pyfunction!(sample_params, &m)?)?;

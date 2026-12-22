@@ -26,9 +26,11 @@
     weather that moves several measurements. A `Link` sets how a covariate
     follows its cause: the share of its events or variance that comes from it,
     and the shape, lag and direction. Covariates can follow each other
-    (`p_chain`), and the target can respond to the hidden source, which the
-    covariates only show in part (`p_proxy`). Covariates of other entries stay
-    independent.
+    (`p_chain`) and have several causes (`n_causes`), and the target can respond
+    to the hidden source instead of to the covariates (`p_proxy`) or as well
+    (`p_confounded`). Covariates of other entries stay independent.
+    `GroupPrior.draw_covariates()` draws the covariates and hidden series of a
+    group again from its recipe.
   - `Closure` and `Capacity`: covariates that shut the target down or cap it.
     Demand above a capacity is lost, or waits for later steps
     (`Capacity(p_backlog=...)`). `Term` has the matching `switch` and `capacity`

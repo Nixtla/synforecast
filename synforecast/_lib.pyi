@@ -634,13 +634,38 @@ class groups:
         n_workers: int = 0,
     ) -> tuple[npt.NDArray, ...]: ...
     @staticmethod
-    def link_signal(
-        parent: npt.NDArray[np.float64],
-        kind: int,
-        param: float,
-        lag: int,
-        adstock: float,
-        sign: float,
+    def follow(
+        own: npt.NDArray[np.float64],
+        causes: list[
+            tuple[
+                npt.NDArray[np.float64],
+                int | None,
+                int,
+                float | None,
+                float | None,
+                float,
+                float,
+                float,
+            ]
+        ],
+        share: float,
+        in_logs: bool,
+    ) -> npt.NDArray[np.float64]: ...
+    @staticmethod
+    def linked_events(
+        causes: list[
+            tuple[
+                npt.NDArray[np.float64],
+                int | None,
+                int,
+                float | None,
+                float | None,
+                float,
+                float,
+                float,
+            ]
+        ],
+        length: int,
     ) -> npt.NDArray[np.float64]: ...
     @staticmethod
     def ar_columns(

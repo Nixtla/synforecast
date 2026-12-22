@@ -568,22 +568,18 @@ def test_unlinked_drivers_hardly_coincide() -> None:
 def test_share_is_the_share_of_events_a_driver_joins() -> None:
     n_events = joined = 0
     for prior, group, *entries in _campaigns(share=(0.7, 0.7)):
-        total = prior.burn_in + 400
-        source = entries[0]["link"]["parent"]
-        shared = prior.draw_channel(FLAG, total, source["seed"]) > 0
+        channels, (shared,) = prior.draw_covariates(group.recipe)
+        assert [h["spec"] for h in group.recipe["hidden"]] == [FLAG.describe()]
+        shared = shared > 0
         starts = np.flatnonzero(shared & ~np.r_[False, shared[:-1]])
         for entry in entries:
-            parent = {"channel": None, "spec": FLAG.describe(), "seed": source["seed"]}
-            assert entry["link"] == {"parent": parent, "share": 0.7, "lag": 0}
-            generator = entry["spec"]["generator"]
-            spec = next(
-                d.series for d in CAMPAIGN.drivers if generator.endswith(d.series.name)
-            )
-            path = prior.draw_channel(spec, total, entry["seed"], link=entry["link"])
+            assert entry["link"] == {"share": 0.7, "causes": [{"hidden": 0, "lag": 0}]}
+            path = channels[entry["channel"]]
             np.testing.assert_array_equal(
                 path[prior.burn_in :], group.values[entry["channel"]]
             )
-            active = path > 0 if spec is FLAG else _discounted(path)
+            is_flag = entry["spec"]["generator"].endswith("EventGenerator")
+            active = path > 0 if is_flag else _discounted(path)
             # It joins whole events, and is at rest outside of them
             assert not active[~shared].any()
             same = shared[1:] & shared[:-1]
@@ -637,8 +633,8 @@ def test_linked_drivers_fill_the_slots_that_are_left() -> None:
         linked: dict[int, list] = {}
         for entry in entries:
             if "link" in entry:
-                seed = entry["link"]["parent"]["seed"]
-                linked.setdefault(seed, []).append(entry)
+                (cause,) = entry["link"]["causes"]
+                linked.setdefault(cause["hidden"], []).append(entry)
         for members in linked.values():
             generators = [e["spec"]["generator"] for e in members]
             assert len(set(generators)) == len(generators) <= 2
@@ -679,20 +675,17 @@ def _follow(n=20, length=2000, informative=None, seed=0, **fields) -> tuple:
     return prior, prior.sample(n, seed=seed, components=True)
 
 
-def _path(prior, group, series: dict) -> np.ndarray:
-    """The emitted window of a series a recipe describes (an entry or a parent)."""
-    spec = next(
-        s for s in prior.mechanism.generator_specs() if s.describe() == series["spec"]
+def _latent(prior, group) -> tuple[dict, list]:
+    """The covariates by channel and the hidden series, on the emitted window."""
+    channels, hidden = prior.draw_covariates(group.recipe)
+    window = slice(prior.burn_in, None)
+    return {c: x[window] for c, x in channels.items()}, [x[window] for x in hidden]
+
+
+def _spec_of(prior, record: dict) -> GeneratorSpec:
+    return next(
+        s for s in prior.mechanism.generator_specs() if s.describe() == record["spec"]
     )
-    total = prior.burn_in + group.length
-    link = series.get("link")
-    return prior.draw_channel(spec, total, series["seed"], link=link)[prior.burn_in :]
-
-
-def _root(series: dict) -> dict:
-    while "link" in series:
-        series = series["link"]["parent"]
-    return series
 
 
 @pytest.mark.stats
@@ -701,9 +694,8 @@ def test_share_is_the_share_of_variance_from_the_source(share) -> None:
     prior, batch = _follow(link={"share": (share, share)})
     between = []
     for group in batch:
-        a, b = (_drivers(group)[i] for i in (0, 1))
-        source = _path(prior, group, _root(a))
-        x, y = (group.values[e["channel"]] for e in (a, b))
+        _, (source,) = _latent(prior, group)
+        x, y = (group.values[e["channel"]] for e in _drivers(group))
         for z in (x, y):
             r = np.corrcoef(source, z)[0, 1]
             assert r == pytest.approx(np.sqrt(share), abs=0.08)
@@ -712,23 +704,60 @@ def test_share_is_the_share_of_variance_from_the_source(share) -> None:
     assert np.mean(between) == pytest.approx(share, abs=0.03)
 
 
-def test_a_link_has_a_lag_a_direction_and_a_shape() -> None:
-    settings = {"share": (1.0, 1.0), "max_lag": 20, "sign": -1}
-    prior, batch = _follow(link={**settings, "edge_kinds": ["vshape"]}, length=300)
-    lags = set()
+EDGES = {
+    "linear": lambda z, _: z,
+    "saturating": lambda z, p: p * np.tanh(z / p),
+    "quadratic": lambda z, _: z**2,
+    "threshold": lambda z, p: (z > p).astype(float),
+    "vshape": lambda z, p: np.abs(z - p),
+}
+
+
+def _standard(x: np.ndarray) -> np.ndarray:
+    return (x - x.mean()) / x.std()
+
+
+def test_recipes_describe_every_link() -> None:
+    """Covariates computed again from their recipe, without the native kernel."""
+    link = {"max_lag": 20, "edge_kinds": list(EDGES), "sign": None, "p_adstock": 0.5}
+    fields = {"drivers": [WHITE] * 5, "p_chain": 0.5, "n_causes": (1, 3)}
+    prior, batch = _follow(40, link=link, length=300, **fields)
+    total = prior.burn_in + 300
+    seen, lags, n_causes = set(), set(), set()
     for group in batch:
+        (hidden,) = group.recipe["hidden"]
+        source = prior.draw_channel(WHITE, total, hidden["seed"])
+        paths = {}
         for entry in _drivers(group):
-            link = entry["link"]
-            source = _path(prior, group, _root(entry))
-            lags.add(link["lag"])
-            full = prior.draw_channel(WHITE, prior.burn_in + 300, _root(entry)["seed"])
-            z = (source - full.mean()) / full.std()
-            shape = -np.abs(z - link["param"])
-            x = group.values[entry["channel"]]
-            lag = link["lag"]
-            r = np.corrcoef(shape[: 300 - lag], x[lag:])[0, 1]
-            assert r == pytest.approx(1.0, abs=1e-9)
-    assert len(lags) > 5
+            signal = np.zeros(total)
+            for cause in entry["link"]["causes"]:
+                parent = source if "hidden" in cause else paths[cause["channel"]]
+                lag, decay = cause["lag"], cause.get("adstock")
+                z = _standard(parent)[np.maximum(np.arange(total) - lag, 0)]
+                x = cause["sign"] * EDGES[cause["kind"]](z, cause.get("param"))
+                if decay is not None:
+                    for t in range(1, total):
+                        x[t] = decay * x[t - 1] + (1 - decay) * x[t]
+                signal += np.sqrt(cause.get("weight", 1.0)) * _standard(x)
+                seen.add((cause["kind"], decay is None, cause["sign"]))
+                lags.add(lag)
+            causes, share = entry["link"]["causes"], entry["link"]["share"]
+            assert len({str(c.get("channel")) for c in causes}) == len(causes)
+            if len(causes) > 1:
+                assert sum(c["weight"] for c in causes) == pytest.approx(1.0)
+            n_causes.add(len(causes))
+            own = prior.draw_channel(WHITE, total, entry["seed"])
+            path = np.sqrt(1 - share) * _standard(own) + np.sqrt(share) * _standard(
+                signal
+            )
+            paths[entry["channel"]] = own.mean() + own.std() * path
+            np.testing.assert_allclose(
+                paths[entry["channel"]][prior.burn_in :],
+                group.values[entry["channel"]],
+                atol=1e-9,
+            )
+    assert len(seen) == 2 * 2 * len(EDGES) and len(lags) > 10
+    assert n_causes == {1, 2, 3}
 
 
 def test_a_link_keeps_the_support_level_and_zeros_of_a_covariate() -> None:
@@ -737,48 +766,68 @@ def test_a_link_keeps_the_support_level_and_zeros_of_a_covariate() -> None:
     )
     prior, batch = _follow(drivers=[COUNTS, sparse], link={"share": (0.8, 0.8)})
     for group in batch:
+        _, (source,) = _latent(prior, group)
         for entry in _drivers(group):
             x = group.values[entry["channel"]]
             assert (x >= 0).all() and (x == np.round(x)).all()
-            alone = _path(prior, group, {**entry, "link": None})
+            spec, total = _spec_of(prior, entry), prior.burn_in + group.length
+            alone = prior.draw_channel(spec, total, entry["seed"])[prior.burn_in :]
             np.testing.assert_array_equal(x == 0, alone == 0)
             assert np.median(x) == pytest.approx(np.median(alone), abs=2)
-            source = _path(prior, group, _root(entry))
             assert np.corrcoef(source[x > 0], np.log(x[x > 0]))[0, 1] > 0.6
 
 
 def test_covariates_can_follow_each_other() -> None:
     fields = {"drivers": [WHITE] * 4, "p_chain": 1.0, "link": {"share": (0.8, 0.8)}}
     prior, batch = _follow(**fields)
-    depths = set()
+    seen = set()
     for group in batch:
-        entries = _drivers(group)
-        channels = {e["channel"]: e for e in entries}
-        parents = [e["link"]["parent"]["channel"] for e in entries]
-        # The first follows the source, the others an earlier covariate
-        assert parents[0] is None and None not in parents[1:]
-        source = _path(prior, group, _root(entries[0]))
-        for i, entry in enumerate(entries):
-            x = group.values[entry["channel"]]
-            np.testing.assert_allclose(_path(prior, group, entry), x)
-            depth, node = 1, entry
-            while (up := node["link"]["parent"]["channel"]) is not None:
-                assert up in {e["channel"] for e in entries[:i]}
-                node, depth = channels[up], depth + 1
-            depths.add(depth)
+        channels, (source,) = _latent(prior, group)
+        depth: dict[int, int] = {}
+        for i, entry in enumerate(_drivers(group)):
+            channel, (cause,) = entry["channel"], entry["link"]["causes"]
+            # The first follows the source, the others an earlier covariate
+            assert ("hidden" in cause) == (i == 0)
+            depth[channel] = 1 + (depth[cause["channel"]] if i else 0)
+            seen.add(depth[channel])
+            np.testing.assert_array_equal(channels[channel], group.values[channel])
             # Each link passes on its share: chains lose the source gradually
-            r = np.corrcoef(source, x)[0, 1]
-            assert r == pytest.approx(0.8 ** (depth / 2), abs=0.08)
-    assert depths == {1, 2, 3, 4}
+            r = np.corrcoef(source, group.values[channel])[0, 1]
+            assert r == pytest.approx(0.8 ** (depth[channel] / 2), abs=0.08)
+    assert seen == {1, 2, 3, 4}
+
+
+def test_a_flag_takes_part_in_the_events_of_all_its_causes() -> None:
+    link = {"share": (1.0, 1.0), "event_share": (0.1, 0.1)}
+    prior, batch = _follow(
+        drivers=[WHITE, FLAG], n_causes=(2, 2), link=link, length=1000
+    )
+    both = 0
+    for group in batch:
+        flag = next(e for e in _drivers(group) if "Event" in e["spec"]["generator"])
+        causes = flag["link"]["causes"]
+        if len(causes) < 2:
+            continue  # drawn first: only the source was there to follow
+        both += 1
+        assert all("weight" not in c for c in causes)
+        channels, hidden = prior.draw_covariates(group.recipe)
+        expected = np.zeros(prior.burn_in + 1000, dtype=bool)
+        for cause in causes:
+            x = hidden[0] if "hidden" in cause else channels[cause["channel"]]
+            expected |= x > np.quantile(x, 0.9)
+        np.testing.assert_array_equal(
+            group.values[flag["channel"]] > 0, expected[prior.burn_in :]
+        )
+    assert both > 5
 
 
 def test_events_follow_the_highest_values_of_a_series() -> None:
     link = {"share": (1.0, 1.0), "event_share": (0.1, 0.1)}
     prior, batch = _follow(drivers=[FLAG, SHARE], link=link)
     for group in batch:
+        _, (source,) = _latent(prior, group)
         for entry in _drivers(group):
-            assert entry["link"]["event_share"] == 0.1
-            source = _path(prior, group, _root(entry))
+            assert entry["link"]["causes"][0]["event_share"] == 0.1
             active = group.values[entry["channel"]] > 0
             assert active.mean() == pytest.approx(0.1, abs=0.02)
             assert source[active].min() > source[~active].max()
@@ -802,10 +851,9 @@ def test_linked_channels_are_reproduced_with_leads() -> None:
     linked = LinkedDrivers(source=WHITE, drivers=[WHITE, FLAG], p_chain=0.5)
     prior = _plain(driver_pool=[linked], n_covariates=(2, 2), p_lead=0.5, max_lead=12)
     for group in prior.sample(10, seed=0):
-        for entry in _drivers(group):
-            np.testing.assert_array_equal(
-                _path(prior, group, entry), group.values[entry["channel"]]
-            )
+        channels, _ = _latent(prior, group)
+        for channel, path in channels.items():
+            np.testing.assert_array_equal(path, group.values[channel])
 
 
 def test_events_that_follow_a_price_are_its_discounts() -> None:
@@ -818,10 +866,11 @@ def test_events_that_follow_a_price_are_its_discounts() -> None:
     for group in batch:
         entries = {e["spec"]["generator"].split(".")[-1]: e for e in _drivers(group)}
         price_entry, flag = entries["PriceGenerator"], entries["EventGenerator"]
-        if flag["link"]["parent"]["channel"] != price_entry["channel"]:
+        (cause,) = flag["link"]["causes"]
+        if cause.get("channel") != price_entry["channel"]:
             continue
         chained += 1
-        assert flag["link"]["sign"] == -1
+        assert cause["sign"] == -1
         np.testing.assert_array_equal(
             group.values[flag["channel"]] > 0,
             _discounted(group.values[price_entry["channel"]]),
@@ -832,8 +881,8 @@ def test_events_that_follow_a_price_are_its_discounts() -> None:
 def test_a_series_moves_with_events() -> None:
     prior, batch = _follow(source=FLAG, link={"share": (0.5, 0.5)})
     for group in batch:
+        active = _latent(prior, group)[1][0] > 0
         for entry in _drivers(group):
-            active = _path(prior, group, _root(entry)) > 0
             x = group.values[entry["channel"]]
             assert x[active].mean() > x[~active].mean() + 1.0
 
@@ -848,13 +897,51 @@ def test_proxies_of_a_hidden_cause() -> None:
         assert all(e["proxy"] for e in entries) and not group.recipe["null"]
         (term,) = group.recipe["terms"]
         assert term["driver"] is None and term["driver_channel"] is None
-        assert term["source"]["seed"] == _root(entries[0])["seed"]
-        hidden = _path(prior, group, term["source"])
+        assert term["source"]["hidden"] == 0
+        _, (hidden,) = _latent(prior, group)
         effect = group.components["effect"]
         assert np.corrcoef(hidden, effect)[0, 1] == pytest.approx(1.0)
         for entry in entries:
             r = np.corrcoef(group.values[entry["channel"]], effect)[0, 1]
             assert r == pytest.approx(np.sqrt(0.5), abs=0.08)
+
+
+def test_a_hidden_cause_can_confound_the_effect_of_a_covariate() -> None:
+    fields = {
+        "source": DriverSpec(series=WHITE, sign=1),
+        "drivers": [DriverSpec(series=WHITE, sign=1)] * 2,
+        "p_confounded": 1.0,
+        "link": {"share": (0.5, 0.5)},
+    }
+    prior, batch = _follow(**fields, informative=1)
+    for group in batch:
+        first, second = _drivers(group)
+        assert first["informative"] and first["confounded"] and "proxy" not in first
+        assert not second["informative"] and second["proxy"]
+        own, source = group.recipe["terms"]
+        assert own["driver_channel"] == first["channel"]
+        assert source["source"]["hidden"] == 0
+        # The effect is that of the covariate plus that of its cause
+        _, (hidden,) = _latent(prior, group)
+        x = group.values[first["channel"]]
+        design = np.stack([x, hidden, np.ones_like(x)], axis=1)
+        effect = group.components["effect"]
+        coefs, *_ = np.linalg.lstsq(design, effect, rcond=None)
+        np.testing.assert_allclose(design @ coefs, effect, atol=1e-8)
+        scale = [first["calibration_std"], source["source"]["calibration_std"]]
+        ratio = own["coef"] / scale[0] / (source["coef"] / scale[1])
+        assert coefs[0] / coefs[1] == pytest.approx(ratio)
+        # Without its cause, the covariate seems to do more than it does
+        assert np.polyfit(x, effect, 1)[0] > 1.2 * coefs[0]
+
+
+def test_event_effects_of_a_covariate_and_its_cause_differ() -> None:
+    response = Response(max_lag=0, p_adstock=0.0, event_effect_std=(0.5, 0.5))
+    flag = DriverSpec(series=FLAG, scale="unit", response=response)
+    _, batch = _follow(5, source=flag, drivers=[flag, flag], p_confounded=1.0)
+    for group in batch:
+        seeds = [t["event_effect"]["seed"] for t in group.recipe["terms"]]
+        assert len(set(seeds)) == 3
 
 
 def test_the_source_can_close_the_target() -> None:
@@ -864,17 +951,19 @@ def test_the_source_can_close_the_target() -> None:
     for group in prior.sample(10, seed=0):
         (term,) = group.recipe["terms"]
         assert term["kind"] == "switch"
-        closed = _path(prior, group, term["source"]) > 0
+        closed = _latent(prior, group)[1][0] > 0
         assert (group.values[group.target_index][closed] == 0).all()
         assert (group.values[group.target_index][~closed] > 0).any()
 
 
 def test_groups_without_an_effect_have_no_proxies() -> None:
-    linked = LinkedDrivers(source=WHITE, drivers=[WHITE, WHITE], p_proxy=1.0)
+    linked = LinkedDrivers(
+        source=WHITE, drivers=[WHITE, WHITE], p_proxy=0.5, p_confounded=0.5
+    )
     prior = _plain(driver_pool=[linked], n_covariates=(2, 2), p_null=1.0)
     for group in prior.sample(10, seed=0):
         assert group.recipe["null"] and not group.recipe["terms"]
-        assert not any("proxy" in e for e in _drivers(group))
+        assert not any({"proxy", "confounded"} & set(e) for e in _drivers(group))
 
 
 def test_a_driver_can_have_its_own_link() -> None:
@@ -887,8 +976,8 @@ def test_a_driver_can_have_its_own_link() -> None:
         links = {e["spec"]["generator"]: e["link"] for e in _drivers(group)}
         own = next(v for k, v in links.items() if k.endswith("SARIMAGenerator"))
         other = next(v for k, v in links.items() if k.endswith("StepGenerator"))
-        assert (own["share"], own["sign"]) == (0.9, -1)
-        assert (other["share"], other["sign"]) == (0.2, 1)
+        assert (own["share"], own["causes"][0]["sign"]) == (0.9, -1)
+        assert (other["share"], other["causes"][0]["sign"]) == (0.2, 1)
 
 
 def test_n_drivers_bounds_the_drivers_of_an_entry() -> None:
@@ -896,7 +985,7 @@ def test_n_drivers_bounds_the_drivers_of_an_entry() -> None:
     prior = _plain(64, driver_pool=[linked], n_covariates=(6, 6))
     sizes = set()
     for group in prior.sample(40, seed=0):
-        roots = [_root(e)["seed"] for e in _drivers(group)]
+        roots = [e["link"]["causes"][0]["hidden"] for e in _drivers(group)]
         sizes.update(roots.count(r) for r in roots[:2])
         assert len(set(roots)) >= 2
     assert sizes == {2, 3}
@@ -911,21 +1000,23 @@ def test_a_forecast_of_the_target_can_replace_a_cause() -> None:
         n_informative=(1, 2),
         target_forecast=ForecastSpec(),
     )
-    hidden = 0
+    replaced = 0
     for group in prior.sample(60, seed=0):
         entries = _drivers(group)
         (forecast,) = (e for e in entries if e["kind"] == "target_forecast")
-        assert forecast["informative"] and "link" not in forecast
+        assert forecast["informative"] and not {"link", "proxy"} & set(forecast)
+        hidden = group.recipe["hidden"]
+        channels, series = _latent(prior, group)
+        assert forecast["channel"] not in channels and len(series) == len(hidden)
         for entry in entries:
             if entry is forecast:
                 continue
-            assert entry["link"]["parent"]["channel"] != forecast["channel"]
-            np.testing.assert_allclose(
-                _path(prior, group, entry), group.values[entry["channel"]]
-            )
-            parent = entry["link"]["parent"]
-            hidden += parent["channel"] is None and "link" in parent
-    assert hidden > 10
+            channel, (cause,) = entry["channel"], entry["link"]["causes"]
+            assert cause.get("channel") != forecast["channel"]
+            np.testing.assert_array_equal(channels[channel], group.values[channel])
+            # The covariate it replaced is still a cause, now a hidden one
+            replaced += "link" in hidden[cause.get("hidden", 0)]
+    assert replaced > 10
 
 
 def test_signed_targets_have_no_linked_capacities() -> None:
@@ -943,8 +1034,9 @@ def test_burn_in_covers_a_chain_of_links() -> None:
     assert (
         _regression(max_lag=0, driver_pool=[LinkedDrivers(**fields)]).largest_lag == 50
     )
-    chain = LinkedDrivers(**fields, p_chain=0.5)
-    assert _regression(max_lag=0, driver_pool=[chain]).largest_lag == 150
+    for passes_on in ({"p_chain": 0.5}, {"n_causes": (1, 2)}):
+        chain = LinkedDrivers(**fields, **passes_on)
+        assert _regression(max_lag=0, driver_pool=[chain]).largest_lag == 150
     with pytest.raises(ValidationError, match="burn_in"):
         _plain(driver_pool=[chain])
 
@@ -956,13 +1048,16 @@ def test_linked_driver_pool_replays_and_shards() -> None:
     batch = prior.sample(80, seed=4)
     seen = set()
     for group in batch:
+        channels, _ = _latent(prior, group)
         for entry in _drivers(group):
-            seen.add(("proxy", entry.get("proxy", False)))
-            seen.add(("chain", entry["link"]["parent"]["channel"] is not None))
-            np.testing.assert_allclose(
-                _path(prior, group, entry), group.values[entry["channel"]]
+            causes = entry["link"]["causes"]
+            seen |= {"proxy", "confounded"} & set(entry)
+            seen |= {k for c in causes for k in ("hidden", "channel") if k in c}
+            seen.add(len(causes))
+            np.testing.assert_array_equal(
+                channels[entry["channel"]], group.values[entry["channel"]]
             )
-    assert len(seen) == 4
+    assert seen == {"proxy", "confounded", "hidden", "channel", 1, 2}
     later = prior.sample(5, seed=4, start_group=40, n_jobs=1)
     for i, group in enumerate(later):
         np.testing.assert_array_equal(group.values, batch[40 + i].values)
@@ -970,12 +1065,14 @@ def test_linked_driver_pool_replays_and_shards() -> None:
         np.testing.assert_array_equal(prior.replay(recipe).values, group.values)
 
 
-def test_draw_channel_rejects_a_link_to_an_unknown_series() -> None:
-    prior, batch = _follow(1, length=64)
-    link = _drivers(batch[0])[0]["link"]
-    link["parent"]["spec"] = COUNTS.describe()
-    with pytest.raises(ValueError, match="cannot draw"):
-        prior.draw_channel(WHITE, 64, 0, link=link)
+def test_draw_covariates_needs_a_recipe_of_the_prior() -> None:
+    prior, (group,) = _follow(1, length=64)
+    other, _ = _follow(1, length=65)
+    with pytest.raises(ValueError, match="different prior"):
+        other.draw_covariates(group.recipe)
+    coupled = GroupPrior(mechanism=CoupledSpec(), length=(64, 64))
+    with pytest.raises(ValueError, match="RegressionSpec"):
+        coupled.draw_covariates(coupled.sample(1, seed=0)[0].recipe)
 
 
 BINARY_STEPS = GeneratorSpec(
@@ -996,6 +1093,9 @@ BINARY_STEPS = GeneratorSpec(
         ({"n_drivers": (1, 3)}, "n_drivers"),
         ({"n_drivers": (0, 1)}, "n_drivers"),
         ({"p_chain": 1.5}, "less than or equal to 1"),
+        ({"p_proxy": 0.6, "p_confounded": 0.6}, "must not exceed 1"),
+        ({"n_causes": (0, 1)}, "n_causes"),
+        ({"n_causes": (2, 1)}, "n_causes"),
         ({"weight": 0.0}, "greater than 0"),
     ],
 )
