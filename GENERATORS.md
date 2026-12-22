@@ -1004,6 +1004,8 @@ wrapped generators still draw whole latent paths. Generators enter through
 `GeneratorSpec`; those whose native parameters do not depend on the seed are
 drawn from one cached template, and SARIMA, ETS, GARCH, INAR and StateSpace
 re-sample their constructor-randomized parameters natively per draw.
+`GeneratorSpec(positive=True)` declares a generator non-negative: no effect,
+noise, forecast error or overlay then takes a channel made from it below zero.
 
 | Mechanism | Channels |
 |-----------|----------|

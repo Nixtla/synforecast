@@ -444,8 +444,8 @@ fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -
 ///
 /// Terms on unit or relative drivers are not calibrated: events are too sparse
 /// for window statistics, so one unit of such a term has the size one standard
-/// deviation of a calibrated effect has. Rules act on the composed target,
-/// after target AR feedback.
+/// deviation of a calibrated effect has. A `positive` target is floored at zero
+/// after target AR feedback; rules then act on it.
 pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> ComposeOutput {
     let t_len = input.base.len();
     let b = burn_in.min(t_len);
@@ -568,6 +568,13 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
                 .collect()
         };
         ar_filter_steady(&mut y, input.target_ar);
+        if input.positive {
+            // Before the rules, whose references then describe the real target.
+            // NaN and values past the limit stay, for the check to reject.
+            y.iter_mut()
+                .filter(|v| (-MAX_ABS..0.0).contains(*v))
+                .for_each(|v| *v = 0.0);
+        }
         (y, applied, scale, calibration)
     };
 
@@ -699,6 +706,29 @@ mod tests {
             positive: false,
             tail: 0,
         }
+    }
+
+    #[test]
+    fn flooring_keeps_invalid_targets_invalid() {
+        let base = [1.0; 6];
+        let drivers = [2.0; 6];
+        let linear = |coef: f64| Term {
+            coef,
+            ..term(KIND_LINEAR)
+        };
+        let run = |terms: &[Term]| {
+            let input = ComposeInput {
+                positive: true,
+                ..fixed(&base, &drivers, terms)
+            };
+            compose(&input, 2, false)
+        };
+        let floored = run(&[linear(-1.0)]);
+        assert!(floored.ok && floored.y.iter().all(|v| *v == 0.0));
+        // inf - inf, -inf and a value past the limit
+        assert!(!run(&[linear(1e308), linear(-1e308)]).ok);
+        assert!(!run(&[linear(-1e308)]).ok);
+        assert!(!run(&[linear(-1e9)]).ok);
     }
 
     #[test]

@@ -83,7 +83,7 @@ from synforecast._numeric import (
 )
 from synforecast.base import _GEN_TYPE_MAP, BaseGenerator
 
-RECIPE_VERSION = 2
+RECIPE_VERSION = 3
 
 EdgeKind = Literal[
     "linear",
@@ -159,8 +159,8 @@ _ISSUE_OFFSET = 0.3
 _REBOUND_DECAY = (0.5, 0.95)
 # Largest expected count, and range of the shape of over-dispersed counts
 _MAX_COUNT = 1e7
-# Smallest positive part of a count target on the calibration window, relative
-# to its mean absolute value.
+# Smallest mean of a count target on the calibration window, relative to the
+# mean of its base.
 _MIN_COUNT_SHARE = 0.1
 _COUNT_SHAPE = (1.0, 50.0)
 # Template length used to resolve a generator's native parameters
@@ -244,10 +244,12 @@ class GeneratorSpec(_Spec):
             serializable, other than ``min_length``, ``max_length``, ``freq``,
             ``seed``, ``engine``, ``exogenous`` and ``overlays`` (default:
             none).
-        positive (bool): The generator's output is non-negative. Regression
-            targets may then compose multiplicatively, and coupled channels
-            are coupled in log space with their own zeros kept
-            (default: False).
+        positive (bool): The generator's output is non-negative, and so is
+            every channel made from it: whatever an additive effect, noise,
+            the error of an issued forecast or an overlay takes below zero
+            becomes zero. Regression targets may then compose
+            multiplicatively, and coupled channels are coupled in log space
+            with their own zeros kept (default: False).
         scale (str): How a covariate of :class:`RegressionSpec` enters its
             terms. ``'window'`` standardizes it on the calibration window.
             Sparse covariates have no usable window statistics, so
@@ -259,7 +261,10 @@ class GeneratorSpec(_Spec):
             (default: 'window').
         sign (int | None): Sign of the coefficient of a covariate of
             :class:`RegressionSpec`, 1 or -1, e.g. -1 for a price; None draws
-            it (default: None).
+            it. It fixes the covariate's own effect, not that of an
+            interaction it takes part in, which can outweigh it: set
+            ``p_interaction=0`` for a response that never changes direction
+            (default: None).
 
     Example:
         >>> from synforecast.generators import SARIMAGenerator
@@ -2460,7 +2465,9 @@ class GroupPrior(_Spec):
             recipes (bool): Build full recipes. With False, recipes hold only
                 what :meth:`replay` needs, which is faster (default: True).
             components (bool): Attach the target's base and applied effect to
-                regression groups (default: False).
+                regression groups. A non-negative target is their additive
+                or multiplicative composition floored at zero, before any
+                rule or count (default: False).
         """
         if n_groups < 0:
             raise ValueError("n_groups must be >= 0")
@@ -2678,6 +2685,13 @@ class GroupPrior(_Spec):
                         fail(gid, attempt, overlaid)
                         continue
                     channels, overlay_record = overlaid
+                floored = _nonnegative_rows(mech, plan)
+                if floored.any():
+                    # In channel order; keeps missing values
+                    at = floored[np.asarray(plan.data["order"])]
+                    channels = np.where(
+                        at[:, None], np.maximum(channels, 0.0), channels
+                    )
                 header = {
                     "version": RECIPE_VERSION,
                     "prior": self.fingerprint,
@@ -3030,6 +3044,14 @@ class GroupPrior(_Spec):
         record["items_are"] = "latent requests"
         if not all(_ok(out[i]) for i in selected):
             return "overlaid latent series not finite or too large"
+        for i in selected:
+            # A given base replaces the draw its request describes
+            if (
+                plan.data["positive"]
+                if i in plan.given
+                else plan.requests[i][0].positive
+            ):
+                out[i] = np.maximum(out[i], 0.0)
         plan.data["shared_overlay"] = record
         return out
 
@@ -3478,18 +3500,17 @@ def _window_stats(x: np.ndarray, burn_in: int) -> tuple[float, float]:
 
 
 def _counts(
-    y: np.ndarray, burn_in: int, count: dict[str, Any]
+    y: np.ndarray, burn_in: int, count: dict[str, Any], base: np.ndarray
 ) -> tuple[np.ndarray, float] | None:
-    """Counts with expectation proportional to the positive part of ``y``, and
-    the factor used; None if the effect leaves too little of it on the
+    """Counts with expectation proportional to the non-negative ``y``, and the
+    factor used; None if the effect leaves too little of the ``base`` on the
     calibration window to set a mean."""
     rng = np.random.default_rng(count["seed"])
-    window = y[:burn_in]
-    level = float(np.clip(window, 0.0, None).mean())
-    if level < max(MIN_STD, _MIN_COUNT_SHARE * float(np.abs(window).mean())):
+    level = float(y[:burn_in].mean())
+    if level < max(MIN_STD, _MIN_COUNT_SHARE * float(base[:burn_in].mean())):
         return None
     factor = count["mean"] / level
-    expected = np.clip(y * factor, 0.0, _MAX_COUNT)
+    expected = np.minimum(y * factor, _MAX_COUNT)
     if count["shape"] is not None:
         shape = count["shape"]
         expected = expected * rng.gamma(shape, 1.0 / shape, size=y.shape[0])
@@ -3532,6 +3553,7 @@ def _plan_fixed(
         "persistence": 0.0,
         "target_ar": spec.target_ar,
         "composition": 0,
+        "positive": spec.target is not None and spec.target.positive,
         "share": 0.0,
         "log_std": 0.0,
         "order": order,
@@ -3617,7 +3639,7 @@ def _finish_regression(
     expected = target = comp["y"]
     factor = None
     if d["count"] is not None:
-        counted = _counts(expected, window, d["count"])
+        counted = _counts(expected, window, d["count"], comp["base"])
         if counted is None:
             return "effect leaves no demand to count on the calibration window"
         target, factor = counted
@@ -4103,6 +4125,9 @@ _ENERGY_COVARIATES: dict[str, tuple[str, ...]] = {
     "price": ("load", "renewables", "wind_speed"),
 }
 _ENERGY_WEATHER = ("temperature", "irradiance", "cloud", "wind_speed")
+_ENERGY_NONNEGATIVE = frozenset(
+    {"load", "solar", "wind", "renewables", "irradiance", "cloud", "wind_speed"}
+)
 
 
 def _finish_energy(
@@ -4158,6 +4183,7 @@ def _finish_energy(
             return out - solar_share * solar(w) if solar_share else out
 
         record = {**load.record, "embedded_solar_share": solar_share}
+        d["net_load"] = solar_share > 0
         if solar_share:
             record["solar"] = solar.record
     elif kind == "solar":
@@ -4306,6 +4332,27 @@ def _request_kinds(mechanism: Mechanism, plan: _Plan) -> list[str]:
             for role in plan.data["roles"]
         ]
     raise ValueError(f"{kind} groups have no drawn latent series to overlay")
+
+
+def _nonnegative_rows(mechanism: Mechanism, plan: _Plan) -> np.ndarray:
+    """Which channels, in latent order (before the shuffle), are non-negative by
+    definition: they are never emitted below zero."""
+    d = plan.data
+    if mechanism.kind == "coupled":
+        return np.full(len(d["roles"]), d["base_spec"].positive)
+    if mechanism.kind == "energy":
+        names = [d["target"], *(name for name, _ in d["layout"])]
+        rows = np.array([name in _ENERGY_NONNEGATIVE for name in names])
+        # Load net of the site's own solar generation can be negative
+        rows[0] &= not d.get("net_load", False)
+        return rows
+    if mechanism.kind in ("regression", "fixed"):
+        specs = d["driver_specs"] if mechanism.kind == "regression" else d["specs"]
+        rows = np.array([d["positive"], *(spec.positive for spec in specs)])
+        if d.get("target_forecast") is not None:
+            rows[1 + d["target_forecast"]] = d["positive"]
+        return rows
+    return np.zeros(len(plan.data["order"]), dtype=bool)
 
 
 def _channel_kinds(

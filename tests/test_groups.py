@@ -313,6 +313,10 @@ def test_recipe_reconstructs_every_channel():
             base, effect = g.components["base"], g.components["effect"]
             multiplicative = r["composition"] == "multiplicative"
             expect = base * np.exp(effect) if multiplicative else base + effect
+            if next(c for c in r["channels"] if c["kind"] == "target")["spec"][
+                "positive"
+            ]:
+                expect = np.maximum(expect, 0.0)
             np.testing.assert_allclose(g.values[g.target_index], expect, rtol=1e-12)
     assert compositions == {"additive", "multiplicative"}
 

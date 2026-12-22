@@ -382,17 +382,18 @@ def test_count_rules_are_recorded_in_counts() -> None:
     assert checked >= 6
 
 
-def test_counts_need_demand_on_the_calibration_window() -> None:
+def test_counts_need_demand_on_the_calibration_window(monkeypatch) -> None:
     config = {"mean": 10.0, "shape": None, "seed": 0}
-    y = np.r_[np.tile([-3.0, 1.0], 50), np.full(50, 2.0)]
-    counts, factor = groups._counts(y, 100, config)
-    # The mean of the positive part, not of the sum that nearly cancels
+    base = np.ones(150)
+    y = np.r_[np.tile([0.0, 1.0], 50), np.full(50, 2.0)]
+    counts, factor = groups._counts(y, 100, config, base)
     assert factor == pytest.approx(10.0 / 0.5)
     assert (counts[:100:2] == 0).all()
     assert counts[1:100:2].mean() == pytest.approx(20.0, rel=0.2)
-    for swamped in (np.full(150, -1.0), np.zeros(150), y - 0.95):
-        assert groups._counts(swamped, 100, config) is None
-    # Such a group is redrawn
+    for left in (0.0, 0.1):
+        assert groups._counts(left * y, 100, config, base) is None
+    # Such a group is redrawn; a high bar makes that common
+    monkeypatch.setattr(groups, "_MIN_COUNT_SHARE", 0.95)
     prior = GroupPrior(
         mechanism=RegressionSpec(driver_pool=event_driver_pool(), p_count=1.0),
         length=(200, 200),
@@ -735,6 +736,105 @@ def test_overlays_with_every_option(apply_to) -> None:
     for group in prior.sample(15, seed=0):
         again = prior.replay(group.recipe)
         np.testing.assert_array_equal(again.values, group.values)
+
+
+# -- non-negative processes ------------------------------------------------------------
+
+
+def _nonnegative_variables(recipe) -> set[int]:
+    """Channels whose recipe declares a non-negative process."""
+    if recipe["mechanism"] == "coupled":
+        positive = recipe["spec"]["positive"]
+        return {e["channel"] for e in recipe["channels"] if positive}
+    if recipe["mechanism"] == "energy":
+        net = recipe["process"]["response"].get("embedded_solar_share", 0) > 0
+        signed = {"temperature", "price"} | ({"load"} if net else set())
+        return {e["channel"] for e in recipe["channels"] if e["variable"] not in signed}
+    (target,) = [e for e in recipe["channels"] if e["kind"] == "target"]
+    positive = target["spec"]["positive"]
+    return {
+        e["channel"]
+        for e in recipe["channels"]
+        if (positive if e["kind"] == "target_forecast" else e["spec"]["positive"])
+    }
+
+
+@pytest.mark.parametrize("overlays", [None, "emitted", "drivers"])
+@pytest.mark.parametrize(
+    "mechanism",
+    [
+        RegressionSpec(
+            target_pool=[COUNTS, WHITE],
+            effect_share=(0.8, 0.9),
+            p_multiplicative=0.3,
+            p_issued=0.7,
+            p_target_forecast=0.5,
+            p_count=0.2,
+        ),
+        CoupledSpec(base_pool=[COUNTS, WHITE]),
+        EnergySpec(noise=(1.0, 1.0)),
+        FixedRegressionSpec(
+            drivers=(COUNTS,),
+            terms=(Term(kind="linear", driver=0, coef=-1.0),),
+            target=COUNTS,
+            noise_std=5.0,
+        ),
+    ],
+    ids=lambda m: m.kind,
+)
+def test_non_negative_processes_stay_non_negative(mechanism, overlays) -> None:
+    """No effect, noise, forecast error or overlay takes them below zero, and
+    channels that may be negative are left alone."""
+    if overlays == "drivers" and mechanism.kind == "energy":
+        pytest.skip("energy groups have no drawn series to overlay")
+    spec = overlays and GroupOverlaySpec(
+        shared_rate=1.0, local_rate=0.5, apply_to=overlays
+    )
+    prior = GroupPrior(
+        mechanism=mechanism, length=(150, 150), horizon=(20, 20), overlays=spec
+    )
+    batch = prior.sample(80, seed=0)
+    floored, negative = 0, 0
+    for group in batch:
+        channels = _nonnegative_variables(group.recipe)
+        for c, values in enumerate(group.values):
+            if c in channels:
+                assert np.nanmin(values) >= 0
+                floored += 1
+            else:
+                negative += np.nanmin(values) < 0
+        np.testing.assert_array_equal(prior.replay(group.recipe).values, group.values)
+    assert floored > 20
+    assert negative > 20 or mechanism.kind == "fixed"
+
+
+def test_flooring_does_not_hide_an_overflow() -> None:
+    terms = [Term(kind="linear", driver=0, coef=c) for c in (1e308, -1e308)]
+    prior = _fixed(terms, drivers=(COUNTS,), target=COUNTS)
+    with pytest.raises(RuntimeError, match="not finite or too large"):
+        prior.sample(1, seed=0)
+
+
+def test_additive_non_negative_targets_are_the_floored_composition() -> None:
+    prior = _plain(target_pool=[COUNTS], effect_share=(0.9, 0.9))
+    below = 0
+    for group in prior.sample(10, seed=0, components=True):
+        total = group.components["base"] + group.components["effect"]
+        below += (total < 0).sum()
+        np.testing.assert_allclose(
+            group.values[group.target_index], np.maximum(total, 0.0), atol=1e-9
+        )
+    assert below > 0
+
+
+def test_given_non_negative_series_stay_non_negative() -> None:
+    prior = _plain(effect_share=(0.9, 0.9), p_target_forecast=0.5, n_covariates=(2, 2))
+    sales = np.random.default_rng(0).poisson(3, size=300).astype(float)
+    signed = sales - 3
+    for x, low in ((sales, 0.0), (signed, -np.inf)):
+        batch = prior.sample_onto([x] * 20, seed=0)
+        lowest = min(g.values[g.target_index].min() for g in batch)
+        assert lowest == low if low == 0 else lowest < -3
 
 
 # -- given series --------------------------------------------------------------------

@@ -106,7 +106,8 @@ fn alternate(
     let duration = duration.max(1.0);
     // An off run has at least one step, which bounds the share for short events.
     let gap = (duration * (1.0 - share) / share).max(1.0);
-    let mut active = rng.uniform01() < share;
+    // The share the runs really have, which that bound may have lowered.
+    let mut active = rng.uniform01() < duration / (duration + gap);
     let mut t = 0usize;
     while t < n {
         let len = run_length(rng, if active { duration } else { gap });
@@ -326,6 +327,23 @@ mod tests {
         event(&mut out, (0.1, 0.1), (3.0, 3.0), (1.0, 1.0), 24, 5);
         assert_eq!(out[..72], out[24..]);
         assert_eq!(out[..24].iter().sum::<f64>(), 3.0);
+    }
+
+    #[test]
+    fn events_start_at_their_long_run_share() {
+        // One-step events alternate with rests of at least one step.
+        for (share, expected) in [(0.9, 0.5), (0.3, 0.3)] {
+            let mut on = [0.0; 4];
+            for seed in 0..20_000 {
+                let mut out = [0.0; 4];
+                event(&mut out, (share, share), (1.0, 1.0), (1.0, 1.0), 0, seed);
+                on.iter_mut().zip(out).for_each(|(a, v)| *a += v / 20_000.0);
+            }
+            assert!(
+                on.iter().all(|p| (p - expected).abs() < 0.02),
+                "{share}: {on:?}"
+            );
+        }
     }
 
     #[test]

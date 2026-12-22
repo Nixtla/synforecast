@@ -4,8 +4,8 @@
 
 ### Added
 
-- Covariate mechanisms in `GroupPrior`, all off by default: with an option
-  off, draws, recipes and fingerprints are unchanged.
+- Covariate mechanisms in `GroupPrior`, all off by default: an option that is
+  off changes no draw and no fingerprint.
   - `RegressionSpec` response shapes: effects that anticipate a known-future
     covariate (`p_lead`), damped oscillations (`p_oscillation`), rebounds
     (`p_rebound`), time-varying coefficients (`p_modulation`), and the edge
@@ -30,6 +30,11 @@
   - `GroupPrior.sample_onto(series, seed)`: known covariate effects on given
     series, sized on their first observed values before the forecast origin.
   - Presets `event_driver_pool()` and `retail_regression()`.
+- `GeneratorSpec(positive=True)` now holds for every channel of a `GroupPrior`
+  group made from that generator: additive effects, noise, errors of issued
+  forecasts and overlays are floored at zero. This changes additive targets with
+  a non-negative base and non-negative channels with overlays; recipes are now
+  version 3, and version 2 recipes are rejected by `replay()`.
 - `EventGenerator`, `StepGenerator`, `PriceGenerator` and `ScheduleGenerator`:
   covariates that people set or schedule (promotions, setpoints, prices,
   staffing), native and usable in any pool.
