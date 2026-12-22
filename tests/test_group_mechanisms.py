@@ -20,6 +20,7 @@ from synforecast import (
     GroupBatch,
     GroupOverlaySpec,
     GroupPrior,
+    LinkedDrivers,
     ObservationSpec,
     RegressionSpec,
     Response,
@@ -63,6 +64,22 @@ PRICE = GeneratorSpec(generator=PriceGenerator, support=Support(low=0, step=0.01
 PROMOTION = DriverSpec(series=FLAG, scale="unit")
 CLOSED = DriverSpec(series=FLAG, response=Closure())
 CAPPED = DriverSpec(series=LEVELS, response=Capacity())
+# A price that only moves with promotions, which a flag shows too
+CAMPAIGN = LinkedDrivers(
+    drivers=[
+        DriverSpec(
+            series=GeneratorSpec(
+                generator=PriceGenerator,
+                params={"change_rate": (0.0, 0.0)},
+                support=Support(low=0, step=0.01),
+            ),
+            scale="relative",
+            sign=-1,
+        ),
+        DriverSpec(series=FLAG, scale="unit", sign=1),
+    ],
+    events=FLAG,
+)
 # One known-future linear covariate on a white base, nothing else
 PLAIN = {
     "target_pool": [WHITE],
@@ -85,7 +102,9 @@ EVERYTHING = {
     "p_oscillation": 0.5,
     "p_rebound": 0.3,
     "p_modulation": 0.3,
+    "event_effect_std": (0.0, 0.8),
     "driver_pool": [
+        CAMPAIGN,
         *default_driver_pool(),
         *event_driver_pool(),
         *constraint_driver_pool(weight=3.0),
@@ -493,6 +512,233 @@ def test_several_rules_act_together() -> None:
     assert both > 3
 
 
+# -- linked drivers ----------------------------------------------------------------
+
+
+def _campaigns(n=30, n_covariates=2, n_informative=None, **fields) -> list:
+    """Groups of the price and flag of CAMPAIGN, with ``fields`` replaced, as
+    (group, recipe entry of the price, of the flag)."""
+    k = n_covariates if n_informative is None else n_informative
+    prior = _plain(
+        driver_pool=[CAMPAIGN.model_copy(update=fields)],
+        n_covariates=(n_covariates, n_covariates),
+        n_informative=(k, k),
+    )
+    out = []
+    for group in prior.sample(n, seed=2, components=True):
+        by_name = {e["spec"]["generator"].split(".")[-1]: e for e in _drivers(group)}
+        price, flag = by_name["PriceGenerator"], by_name["EventGenerator"]
+        out.append((prior, group, price, flag))
+    return out
+
+
+def _discounted(price: np.ndarray) -> np.ndarray:
+    return price < price.max()
+
+
+def test_linked_drivers_take_part_in_the_same_events() -> None:
+    for _, group, price, flag in _campaigns(overlap=(1.0, 1.0)):
+        assert price["events"] == flag["events"]
+        np.testing.assert_array_equal(
+            _discounted(group.values[price["channel"]]),
+            group.values[flag["channel"]] > 0,
+        )
+
+
+def test_unlinked_drivers_hardly_coincide() -> None:
+    prior = _plain(
+        2000, driver_pool=CAMPAIGN.drivers, n_covariates=(2, 2), n_informative=(2, 2)
+    )
+    shares = []
+    for group in prior.sample(40, seed=2):
+        generators = {e["channel"]: e["spec"]["generator"] for e in _drivers(group)}
+        assert all("events" not in entry for entry in _drivers(group))
+        if len(set(generators.values())) == 2:
+            price, flag = (
+                group.values[c] for c in sorted(generators, key=generators.get)[::-1]
+            )
+            shares.append(_discounted(price)[flag > 0].mean())
+    assert len(shares) > 10 and np.mean(shares) < 0.3
+
+
+def test_overlap_is_the_share_of_events_a_driver_joins() -> None:
+    n_events = joined = 0
+    for prior, group, *entries in _campaigns(overlap=(0.7, 0.7)):
+        total = prior.burn_in + 400
+        shared = prior.draw_channel(FLAG, total, entries[0]["events"]["seed"]) > 0
+        starts = np.flatnonzero(shared & ~np.r_[False, shared[:-1]])
+        for entry in entries:
+            events = entry["events"]
+            assert events["spec"] == FLAG.describe() and events["share"] == 0.7
+            generator = entry["spec"]["generator"]
+            spec = next(
+                d.series for d in CAMPAIGN.drivers if generator.endswith(d.series.name)
+            )
+            link = (FLAG, events["seed"], events["share"])
+            path = prior.draw_channel(spec, total, entry["seed"], events=link)
+            np.testing.assert_array_equal(
+                path[prior.burn_in :], group.values[entry["channel"]]
+            )
+            active = path > 0 if spec is FLAG else _discounted(path)
+            # It joins whole events, and is at rest outside of them
+            assert not active[~shared].any()
+            same = shared[1:] & shared[:-1]
+            np.testing.assert_array_equal(active[1:][same], active[:-1][same])
+            n_events += len(starts)
+            joined += active[starts].sum()
+    assert joined / n_events == pytest.approx(0.7, abs=0.04)
+
+
+def test_linked_drivers_keep_their_own_effect() -> None:
+    for _, group, price, flag in _campaigns(10):
+        recipe = group.recipe
+        effect = 0.0
+        for entry, sign in ((price, -1), (flag, 1)):
+            (term,) = (
+                t for t in recipe["terms"] if t["driver_channel"] == entry["channel"]
+            )
+            assert np.sign(term["coef"]) == sign
+            x = group.values[entry["channel"]] - entry["calibration_mean"]
+            effect = effect + term["coef"] * x / entry["calibration_std"]
+        np.testing.assert_allclose(
+            group.components["effect"], recipe["unit_effect_scale"] * effect
+        )
+
+
+def test_overlap_leaves_the_other_draws_in_place() -> None:
+    few, all_ = (_campaigns(10, overlap=(q, q)) for q in (0.5, 1.0))
+    for (_, a, price, _), (_, b, _, _) in zip(few, all_, strict=True):
+        assert a.roles == b.roles
+        # The calibration mean of the price moves with its discounts
+        assert [t["coef"] for t in a.recipe["terms"]] == [
+            t["coef"] for t in b.recipe["terms"]
+        ]
+        x, y = (g.values[price["channel"]] for g in (a, b))
+        assert x.max() == y.max()
+        assert (y <= x).all()
+
+
+def test_linked_drivers_fill_the_slots_that_are_left() -> None:
+    prior = _plain(
+        driver_pool=[CAMPAIGN, WHITE],
+        n_covariates=(1, 5),
+        n_informative=(1, 2),
+        length=64,
+    )
+    seen = set()
+    n_groups = dict.fromkeys(range(1, 6), 0)
+    for group in prior.sample(300, seed=0):
+        entries = _drivers(group)
+        n_groups[len(entries)] += 1
+        linked: dict[int, list] = {}
+        for entry in entries:
+            if "events" in entry:
+                linked.setdefault(entry["events"]["seed"], []).append(entry)
+        for members in linked.values():
+            generators = [e["spec"]["generator"] for e in members]
+            assert len(set(generators)) == len(generators) <= 2
+            seen.add(tuple(sorted(e["informative"] for e in members)))
+    assert min(n_groups.values()) > 30
+    # Whole and cut entries, with any mix of informative members and distractors
+    assert seen == {(False,), (True,), (False, False), (False, True), (True, True)}
+
+
+def test_a_closure_can_be_linked() -> None:
+    holiday = LinkedDrivers(drivers=[PROMOTION, CLOSED], overlap=(1.0, 1.0))
+    prior = _plain(
+        target_pool=[COUNTS],
+        driver_pool=[holiday],
+        n_covariates=(2, 2),
+        n_informative=(2, 2),
+    )
+    for group in prior.sample(10, seed=0):
+        a, b = (group.values[c] for c in group.covariate_indices)
+        np.testing.assert_array_equal(a, b)
+        assert {t["kind"] for t in group.recipe["terms"]} == {"linear", "switch"}
+
+
+@pytest.mark.parametrize(
+    ("bad", "match"),
+    [
+        ({"drivers": [PROMOTION]}, "at least 2"),
+        ({"drivers": [PROMOTION, WHITE]}, "EventGenerator or PriceGenerator"),
+        (
+            {"drivers": [PROMOTION, DriverSpec(series=FLAG, response=Capacity())]},
+            "capacity",
+        ),
+        ({"drivers": [PROMOTION, DriverSpec(series=FLAG, weight=2.0)]}, "weight"),
+        ({"overlap": (0.5, 1.5)}, "overlap"),
+        ({"weight": 0.0}, "greater than 0"),
+    ],
+)
+def test_linked_driver_validation(bad, match) -> None:
+    with pytest.raises(ValidationError, match=match):
+        LinkedDrivers(**{"drivers": [FLAG, PROMOTION], **bad})
+
+
+# -- the size of an event's effect -------------------------------------------------
+
+
+def test_event_effects_differ_between_events() -> None:
+    varied = DriverSpec(
+        series=FLAG, scale="unit", sign=1, response=Response(max_lag=0, p_adstock=0.0)
+    )
+    fixed = _plain(3000, driver_pool=[varied])
+    response = Response(max_lag=0, p_adstock=0.0, event_effect_std=(0.5, 0.5))
+    varied = varied.model_copy(update={"response": response})
+    ratios = []
+    pairs = zip(
+        fixed.sample(12, seed=0, components=True),
+        _plain(3000, driver_pool=[varied]).sample(12, seed=0, components=True),
+        strict=True,
+    )
+    for same, group in pairs:
+        # Only the target changes
+        x, _ = _xy(group)
+        np.testing.assert_array_equal(x, _xy(same)[0])
+        (term,) = group.recipe["terms"]
+        assert term["event_effect"]["std"] == 0.5
+        assert "event_effect" not in same.recipe["terms"][0]
+        effect = group.components["effect"]
+        assert (effect[x == 0] == 0).all() and (effect[x > 0] > 0).all()
+        # One size per event
+        inside = (x[1:] > 0) & (x[:-1] > 0)
+        np.testing.assert_allclose(effect[1:][inside], effect[:-1][inside])
+        starts = np.flatnonzero((x > 0) & (np.r_[0.0, x[:-1]] == 0))
+        ratios.append(effect[starts] / same.components["effect"][starts])
+    ratios = np.concatenate(ratios)
+    assert len(ratios) > 400
+    assert ratios.mean() == pytest.approx(1.0, abs=0.1)
+    assert np.log(ratios).std() == pytest.approx(0.5, abs=0.05)
+
+
+def test_the_rebound_of_an_event_has_its_size() -> None:
+    prior = _plain(
+        driver_pool=[PROMOTION],
+        edge_kinds=["linear"],
+        p_rebound=1.0,
+        event_effect_std=(0.8, 0.8),
+    )
+    for group in prior.sample(10, seed=0):
+        effect, rebound = group.recipe["terms"]
+        assert effect["event_effect"] == rebound["event_effect"]
+
+
+def test_event_effects_need_events() -> None:
+    varied = Response(event_effect_std=(0.1, 0.5))
+    for scale in ("window", "relative"):
+        with pytest.raises(ValidationError, match="scale='unit'"):
+            DriverSpec(series=PRICE, response=varied, scale=scale)
+    with pytest.raises(ValidationError, match="event_effect_std"):
+        Response(event_effect_std=(0.5, 0.1))
+    # A shared response leaves drivers without events alone
+    plain, shared = (
+        _plain(event_effect_std=(0.0, high)).sample(5, seed=0) for high in (0.0, 0.5)
+    )
+    for a, b in zip(plain, shared, strict=True):
+        np.testing.assert_array_equal(a.values, b.values)
+
+
 # -- rules -------------------------------------------------------------------------
 
 
@@ -520,6 +766,55 @@ def test_capacity_caps_the_target() -> None:
         _assert_observes(y, capped, COUNTS.support)
         bound += (capped < group.components["base"]).any()
     assert bound > 5
+
+
+def test_demand_above_a_capacity_waits() -> None:
+    term = Term(kind="capacity", driver=0, coef=15.0, backlog=0.8)
+    base = GeneratorSpec(
+        generator=PoissonProcessGenerator,
+        params={"lambda_rate": 15.0},
+        support="nonnegative",
+    )
+    prior = _fixed([term], drivers=(LEVELS,), target=base)
+    waited = 0
+    for group in prior.sample(5, seed=0):
+        assert group.recipe["terms"][0]["backlog"] == 0.8
+        target, capacity = group.recipe["channels"]
+        total = prior.burn_in + 200
+        demand = prior.draw_channel(base, total, target["seed"])
+        limit = 15.0 * prior.draw_channel(LEVELS, total, capacity["seed"])
+        waiting, expected = 0.0, np.empty(total)
+        for t in range(total):
+            wanted = demand[t] + waiting
+            expected[t] = min(wanted, limit[t])
+            waiting = 0.8 * (wanted - expected[t])
+        y = group.values[group.target_index]
+        np.testing.assert_allclose(y, expected[prior.burn_in :])
+        waited += (y > np.minimum(demand, limit)[prior.burn_in :]).sum()
+    assert waited > 100
+
+
+def test_a_backlog_is_sampled_and_leaves_the_capacity_in_place() -> None:
+    def sample(**backlog):
+        capacity = Capacity(ratio=(0.8, 1.2), **backlog)
+        driver = DriverSpec(series=LEVELS, response=capacity)
+        return _plain(target_pool=[COUNTS], driver_pool=[driver]).sample(40, seed=0)
+
+    with_backlog = higher = 0
+    for lost, waits in zip(sample(), sample(p_backlog=0.5), strict=True):
+        (a,), (b,) = lost.recipe["terms"], waits.recipe["terms"]
+        x, y = _xy(waits)
+        np.testing.assert_array_equal(x, _xy(lost)[0])
+        assert a["reference"] == b["reference"]
+        assert COUNTS.support.contains(y) and (y < b["reference"] * x + 1).all()
+        if "backlog" in b:
+            assert 0.5 <= b["backlog"] <= 1.0
+            with_backlog += 1
+            higher += y.sum() > _xy(lost)[1].sum()
+        else:
+            np.testing.assert_array_equal(lost.values, waits.values)
+    assert 10 < with_backlog < 30
+    assert higher > with_backlog / 2
 
 
 def test_rules_in_a_fixed_regression() -> None:
@@ -1249,8 +1544,8 @@ def test_draws_are_brought_to_their_support() -> None:
 )
 def test_preset_supports_describe_their_generators(pool) -> None:
     """The declared supports change no draw of the preset pools."""
-    for spec in pool():
-        spec = spec.series if isinstance(spec, DriverSpec) else spec
+    specs = RegressionSpec(driver_pool=pool()).generator_specs()
+    for spec in specs:
         for seed in range(20):
             assert spec.support.contains(spec.draw(300, "h", seed)), spec
 
@@ -1523,6 +1818,8 @@ def test_driver_validation(bad) -> None:
         (Closure, {"level": (0.0, 1.5)}),
         (Capacity, {"ratio": (0.0, 1.0)}),
         (Capacity, {"ratio": (2.0, 1.0)}),
+        (Capacity, {"backlog": (0.5, 1.5)}),
+        (Capacity, {"p_backlog": 2.0}),
     ],
 )
 def test_rule_validation(rule, bad) -> None:
@@ -1539,6 +1836,8 @@ def test_rule_validation(rule, bad) -> None:
         {"kind": "switch", "coef": 1.5},
         {"kind": "capacity", "coef": -1.0},
         {"kind": "switch", "coef": 0.5, "adstock": 0.5},
+        {"kind": "switch", "coef": 0.5, "backlog": 0.5},
+        {"kind": "capacity", "backlog": 1.5},
     ],
 )
 def test_term_validation(bad) -> None:

@@ -1027,8 +1027,8 @@ driver with every default, and `response`, `p_known_future` and `forecast` of th
 
 | Setting | Meaning |
 |---------|---------|
-| `response=Response(...)` | Edge kinds, lags and distributed lags; opt-in anticipation (`p_lead`, `max_lead`), damped oscillation (`p_oscillation`), rebound (`p_rebound`) and a coefficient that a hidden series moves (`p_modulation`) |
-| `response=Closure(...)`, `Capacity(...)` | A flag that shuts the target down, a capacity that caps a non-negative target; `constraint_driver_pool()` has both |
+| `response=Response(...)` | Edge kinds, lags and distributed lags; opt-in anticipation (`p_lead`, `max_lead`), damped oscillation (`p_oscillation`), rebound (`p_rebound`), a coefficient that a hidden series moves (`p_modulation`) and effects that differ from event to event (`event_effect_std`) |
+| `response=Closure(...)`, `Capacity(...)` | A flag that shuts the target down, a capacity that caps a non-negative target, where demand above it is lost or waits (`p_backlog`); `constraint_driver_pool()` has both |
 | `scale`, `sign` | Units and direction of the effect. `"unit"` and `"relative"` size the effect of flags and prices without calibration-window statistics: one active event, or a 20% price change, has the effect of one standard deviation of a calibrated driver. A driver with a sign takes no part in interactions |
 | `p_known_future`, `forecast` | Whether it is known in the future, and as a forecast (`ForecastSpec`) |
 | `weight` | How often it is drawn from the pool |
@@ -1037,21 +1037,42 @@ Options of the whole group are `target_forecast`, a known-future forecast of the
 target, and `p_count`, non-negative targets observed as counts.
 
 ```python
-from synforecast import Closure, DriverSpec, GeneratorSpec, RegressionSpec, Response
+from synforecast import (
+    Closure,
+    DriverSpec,
+    GeneratorSpec,
+    LinkedDrivers,
+    RegressionSpec,
+    Response,
+)
 from synforecast.generators import EventGenerator, PriceGenerator, SARIMAGenerator
 
 price = GeneratorSpec(generator=PriceGenerator, support="nonnegative")
-closed = GeneratorSpec(generator=EventGenerator, support="binary")
+flag = GeneratorSpec(generator=EventGenerator, support="binary")
 sales = RegressionSpec(
     driver_pool=[
-        DriverSpec(
-            series=price, scale="relative", sign=-1, response=Response(p_rebound=0.4)
+        LinkedDrivers(
+            drivers=[
+                DriverSpec(series=price, scale="relative", sign=-1),
+                DriverSpec(
+                    series=flag,
+                    scale="unit",
+                    sign=1,
+                    response=Response(p_rebound=0.4, event_effect_std=(0.0, 0.6)),
+                ),
+            ]
         ),
-        DriverSpec(series=closed, response=Closure(), weight=0.2),
+        DriverSpec(series=flag, response=Closure(), weight=0.2),
         GeneratorSpec(generator=SARIMAGenerator),
     ]
 )
 ```
+
+`LinkedDrivers` is a pool entry of several covariates that take part in the same
+events: the price drops while the flag is on. Each takes part in a share
+(`overlap`) of the events and keeps its own effect, or none if it is drawn as a
+distractor, so a model has to learn how to divide an effect between covariates
+that move together.
 
 `event_driver_pool()` holds events, setpoints, prices and schedules, and
 `retail_regression()` is a prior for sales data. `GroupPrior(horizon=)` draws a

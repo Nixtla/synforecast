@@ -8,7 +8,8 @@
 
 use rayon::prelude::*;
 
-use crate::batch::{dispatch_generator, get_or_create_pool, GEN_KERNEL_SYNTH};
+use crate::batch::{dispatch_with_events, get_or_create_pool, GEN_KERNEL_SYNTH};
+use crate::generators::covariates::SharedEvents;
 use crate::generators::kernel_synth::kernel_synth_with_status;
 use crate::group_params::{param_seed, randomize, Randomizer};
 use crate::rng::SfRng;
@@ -106,7 +107,12 @@ pub fn draw_params(spec: &SeriesSpec, seed: u64) -> Result<(Vec<f64>, Vec<Vec<f6
     Ok((sp, ap))
 }
 
-fn draw_one(spec: &SeriesSpec, out: &mut [f64], seed: u64) -> DrawStatus {
+fn draw_one(
+    spec: &SeriesSpec,
+    out: &mut [f64],
+    seed: u64,
+    shared: Option<SharedEvents>,
+) -> DrawStatus {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let owned;
         let (sp, ap) = if spec.randomizer.is_some() {
@@ -115,13 +121,13 @@ fn draw_one(spec: &SeriesSpec, out: &mut [f64], seed: u64) -> DrawStatus {
         } else {
             (&spec.scalar_params, &spec.array_params)
         };
-        if spec.gen_type == GEN_KERNEL_SYNTH {
+        if spec.gen_type == GEN_KERNEL_SYNTH && shared.is_none() {
             if ap.len() < 2 {
                 return Err("kernel_synth: expected >= 2 array params".to_string());
             }
             kernel_synth_with_status(out, sp, &ap[0], &ap[1], seed)
         } else {
-            dispatch_generator(spec.gen_type, out, sp, ap, seed).map(|()| false)
+            dispatch_with_events(spec.gen_type, out, sp, ap, seed, shared).map(|()| false)
         }
     }));
     match result {
@@ -138,11 +144,16 @@ fn draw_one(spec: &SeriesSpec, out: &mut [f64], seed: u64) -> DrawStatus {
 /// `seeds[i]`. Values are concatenated in request order; every request gets
 /// its own [`DrawStatus`], so one failing draw never aborts the others.
 /// Generator panics are caught and reported as errors.
+///
+/// With `events`, every request takes part in given events: `events.0` holds
+/// their activity, laid out as the values, and `events.1` the share of them
+/// each request joins. Only the event and price generators can.
 pub fn draw_series(
     specs: &[SeriesSpec],
     spec_index: &[u32],
     lengths: &[usize],
     seeds: &[u64],
+    events: Option<(&[f64], &[f64])>,
     n_workers: usize,
 ) -> Result<(Vec<f64>, Vec<DrawStatus>), String> {
     let n = lengths.len();
@@ -156,6 +167,21 @@ pub fn draw_series(
         .iter()
         .try_fold(0usize, |acc, &l| acc.checked_add(l))
         .ok_or("total length overflows")?;
+    let shared: Vec<Option<SharedEvents>> = match events {
+        None => vec![None; n],
+        Some((active, share)) => {
+            if active.len() != total || share.len() != n {
+                return Err("events need one value per step and one share per series".into());
+            }
+            let mut rest = active;
+            let joined = lengths.iter().zip(share).map(|(&len, &share)| {
+                let (active, tail) = rest.split_at(len);
+                rest = tail;
+                Some(SharedEvents { active, share })
+            });
+            joined.collect()
+        }
+    };
     let mut flat: Vec<f64> = Vec::new();
     flat.try_reserve_exact(total)
         .map_err(|e| format!("cannot allocate {total} values: {e}"))?;
@@ -166,7 +192,8 @@ pub fn draw_series(
             .into_par_iter()
             .zip(spec_index.par_iter())
             .zip(seeds.par_iter())
-            .map(|((out, &si), &seed)| draw_one(&specs[si as usize], out, seed))
+            .zip(shared.par_iter())
+            .map(|(((out, &si), &seed), &shared)| draw_one(&specs[si as usize], out, seed, shared))
             .collect()
     })?;
     Ok((flat, statuses))
@@ -268,6 +295,11 @@ pub struct Term {
     /// Hidden driver row and depth of a slowly varying coefficient,
     /// `coef * (1 + depth * tanh(z))`.
     pub modulator: Option<(usize, f64)>,
+    /// Hidden driver row that multiplies the term where it reads its driver:
+    /// the size of each event. Only for edges.
+    pub factor: Option<usize>,
+    /// Share of the demand above a capacity that waits for the next step.
+    pub backlog: f64,
 }
 
 impl Term {
@@ -330,6 +362,12 @@ fn term_values(term: &Term, z: &[f64], t_len: usize) -> Vec<f64> {
             .collect(),
     };
     out.iter_mut().for_each(|v| *v *= term.coef);
+    if let Some(f) = term.factor {
+        let f = row(f);
+        for (t, v) in out.iter_mut().enumerate() {
+            *v *= shifted(f, t, term.lag, term.lead);
+        }
+    }
     match (term.adstock, term.period) {
         (Some(decay), Some(period)) => oscillation_filter(&mut out, decay, period),
         (Some(decay), None) => {
@@ -396,7 +434,8 @@ pub struct ComposeOutput {
 /// A switch closes the target while its driver is positive: `coef` is the
 /// share of the distance to the rest level that is kept. A capacity caps the
 /// target at `coef` times the driver; with `calibrate` both sides are first
-/// expressed relative to their calibration-window means.
+/// expressed relative to their calibration-window means. The share `backlog` of
+/// what a capacity cuts off waits, and adds to the next step.
 fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -> Vec<f64> {
     let t_len = y.len();
     let mut reference = vec![f64::NAN; input.terms.len()];
@@ -428,8 +467,22 @@ fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -
                     }
                     units *= my / mx;
                 }
+                let mut waiting = 0.0;
                 for (t, v) in y.iter_mut().enumerate() {
-                    *v = v.min(units * at(t));
+                    let limit = units * at(t);
+                    if term.backlog > 0.0 {
+                        // What waits must not lift the target over its bound.
+                        let bound = if t < input.bounded {
+                            input.high
+                        } else {
+                            f64::INFINITY
+                        };
+                        let wanted = *v + waiting;
+                        *v = wanted.min(limit).min(bound);
+                        waiting = term.backlog * (wanted - *v);
+                    } else {
+                        *v = v.min(limit);
+                    }
                 }
                 *r = units;
             }
@@ -695,6 +748,8 @@ mod tests {
             lead: 0,
             period: None,
             modulator: None,
+            factor: None,
+            backlog: 0.0,
         }
     }
 
@@ -827,6 +882,86 @@ mod tests {
     }
 
     #[test]
+    fn unmet_demand_waits() {
+        let base = [5.0, 5.0, 1.0, 1.0, 1.0, 1.0];
+        let capacity = [3.0; 6];
+        let run = |backlog: f64, high: f64| {
+            let terms = [Term {
+                backlog,
+                ..term(KIND_CAPACITY)
+            }];
+            let input = ComposeInput {
+                high,
+                ..fixed(&base, &capacity, &terms)
+            };
+            compose(&input, 1, false).y
+        };
+        let none = f64::INFINITY;
+        assert_eq!(run(0.0, none), vec![3.0, 3.0, 1.0, 1.0, 1.0, 1.0]);
+        // Everything that waits is served in the end.
+        assert_eq!(run(1.0, none), vec![3.0, 3.0, 3.0, 3.0, 1.0, 1.0]);
+        // Half of what waits gives up at every step.
+        assert_eq!(run(0.5, none), vec![3.0, 3.0, 2.5, 1.0, 1.0, 1.0]);
+        assert!(run(1.0, 2.0).iter().all(|v| *v <= 2.0));
+    }
+
+    #[test]
+    fn factors_scale_an_event_before_its_response_spreads() {
+        // Two events of size 1; the second has three times the effect.
+        let z = [
+            [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0, 3.0, 1.0, 1.0],
+        ]
+        .concat();
+        let sized = Term {
+            factor: Some(1),
+            ..term(KIND_LINEAR)
+        };
+        assert_eq!(
+            term_values(&Term { lag: 1, ..sized }, &z, 7),
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 3.0, 0.0]
+        );
+        assert_eq!(
+            term_values(&Term { lead: 1, ..sized }, &z, 7),
+            vec![1.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0]
+        );
+        let spread = Term {
+            adstock: Some(0.5),
+            ..sized
+        };
+        let v = term_values(&spread, &z, 7);
+        assert!((v[5] - 0.5 * v[4]).abs() < 1e-12);
+        assert!(v[5] > 2.0 * v[2]);
+    }
+
+    #[test]
+    fn only_event_generators_take_shared_events() {
+        let walk = SeriesSpec {
+            gen_type: crate::batch::GEN_RANDOM_WALK,
+            scalar_params: vec![0.0, 1.0, 0.0, 0.0, 0.0],
+            array_params: vec![],
+            randomizer: None,
+        };
+        let flag = SeriesSpec {
+            gen_type: crate::batch::GEN_EVENT,
+            scalar_params: vec![0.02, 0.15, 1.0, 24.0, 1.0, 1.0, 0.0],
+            array_params: vec![],
+            randomizer: None,
+        };
+        let active = [0.0, 1.0, 1.0, 1.0, 0.0, 1.0];
+        let specs = [walk, flag];
+        let draw = |active, share| {
+            draw_series(&specs, &[0, 1], &[3, 3], &[1, 2], Some((active, share)), 1)
+        };
+        let (values, statuses) = draw(&active, &[1.0, 1.0]).unwrap();
+        assert!(matches!(statuses[0], DrawStatus::Error(_)));
+        assert_eq!(statuses[1], DrawStatus::Ok);
+        assert_eq!(values[3..], active[3..]);
+        assert!(draw(&active[1..], &[1.0, 1.0]).is_err());
+        assert!(draw(&active, &[1.0]).is_err());
+    }
+
+    #[test]
     fn events_keep_their_size_when_the_window_has_none() {
         let t_len = 200;
         let base: Vec<f64> = (0..t_len).map(|i| ((i as f64) * 0.3).sin()).collect();
@@ -861,7 +996,7 @@ mod tests {
                 randomizer: None,
             },
         ];
-        let (values, statuses) = draw_series(&specs, &[0, 1], &[3, 4], &[1, 2], 1).unwrap();
+        let (values, statuses) = draw_series(&specs, &[0, 1], &[3, 4], &[1, 2], None, 1).unwrap();
         assert_eq!(values.len(), 7);
         assert!(matches!(statuses[0], DrawStatus::Error(_)));
         assert_eq!(statuses[1], DrawStatus::Ok);
@@ -875,8 +1010,8 @@ mod tests {
             array_params: vec![],
             randomizer: None,
         }];
-        assert!(draw_series(&specs, &[0, 0], &[usize::MAX, 2], &[1, 2], 1).is_err());
-        assert!(draw_series(&specs, &[0], &[usize::MAX / 4], &[1], 1).is_err());
+        assert!(draw_series(&specs, &[0, 0], &[usize::MAX, 2], &[1, 2], None, 1).is_err());
+        assert!(draw_series(&specs, &[0], &[usize::MAX / 4], &[1], None, 1).is_err());
     }
 
     #[test]

@@ -161,6 +161,8 @@ def _compose_one(base, drivers, terms, persistence=0.0, target_ar=0.0):
         np.full(len(terms), np.nan),
         np.full(len(terms), -1, dtype=np.int64),
         np.zeros(len(terms)),
+        np.full(len(terms), -1, dtype=np.int64),
+        np.zeros(len(terms)),
         np.zeros(drivers.shape[0], dtype=np.uint8),
         np.array([persistence]),
         np.array([target_ar]),

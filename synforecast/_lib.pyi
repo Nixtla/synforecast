@@ -587,6 +587,7 @@ class groups:
             tuple[int, npt.NDArray[np.float64], list[npt.NDArray[np.float64]]] | None
         ]
         | None = None,
+        events: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None = None,
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8], list[str]]: ...
     @staticmethod
     def sample_params(
@@ -616,6 +617,8 @@ class groups:
         period: npt.NDArray[np.float64],
         modulator: npt.NDArray[np.int64],
         depth: npt.NDArray[np.float64],
+        factor: npt.NDArray[np.int64],
+        backlog: npt.NDArray[np.float64],
         driver_scale: npt.NDArray[np.uint8],
         persistence: npt.NDArray[np.float64],
         target_ar: npt.NDArray[np.float64],

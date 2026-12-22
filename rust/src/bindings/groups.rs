@@ -50,8 +50,10 @@ fn vec_f64(list: &Bound<'_, PyList>) -> PyResult<Vec<Vec<f64>>> {
 /// Returns ``(values, status, messages)``: the concatenated values in request
 /// order, a ``uint8`` status per request (0 ok, 1 generator noise fallback,
 /// 2 error) and the error message per request (empty unless status is 2).
+/// ``events`` is ``(activity, share)``: given events that the requests take
+/// part in, concatenated as the values, and the share of them each one joins.
 #[pyfunction]
-#[pyo3(signature = (gen_types, scalar_params, array_params, spec_index, lengths, seeds, n_workers=0, randomizers=None))]
+#[pyo3(signature = (gen_types, scalar_params, array_params, spec_index, lengths, seeds, n_workers=0, randomizers=None, events=None))]
 pub fn draw_series<'py>(
     py: Python<'py>,
     gen_types: PyReadonlyArray1<'py, i32>,
@@ -62,6 +64,7 @@ pub fn draw_series<'py>(
     seeds: PyReadonlyArray1<'py, u64>,
     n_workers: usize,
     randomizers: Option<&Bound<'py, PyList>>,
+    events: Option<(PyReadonlyArray1<'py, f64>, PyReadonlyArray1<'py, f64>)>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let types = gen_types.as_slice()?;
     let randomizers = match randomizers {
@@ -105,8 +108,12 @@ pub fn draw_series<'py>(
         .collect::<PyResult<_>>()?;
     let si = spec_index.as_slice()?.to_vec();
     let sd = seeds.as_slice()?.to_vec();
+    let events = match &events {
+        Some((active, share)) => Some((active.as_slice()?, share.as_slice()?)),
+        None => None,
+    };
     let (values, statuses) = py
-        .detach(|| groups::draw_series(&specs, &si, &lens, &sd, n_workers))
+        .detach(|| groups::draw_series(&specs, &si, &lens, &sd, events, n_workers))
         .map_err(PyValueError::new_err)?;
     let codes: Vec<u8> = statuses
         .iter()
@@ -142,7 +149,7 @@ pub fn draw_series<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     base, base_offsets, drivers, n_drivers, term_offsets, kind, driver, partner, lag,
-    partner_lag, coef, param, adstock, lead, period, modulator, depth, driver_scale,
+    partner_lag, coef, param, adstock, lead, period, modulator, depth, factor, backlog, driver_scale,
     persistence, target_ar, composition, share, log_std, low, high, bounded, tail, burn_in, calibrate,
     n_workers=0
 ))]
@@ -165,6 +172,8 @@ pub fn compose_batch<'py>(
     period: PyReadonlyArray1<'py, f64>,
     modulator: PyReadonlyArray1<'py, i64>,
     depth: PyReadonlyArray1<'py, f64>,
+    factor: PyReadonlyArray1<'py, i64>,
+    backlog: PyReadonlyArray1<'py, f64>,
     driver_scale: PyReadonlyArray1<'py, u8>,
     persistence: PyReadonlyArray1<'py, f64>,
     target_ar: PyReadonlyArray1<'py, f64>,
@@ -216,6 +225,8 @@ pub fn compose_batch<'py>(
         period.len()?,
         modulator.len()?,
         depth.len()?,
+        factor.len()?,
+        backlog.len()?,
     ];
     if per_term.iter().any(|&n| n != n_terms) {
         return Err(PyValueError::new_err(
@@ -268,6 +279,7 @@ pub fn compose_batch<'py>(
         modulator.as_slice()?,
         depth.as_slice()?,
     );
+    let (factor, backlog) = (factor.as_slice()?, backlog.as_slice()?);
     let mut terms = Vec::with_capacity(n_terms);
     for gi in 0..g {
         let k = nd[gi];
@@ -276,6 +288,7 @@ pub fn compose_batch<'py>(
             if !in_range(driver[ti])
                 || (partner[ti] >= 0 && !in_range(partner[ti]))
                 || (modulator[ti] >= 0 && !in_range(modulator[ti]))
+                || (factor[ti] >= 0 && !in_range(factor[ti]))
             {
                 return Err(PyValueError::new_err(format!(
                     "term {ti} references a driver outside its group"
@@ -288,6 +301,9 @@ pub fn compose_batch<'py>(
                 return Err(PyValueError::new_err(
                     "an oscillation needs a period of at least 2 steps and a decay",
                 ));
+            }
+            if !(0.0..=1.0).contains(&backlog[ti]) {
+                return Err(PyValueError::new_err("backlog must be a share in [0, 1]"));
             }
             if kind[ti] > groups::KIND_CAPACITY {
                 return Err(PyValueError::new_err(format!(
@@ -313,6 +329,8 @@ pub fn compose_batch<'py>(
                 lead: lead[ti] as usize,
                 period: (!period[ti].is_nan()).then_some(period[ti]),
                 modulator: (modulator[ti] >= 0).then_some((modulator[ti] as usize, depth[ti])),
+                factor: (factor[ti] >= 0).then_some(factor[ti] as usize),
+                backlog: backlog[ti],
             });
         }
     }

@@ -17,12 +17,17 @@
     keeps the covariate out of interactions.
   - `Response`: edge kinds, lags and distributed lags, which were fields of
     `RegressionSpec`, and effects that anticipate a known-future covariate
-    (`p_lead`), damped oscillations (`p_oscillation`), rebounds (`p_rebound`)
-    and time-varying coefficients (`p_modulation`). New edge kinds `vshape` and
+    (`p_lead`), damped oscillations (`p_oscillation`), rebounds (`p_rebound`),
+    time-varying coefficients (`p_modulation`) and effects that differ from
+    event to event (`event_effect_std`). New edge kinds `vshape` and
     `difference`.
+  - `LinkedDrivers`: a pool entry of several covariates that take part in the
+    same events, such as a promotion that shows in a price and in a flag. Each
+    joins a share (`overlap`) of the events and keeps its own effect and role.
   - `Closure` and `Capacity`: covariates that shut the target down or cap it.
-    `Term` has the matching `switch` and `capacity` kinds, `lead`, `adstock` and
-    `period`.
+    Demand above a capacity is lost, or waits for later steps
+    (`Capacity(p_backlog=...)`). `Term` has the matching `switch` and `capacity`
+    kinds, `lead`, `adstock`, `period` and `backlog`.
   - `RegressionSpec(p_count=...)`: non-negative targets observed as counts.
   - `ForecastSpec`: known-future covariates that are forecasts rather than the
     realized series, with the size, persistence, growth over the horizon and

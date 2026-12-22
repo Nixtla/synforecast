@@ -16,6 +16,8 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.DriverSpec
 
+::: synforecast.groups.LinkedDrivers
+
 ::: synforecast.groups.Response
 
 ::: synforecast.groups.Closure
