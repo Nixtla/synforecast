@@ -14,8 +14,9 @@ Every group is generated over ``burn_in + length`` steps. The first
 lags and AR filters read it, the standardization of drivers and the
 strength of the effect are fixed on it, and it is then discarded. No
 statistic of the emitted window feeds back into the composition, so the
-covariate effect at time ``t`` uses no later value. Latent series come
-from the wrapped generators as whole paths.
+covariate effect at time ``t`` uses no later value, except for terms with
+a ``lead``, which read their covariate that many steps ahead. Latent
+series come from the wrapped generators as whole paths.
 
 Effect strength (``RegressionSpec``): under additive composition the
 centered effect is scaled so that its variance on the calibration window
@@ -114,8 +115,10 @@ base: known covariate effects on real dynamics.
 Only for :class:`RegressionSpec`. Group ``i`` keeps the length of
 ``series[i]`` (the prior's ``length`` and ``target_pool`` are unused),
 and depends only on ``(seed, start_group + i)`` and that series. The
-calibration window is the first ``burn_in`` steps of the series,
-mirrored in front of it. Non-negative series compose, close and
+effect is sized on the first ``burn_in`` observed values of the series
+before the forecast origin, repeated if there are fewer, and leaving
+out a constant start (a product that is not sold yet). A series
+without two different values there is rejected. Non-negative series compose, close and
 saturate as positive targets; the target gets no AR feedback and no
 count noise, which would change the series' own dynamics. Missing
 values are interpolated for the composition and are missing in the
@@ -237,7 +240,7 @@ Name | Type | Description | Default
 `p_issued` | <code>[float](#float)</code> | Probability that a known-future covariate with ``scale='window'`` is a forecast of the driver (default: 0). | *required*
 `forecast_error` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the error std of issued forecasts relative to the forecast series, log-uniform (default: (0.05, 1)). | *required*
 `p_count` | <code>[float](#float)</code> | Probability that a non-negative target is observed as Poisson or negative-binomial counts (default: 0). | *required*
-`count_mean` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the mean count on the calibration window, log-uniform (default: (0.5, 50)). | *required*
+`count_mean` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the mean count on the calibration window, log-uniform (default: (0.5, 50)). A group whose effect leaves almost no demand there is redrawn. | *required*
 
 #### `RegressionSpec.adstock_decay`
 
@@ -1289,7 +1292,8 @@ share ``coef`` of its distance to the rest level (0 for non-negative
 targets, else the calibration-window minimum), and ``capacity`` caps it at
 ``coef * x``. Under :class:`RegressionSpec` both sides of a capacity are
 relative to their calibration-window means. The recipe's ``reference`` is
-the rest level, or the target units per driver unit.
+the rest level, or the target units per driver unit, in the units of the
+emitted target.
 
 Scale: under :class:`RegressionSpec`, terms act on drivers standardized
 with calibration-window statistics and ``coef`` is a relative weight
@@ -1566,10 +1570,11 @@ retail_regression(period=7, **overrides)
 
 Sales driven by price and promotions, as a :class:`RegressionSpec`.
 
-Non-negative demand responds multiplicatively to a price (always with a
-negative elasticity), promotion flags of varying depth and recurring
-events. Effects may anticipate a known event and rebound after it,
-closures stop sales, and most targets are observed as counts.
+Non-negative demand responds multiplicatively to a price (a higher price
+that lasts always lowers it, also net of a rebound), promotion flags of varying depth and recurring
+events, without interactions between them. Effects may anticipate a known
+event and rebound after it, closures stop sales, and most targets are
+observed as counts.
 
 **Parameters:**
 
@@ -1599,12 +1604,13 @@ Returns a dict with ``values`` ``(B, C, T)`` (padding is 0),
 ``observed`` ``(B, C, T)`` (False for padding and missing values),
 ``target_mask``, ``known_future_mask`` and ``channel_mask``
 ``(B, C)``, and ``lengths`` ``(B,)``. Groups with a forecast origin add
-``horizon`` ``(B,)``, the forecast steps among the kept steps, so the
-origin is at ``lengths - horizon`` (0 for groups without one). ``align='end'`` right-aligns
-series (left padding) so the last observed steps line up; longer
-groups keep their last ``max_length`` steps (``'end'``) or first
-steps (``'start'``). Groups with more channels than ``max_channels``
-raise.
+``horizon`` ``(B,)``, the forecast steps among the kept steps (0 for
+groups without an origin). ``align='end'`` right-aligns series (left
+padding) so the last observed steps line up; longer groups keep their
+last ``max_length`` steps (``'end'``) or first steps (``'start'``). On
+the time axis of the arrays the origin is therefore at ``T - horizon``
+with ``align='end'`` and at ``lengths - horizon`` with ``'start'``.
+Groups with more channels than ``max_channels`` raise.
 
 #### `GroupBatch.to_long`
 
@@ -1659,7 +1665,8 @@ covariate counts and at least the receiver's length; their covariates
 are cropped to the receiver's length (their first steps, which keeps
 the crop causal). If no donor is that long, the longest other group is
 used and the control group is cropped to its length (recorded as
-``cropped_to``). Every (target count, covariate count) bucket needs at
+``cropped_to``) and takes its forecast origin, which its issued
+forecasts are built around (recorded as ``origin``). Every (target count, covariate count) bucket needs at
 least two groups. Whole covariate sets move together, so relations
 between covariates are preserved while their relation to the targets
 is broken. Targets keep their channel positions; the donor's

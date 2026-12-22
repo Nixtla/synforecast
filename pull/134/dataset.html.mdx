@@ -581,9 +581,9 @@ future; the default mechanism makes all of them known. For roles and the
 ground truth of every copy use :meth:`~synforecast.GroupPrior.sample_onto`,
 which this strategy runs.
 
-Missing target values stay missing. Series without a finite value, with
-fewer than two rows, or not longer than ``horizon`` are skipped with a
-logged warning.
+Missing target values stay missing. Series without two different values
+before the horizon, which leave nothing to size an effect on, are skipped
+with a logged warning.
 
 **Parameters:**
 
@@ -592,7 +592,8 @@ Name | Type | Description | Default
 `mechanism` | <code>[RegressionSpec](#synforecast.groups.RegressionSpec)</code> | Covariates and their effects; its ``target_pool`` is unused (default: ``RegressionSpec`` with every covariate known in the future). | *required*
 `n_augment` | <code>[int](#int)</code> | Copies per series (default: 1). | *required*
 `horizon` | <code>[int](#int) \| None</code> | Forecast horizon at the end of every series: covariates that are issued forecasts have errors that grow from there on (default: None). | *required*
-`burn_in` | <code>[int](#int)</code> | Steps at the start of a series that set the effect's size (default: 128). | *required*
+`burn_in` | <code>[int](#int)</code> | Observed values at the start of a series, after any constant start, that set the effect's size (default: 128). | *required*
+`n_jobs` | <code>[int](#int)</code> | Native worker threads; -1 uses all cores. Results do not depend on it (default: 1). | *required*
 `seed` | <code>[int](#int) \| None</code> | Default random seed for ``apply``. | *required*
 
 <details class="example" open markdown="1">
