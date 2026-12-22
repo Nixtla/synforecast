@@ -24,13 +24,19 @@
 ## Covariate groups
 
 - ~~**Related covariates**~~ — done: `LinkedDrivers` holds covariates that follow
-  a hidden cause or each other, with one or more causes each, and a target that
-  may respond to the hidden cause as well or instead.
+  a hidden cause, each other or the target, with one or more causes each. Series
+  in between can stay hidden, and the target may respond to a hidden series as
+  well or instead.
+- **Causes that act together** — several causes of a covariate add up. One that
+  only matters while another is active needs a product or gate between them, as
+  the target's own response already has. Add it only if the comparison below
+  shows that it matters.
 - **Usefulness** — nothing shows yet that these mechanisms improve a trained
   model. Train with and without them and compare on real tasks with covariates,
   such as those in fev-bench. Do this before adding mechanisms.
 - **Probes for linked covariates** — `probe_suite()` has no case that shows
-  whether a model tells a cause from a proxy, or from a confounded covariate.
+  whether a model tells a cause from a proxy, a confounded covariate or a
+  consequence of the target.
   The comparison above needs one.
 - **Recommended prior** — every new mechanism is off by default, and a
   `GroupPrior` has one mechanism. Add a covariate counterpart of
@@ -45,8 +51,9 @@
   lags, but no long-run equilibrium.
 - **Interventions** — the same group with one covariate changed, to test whether
   a model learned an effect or a correlation.
-- **Smaller gaps** — prices that respond to demand, covariates whose history
-  starts late, and several forecasts of the same covariate.
+- **Smaller gaps** — covariates that respond to the target and also change it,
+  such as a price that follows demand; covariates whose history starts late; and
+  several forecasts of the same covariate.
 
 ## Evaluation
 

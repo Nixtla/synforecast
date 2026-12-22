@@ -1079,9 +1079,12 @@ from it, with a shape, lag and direction. With `p_chain` a covariate follows
 another one instead of the source, and with `n_causes` it follows several. Each
 keeps its own effect, or none if it is drawn as a distractor, so a model has to
 learn how to divide an effect between covariates that move together. The target
-can respond to the hidden source too: instead of to the covariates (`p_proxy`),
+can respond to a hidden series too: instead of to the covariates (`p_proxy`),
 which then predict it without an effect of their own, or as well
-(`p_confounded`), so that a covariate seems to do more or less than it does.
+(`p_confounded`), so that a covariate seems to do more or less than it does. With
+`n_hidden` some of the drivers stay hidden between the source and the covariates.
+With `p_consequence` a covariate follows the target instead, as returns follow
+sales: it moves with the target without an effect on it.
 
 `event_driver_pool()` holds events, setpoints, prices and schedules,
 `linked_driver_pool()` covariates that move together, and `retail_regression()`

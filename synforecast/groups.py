@@ -43,7 +43,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import cache, cached_property
 from typing import Annotated, Any, ClassVar, Literal, NamedTuple, get_args
@@ -178,9 +178,11 @@ _FORECAST_STREAM = 0x6663
 # How linked drivers follow their cause, and the size of each event's effect
 _LINK_STREAM = 0x6C6B
 _EVENT_STREAM = 0x6576
-# Sub-streams of _LINK_STREAM: a driver's link, and the response to the source
+# Sub-streams of _LINK_STREAM: the link of a driver, the response to a hidden
+# one, and the link of a hidden one
 _LINK_DRAW = 1
-_SOURCE_RESPONSE = 2
+_HIDDEN_RESPONSE = 2
+_HIDDEN_DRAW = 3
 # Sub-stream of an observation plan's future cuts, separate so other draws stay
 _CUT_STREAM = 1
 # Sub-streams of one channel's local overlays, as pretraining_pool's (overlay_seed, index[, stream])
@@ -595,8 +597,8 @@ def constraint_driver_pool(weight: float = 0.5) -> list[DriverSpec]:
 def linked_driver_pool(weight: float = 1.0) -> list[LinkedDrivers]:
     """Covariates that move together: groups of two to four that follow a
     hidden smooth, wandering or seasonal series, or hidden events, and
-    sometimes each other. In some groups the target responds to the hidden
-    series, instead of to the covariates or as well. Add it to
+    sometimes each other or the target. In some groups the target responds to a
+    hidden series, instead of to the covariates or as well. Add it to
     :func:`default_driver_pool`, whose covariates are independent.
 
     Args:
@@ -612,7 +614,7 @@ def linked_driver_pool(weight: float = 1.0) -> list[LinkedDrivers]:
     link = Link(
         share=(0.3, 0.95),
         edge_kinds=("linear", "saturating", "quadratic", "threshold", "vshape"),
-        max_lag=12,
+        max_lag=6,
         p_adstock=0.25,
     )
     shared: dict[str, Any] = {
@@ -621,8 +623,10 @@ def linked_driver_pool(weight: float = 1.0) -> list[LinkedDrivers]:
         "n_drivers": (2, 4),
         "p_chain": 0.4,
         "n_causes": (1, 2),
+        "n_hidden": (0, 1),
         "p_proxy": 0.2,
         "p_confounded": 0.2,
+        "p_consequence": 0.2,
         "weight": weight,
     }
     smooth = (g.OrnsteinUhlenbeckGenerator, g.RandomWalkGenerator, g.SeasonalGenerator)
@@ -960,6 +964,10 @@ class Link(_Spec):
     A random walk as the cause of stationary covariates makes them
     cointegrated.
 
+    The scale of a cause, and how high its events are, come from the steps
+    before the forecast origin, or from all steps in a prior without a
+    ``horizon``.
+
     Args:
         share (tuple[float, float]): Range of the share of the covariate, of
             its events or its variance, that comes from the cause. At (1, 1)
@@ -1107,19 +1115,27 @@ class LinkedDrivers(_Spec):
     A group draws one hidden ``source``, and every driver follows it as its
     :class:`Link` says. With probability ``p_chain`` a driver follows an
     earlier driver instead, so that causes pass through covariates, and with
-    ``n_causes`` it follows several of them. Apart from that the drivers are
-    ordinary covariates, each with its own response and role, informative or
-    not.
+    ``n_causes`` it follows several of them. Some drivers can stay hidden
+    (``n_hidden``): the next driver follows them, and nothing shows what it
+    passes on. Apart from that the drivers are ordinary covariates, each with
+    its own response and role, informative or not.
 
-    The target can respond to the source too, in groups where any of the
-    drivers would be informative:
+    The target can respond to a hidden series too, the source or a hidden
+    driver, in groups where any of the drivers would be informative:
 
-    - With probability ``p_proxy`` it responds to the source instead of to the
-      drivers. They are then proxies: noisy views of the real cause, which help
-      to predict the target and have no effect of their own.
-    - With probability ``p_confounded`` it responds to the source and to the
-      informative drivers. The source then confounds their effects: a holiday
-      raises demand, and also brings a discount that raises it further.
+    - With probability ``p_proxy`` it responds to the hidden series instead of
+      to the drivers. They are then proxies: noisy views of the real cause,
+      which help to predict the target and have no effect of their own.
+    - With probability ``p_confounded`` it responds to the hidden series and to
+      the informative drivers. That confounds their effects: a holiday raises
+      demand, and also brings a discount that raises it further.
+
+    The target can also be a cause. With probability ``p_consequence`` a driver
+    that is not informative follows the target, as returns follow sales, or
+    follows it through another driver. It moves with the observed target, but
+    has no effect on it. Such a driver is past-only unless it has a
+    ``p_known_future`` of its own; then its future reveals that of the target.
+    Groups in which the target responds to nothing have no consequences either.
 
     The entry fills one slot of the group per driver, in random order and until
     the covariates of the group are complete, so a group may hold some of them
@@ -1138,16 +1154,20 @@ class LinkedDrivers(_Spec):
         n_drivers (tuple[int, int] | None): Inclusive range of the number of
             drivers a group draws from ``drivers``; None takes all
             (default: None).
+        n_hidden (tuple[int, int]): Inclusive range of the number of further
+            drivers that stay hidden (default: (0, 0)).
         p_chain (float): Probability that a driver follows an earlier driver
             of the entry rather than the source (default: 0).
         n_causes (tuple[int, int]): Inclusive range of the number of causes of
             a driver: its first one, and others among the source and the
             earlier drivers, as far as there are (default: (1, 1)).
-        p_proxy (float): Probability that the target responds to the source
-            instead of to the drivers (default: 0).
-        p_confounded (float): Probability that the target responds to the
-            source as well as to the drivers; at most ``1 - p_proxy``
+        p_proxy (float): Probability that the target responds to a hidden
+            series instead of to the drivers (default: 0).
+        p_confounded (float): Probability that the target responds to a hidden
+            series as well as to the drivers; at most ``1 - p_proxy``
             (default: 0).
+        p_consequence (float): Probability that a driver that is not
+            informative follows the target (default: 0).
         weight (float): Chance of being drawn relative to the other entries of
             the pool (default: 1).
 
@@ -1170,10 +1190,12 @@ class LinkedDrivers(_Spec):
         {
             "link",
             "n_drivers",
+            "n_hidden",
             "p_chain",
             "n_causes",
             "p_proxy",
             "p_confounded",
+            "p_consequence",
             "weight",
         }
     )
@@ -1182,10 +1204,12 @@ class LinkedDrivers(_Spec):
     drivers: tuple[DriverSpec, ...] = Field(min_length=2)
     link: Link = Field(default_factory=Link)
     n_drivers: tuple[int, int] | None = None
+    n_hidden: tuple[int, int] = (0, 0)
     p_chain: float = Field(default=0.0, ge=0.0, le=1.0)
     n_causes: tuple[int, int] = (1, 1)
     p_proxy: float = Field(default=0.0, ge=0.0, le=1.0)
     p_confounded: float = Field(default=0.0, ge=0.0, le=1.0)
+    p_consequence: float = Field(default=0.0, ge=0.0, le=1.0)
     weight: float = Field(default=1.0, gt=0.0)
 
     @field_validator("source", mode="before")
@@ -1225,15 +1249,45 @@ class LinkedDrivers(_Spec):
                 raise ValueError(
                     "n_drivers must satisfy 1 <= low <= high <= the number of drivers"
                 )
+        shown = 1 if self.n_drivers is None else self.n_drivers[1]
+        lo, hi = self.n_hidden
+        if not 0 <= lo <= hi <= len(self.drivers) - shown:
+            raise ValueError(
+                "n_hidden must satisfy 0 <= low <= high <= the drivers that are left"
+            )
         return self
 
     @property
     def largest_lag(self) -> int:
         """Largest lag behind the source, over a chain of drivers."""
-        links = [driver.link or self.link for driver in self.drivers]
-        longest = len(links) if self.n_drivers is None else self.n_drivers[1]
-        steps = longest if self.p_chain > 0 or self.n_causes[1] > 1 else 1
-        return steps * max(link.largest_lag for link in links)
+        hidden = self.n_hidden[1]
+        steps = 1
+        if self._chains:
+            steps = len(self.drivers) - hidden
+            if self.n_drivers is not None:
+                steps = min(steps, self.n_drivers[1])
+        return (steps + hidden) * self._link_lag
+
+    @property
+    def largest_lag_behind_target(self) -> int:
+        """Largest lag of a driver behind the target, over a chain of drivers."""
+        if self.p_consequence == 0:
+            return 0
+        steps = 1
+        if self._chains:
+            # A driver that stays hidden never follows the target
+            steps = len(self.drivers) - self.n_hidden[0]
+            if self.n_drivers is not None:
+                steps = min(steps, self.n_drivers[1])
+        return steps * self._link_lag
+
+    @property
+    def _chains(self) -> bool:
+        return self.p_chain > 0 or self.n_causes[1] > 1
+
+    @property
+    def _link_lag(self) -> int:
+        return max((d.link or self.link).largest_lag for d in self.drivers)
 
 
 @cache
@@ -1282,7 +1336,8 @@ class RegressionSpec(_Spec):
     A covariate is informative if the target responds to it. One that is not
     can still help to predict the target when it is linked to one that is, or
     to a hidden cause of the target. The recipe marks the latter as ``proxy``,
-    and informative covariates with such a cause as ``confounded``.
+    informative covariates with such a cause as ``confounded``, and covariates
+    that the target causes as ``consequence``.
 
     A forecast of the target (``target_forecast``) carries information about
     its future on purpose: it teaches a model to use such covariates.
@@ -1422,9 +1477,13 @@ class RegressionSpec(_Spec):
 
     @property
     def largest_lag(self) -> int:
-        """Largest lag any term can read, behind the source of linked drivers."""
-        return max((r.largest_lag for r in self._responses()), default=0) + max(
-            (entry.largest_lag for entry in self._linked), default=0
+        """Largest lag on the way from a hidden source, through the target, to a
+        covariate that follows it."""
+        linked = self._linked
+        return (
+            max((entry.largest_lag for entry in linked), default=0)
+            + max((r.largest_lag for r in self._responses()), default=0)
+            + max((entry.largest_lag_behind_target for entry in linked), default=0)
         )
 
     @cached_property
@@ -2790,14 +2849,16 @@ class _Plan:
     origin: int | None = None
     # Series supplied by the caller, by request index: not drawn
     given: dict[int, np.ndarray] = field(default_factory=dict)
-    # Requests that follow another one
+    # Requests that follow others, after the ones they follow; request 0 is the
+    # target
     links: dict[int, _LinkPlan] = field(default_factory=dict)
+    # Those that follow the target, directly or not: drawn after it is composed
+    downstream: frozenset[int] = frozenset()
 
     def depths(self) -> dict[int, int]:
         """Links between a request and the source it follows, at most."""
         out: dict[int, int] = {}
-        # Requests only follow sources and earlier ones
-        for request, link in sorted(self.links.items()):
+        for request, link in self.links.items():
             out[request] = 1 + max(out.get(cause.parent, 0) for cause in link.causes)
         return out
 
@@ -2839,18 +2900,20 @@ class _LinkPlan(NamedTuple):
             for c in self.causes
         ]
 
-    def events(self, series: Sequence[Any], length: int) -> np.ndarray:
-        """The events a follower takes part in, 1 while they last."""
-        return _rs_groups.linked_events(self._native(series), length)
+    def events(self, series: Sequence[Any], length: int, known: int) -> np.ndarray:
+        """The events a follower takes part in, 1 while they last. What counts
+        as one depends on the first ``known`` steps only."""
+        return _rs_groups.linked_events(self._native(series), length, known)
 
     def follow(
-        self, own: np.ndarray, series: Sequence[Any], support: Support
+        self, own: np.ndarray, series: Sequence[Any], support: Support, known: int
     ) -> np.ndarray:
-        """``own`` with a share of its variance taken from its causes."""
+        """``own`` with a share of its variance taken from its causes, which are
+        scaled on their first ``known`` steps."""
         in_logs = support.nonnegative and support.high is None
         own = np.ascontiguousarray(own, dtype=np.float64)
         out = support.project(
-            _rs_groups.follow(own, self._native(series), self.share, in_logs)
+            _rs_groups.follow(own, self._native(series), self.share, in_logs, known)
         )
         if in_logs and support.step is not None:
             # Zeros are the covariate's own
@@ -3284,7 +3347,8 @@ class GroupPrior(_Spec):
         self, recipe: dict
     ) -> tuple[dict[int, np.ndarray], list[np.ndarray]]:
         """Draw the covariates of a :class:`RegressionSpec` group again from its
-        recipe, burn-in included, before forecast errors and overlays.
+        recipe, burn-in included, before forecast errors and overlays on the
+        emitted channels.
 
         Returns the path of every covariate by its channel, and those of the
         series under ``hidden`` in the recipe: what linked covariates follow
@@ -3297,13 +3361,13 @@ class GroupPrior(_Spec):
         gid, attempt = recipe["group_id"], recipe["attempt"]
         rng = np.random.default_rng([recipe["seed"], gid, attempt])
         plan = _plan_regression(self, mech, rng, gid, attempt)
-        (series,), _, (error,) = self._draw([plan], 1)
+        (series,), _, (error,), _ = self._latent_paths(recipe["seed"], [plan], 1)
         if error is not None:
             raise ValueError(error)
         stop = self.burn_in + plan.length
         emitted, hidden = _linked_requests(plan)
         return (
-            {channel: series[request][:stop] for request, channel in emitted.items()},
+            {c: series[request][:stop] for request, c in emitted.items() if request},
             [series[request][:stop] for request in hidden],
         )
 
@@ -3347,24 +3411,7 @@ class GroupPrior(_Spec):
                 except _DRAW_ERRORS as exc:
                     fail(gid, attempt, f"plan: {exc}")
 
-            series, flags, errors = self._draw(plans, workers)
-            if self.overlays is not None and self.overlays.apply_to == "drivers":
-                for pi, plan in enumerate(plans):
-                    if errors[pi] is not None:
-                        continue
-                    try:
-                        latent = self._overlay_latent(seed, plan, series[pi])
-                    except _DRAW_ERRORS as exc:
-                        latent = f"overlays: {exc}"
-                    if isinstance(latent, str):
-                        errors[pi] = latent
-                    else:
-                        series[pi] = latent
-            composed = (
-                self._compose(plans, series, errors, workers)
-                if mech.kind in ("regression", "fixed")
-                else [None] * len(plans)
-            )
+            series, flags, errors, composed = self._latent_paths(seed, plans, workers)
             for plan, ser, flag, err, comp in zip(
                 plans, series, flags, errors, composed, strict=True
             ):
@@ -3447,38 +3494,125 @@ class GroupPrior(_Spec):
 
         return fail
 
+    def _latent_paths(
+        self, seed: int, plans: list[_Plan], workers: int
+    ) -> tuple[
+        list[list[Any]], list[list[bool]], list[str | None], list[dict[str, Any] | None]
+    ]:
+        """Every series the plans request, their fallback flags and errors, and
+        the composed targets of regressions."""
+        series, flags, errors = self._draw(plans, workers)
+        if self.overlays is not None and self.overlays.apply_to == "drivers":
+            for pi, plan in enumerate(plans):
+                if errors[pi] is not None:
+                    continue
+                try:
+                    latent = self._overlay_latent(seed, plan, series[pi])
+                except _DRAW_ERRORS as exc:
+                    latent = f"overlays: {exc}"
+                if isinstance(latent, str):
+                    errors[pi] = latent
+                else:
+                    series[pi] = latent
+        if self.mechanism.kind not in ("regression", "fixed"):
+            return series, flags, errors, [None] * len(plans)
+        composed = self._compose(plans, series, errors, workers)
+        if self.mechanism.kind == "regression":
+            for pi, plan in enumerate(plans):
+                if errors[pi] is None:
+                    try:
+                        errors[pi] = _observe_target(self, plan, composed[pi])
+                    except _DRAW_ERRORS as exc:
+                        errors[pi] = f"target: {exc}"
+            if any(plan.downstream for plan in plans):
+                self._draw_consequences(plans, series, flags, errors, composed, workers)
+        return series, flags, errors, composed
+
     def _draw(
         self, plans: list[_Plan], workers: int
     ) -> tuple[list[list[Any]], list[list[bool]], list[str | None]]:
         """Draw every series every plan requests, those that follow another one
-        after it."""
+        after it. Those that follow the target are drawn on their own here."""
         series: list[list[Any]] = [[None] * len(p.requests) for p in plans]
         flags: list[list[bool]] = [[False] * len(p.requests) for p in plans]
         errors: list[str | None] = [None] * len(plans)
         first: list[tuple[int, int]] = []
-        waves: dict[int, list[tuple[int, int]]] = defaultdict(list)
         for pi, plan in enumerate(plans):
-            depths = plan.depths()
             for ri, (spec, _) in enumerate(plan.requests):
                 if ri in plan.given:
                     series[pi][ri] = plan.given[ri]
-                    continue
-                if ri in depths:
-                    waves[depths[ri]].append((pi, ri))
-                if not (ri in depths and _joins_events(spec)):
+                elif (
+                    ri not in plan.links
+                    or ri in plan.downstream
+                    or not _joins_events(spec)
+                ):
                     first.append((pi, ri))
         self._draw_requests(plans, first, series, flags, errors, workers)
+        links = [plan.links.keys() - plan.downstream for plan in plans]
+        self._follow(plans, links, series, flags, errors, workers)
+        return series, flags, errors
+
+    def _draw_consequences(
+        self,
+        plans: list[_Plan],
+        series: list[list[Any]],
+        flags: list[list[bool]],
+        errors: list[str | None],
+        composed: list[dict[str, Any] | None],
+        workers: int,
+    ) -> None:
+        """Let the covariates that follow the target do so, in ``series``."""
+        bases = [ser[0] for ser in series]
+        for pi, plan in enumerate(plans):
+            comp = composed[pi]
+            if plan.downstream and errors[pi] is None and comp is not None:
+                # The steps that only leads read have no target
+                stop = self.burn_in + plan.length
+                target = np.array(comp["target"])
+                target[stop:] = target[stop - 1]
+                series[pi][0] = target
+        links = [plan.downstream for plan in plans]
+        self._follow(plans, links, series, flags, errors, workers)
+        for pi, plan in enumerate(plans):
+            series[pi][0] = bases[pi]
+            comp = composed[pi]
+            if errors[pi] is None and comp is not None:
+                for ri in plan.downstream:
+                    _, mean, std = _calibrated(series[pi][ri][None], self.burn_in)
+                    comp["cal_mean"][ri - 1], comp["cal_std"][ri - 1] = mean[0], std[0]
+
+    def _follow(
+        self,
+        plans: list[_Plan],
+        links: Sequence[Set[int]],
+        series: list[list[Any]],
+        flags: list[list[bool]],
+        errors: list[str | None],
+        workers: int,
+    ) -> None:
+        """Let the requests in ``links``, per plan, follow their causes, each
+        after the ones it follows."""
+        waves: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for pi, plan in enumerate(plans):
+            if links[pi]:
+                for ri, depth in plan.depths().items():
+                    if ri in links[pi]:
+                        waves[depth].append((pi, ri))
         for depth in sorted(waves):
             events: dict[tuple[int, int], tuple[np.ndarray, float]] = {}
             for pi, ri in waves[depth]:
                 if errors[pi] is not None:
                     continue
-                link, spec = plans[pi].links[ri], plans[pi].requests[ri][0]
+                plan = plans[pi]
+                link, spec = plan.links[ri], plan.requests[ri][0]
+                # Nothing before the origin depends on what comes after it
+                origin = plan.origin
+                known = plan.total if origin is None else self.burn_in + origin
                 if _joins_events(spec):
-                    active = link.events(series[pi], plans[pi].total)
+                    active = link.events(series[pi], plan.total, known)
                     events[pi, ri] = (active, link.share)
                     continue
-                path = link.follow(series[pi][ri], series[pi], spec.support)
+                path = link.follow(series[pi][ri], series[pi], spec.support, known)
                 series[pi][ri] = path
                 if not _ok(path):
                     errors[pi] = "linked series not finite or too large"
@@ -3486,7 +3620,6 @@ class GroupPrior(_Spec):
                 self._draw_requests(
                     plans, list(events), series, flags, errors, workers, events
                 )
-        return series, flags, errors
 
     def _draw_requests(
         self,
@@ -4030,9 +4163,12 @@ def _plan_regression(
     picks = rng.random(n_cov) * (weights[-1] if pool else 0.0)
     drawn = _seeds(rng, 3 + 2 * n_cov)
     seeds, streams = drawn[: 1 + n_cov], drawn[1 + n_cov : -2]
-    drivers, links, sources = _fill_slots(
-        [pool[i] for i in np.searchsorted(weights, picks, side="right")], streams
+    filled = _fill_slots(
+        [pool[i] for i in np.searchsorted(weights, picks, side="right")],
+        streams,
+        n_inf,
     )
+    drivers, hidden = filled.drivers, filled.hidden
     count_seed, forecast_seed = drawn[-2:]
     persistence = _maybe(rng, spec.p_persistence, spec.persistence_phi) or 0.0
     target_ar = _maybe(rng, spec.p_target_ar, spec.target_ar_phi) or 0.0
@@ -4056,17 +4192,22 @@ def _plan_regression(
         if config is not None:
             target_forecast = n_inf - 1
             issued[target_forecast] = config
-    # The hidden sources the target responds to, the covariates that have them
-    # as a cause, and the ones it responds to itself
+    # The linked entries with a hidden cause of the target, the covariates that
+    # share it, and the ones the target responds to itself
     causes = [
-        k
-        for k, source in enumerate(sources)
-        if source.effect is not None
-        and set(source.slots) & (set(range(n_inf)) - {target_forecast})
+        entry
+        for entry in filled.linked
+        if entry.effect is not None
+        and set(entry.slots) & (set(range(n_inf)) - {target_forecast})
     ]
-    exposed = {j for k in causes for j in sources[k].slots if j != target_forecast}
+    exposed = {
+        j: n_cov + entry.cause
+        for entry in causes
+        for j in entry.slots
+        if j != target_forecast
+    }
     causal = set(range(n_inf)) - {
-        j for k in causes if sources[k].effect == "proxy" for j in sources[k].slots
+        j for entry in causes if entry.effect == "proxy" for j in entry.slots
     }
     roles: list[str] = []
     edges: list[_TermPlan] = []
@@ -4090,15 +4231,17 @@ def _plan_regression(
             backlog = _maybe(own, response.p_backlog, response.backlog) or 0.0
             rules.append(_TermPlan("capacity", row, coef=ratio, backlog=backlog))
         else:
-            hidden = n_cov + len(sources) + len(modulators)
-            terms, modulator = _draw_edge(response, driver, row, role, hidden, own)
+            free = n_cov + len(hidden) + len(modulators)
+            terms, modulator = _draw_edge(response, driver, row, role, free, own)
             effect = _draw_event_effect(response, driver, stream)
             edges.extend(term._replace(event_effect=effect) for term in terms)
             modulators.extend(modulator)
 
     for j, (driver, stream) in enumerate(zip(drivers, streams, strict=True)):
         own = np.random.default_rng(stream)
-        role, forecast = _draw_observation(spec, driver, own, stream)
+        # What the target causes is only known in the future if it says so
+        p_known = 0.0 if 1 + j in filled.downstream else spec.p_known_future
+        role, forecast = _draw_observation(spec, driver, p_known, own, stream)
         if j == target_forecast:
             roles.append("future")
             continue
@@ -4107,18 +4250,18 @@ def _plan_regression(
             issued[j] = forecast
         if j in causal:
             respond(j, driver, role, own, [stream])
-    for k in causes:
-        key = [streams[sources[k].slots[0]], _LINK_STREAM, _SOURCE_RESPONSE]
+    for entry in causes:
+        key = [streams[entry.slots[0]], _LINK_STREAM, _HIDDEN_RESPONSE]
         own = np.random.default_rng(key)
-        respond(n_cov + k, sources[k].driver, "past", own, key)
+        respond(n_cov + entry.cause, hidden[entry.cause].driver, "past", own, key)
     # A closed target stays closed whatever the capacity: apply switches last
     rules.sort(key=lambda rule: rule.kind == "switch")
     edges += _draw_interaction(
         spec, rng, {j: drivers[j] for j in sorted(causal - {target_forecast})}
     )
 
-    # Rows of hidden series: sources, modulators, then the event sizes of a driver
-    n_drawn = n_cov + len(sources) + len(modulators)
+    # Rows of hidden series: causes, modulators, then the event sizes of a driver
+    n_drawn = n_cov + len(hidden) + len(modulators)
     sized = {t.driver: t.event_effect for t in edges if t.event_effect is not None}
     factor_rows = {j: n_drawn + k for k, j in enumerate(sized)}
     edges = [
@@ -4128,7 +4271,7 @@ def _plan_regression(
     requests = [
         (target_spec, seeds[0]),
         *((driver.series, seeds[1 + j]) for j, driver in enumerate(drivers)),
-        *((source.driver.series, source.seed) for source in sources),
+        *((h.driver.series, h.seed) for h in hidden),
         *modulators,
     ]
 
@@ -4141,7 +4284,7 @@ def _plan_regression(
         "drivers": drivers,
         "driver_specs": [driver.series for driver in drivers],
         "roles": roles,
-        "sources": sources,
+        "hidden": hidden,
         "modulators": modulators,
         "issued": issued,
         "target_forecast": target_forecast,
@@ -4163,14 +4306,24 @@ def _plan_regression(
         if given is None or given.bounded == length
         else prior.burn_in + given.bounded,
         "scales": [_SCALE_CODES[driver.scale] for driver in drivers]
-        + [_SCALE_CODES[source.driver.scale] for source in sources]
+        + [_SCALE_CODES[h.driver.scale] for h in hidden]
         + [_SCALE_CODES["window"]] * len(modulators)
         + [_SCALE_CODES["unit"]] * len(sized),
         "request_channels": list(range(1 + n_cov)),
         "base_fn": lambda ser: ser[0],
         "driver_fn": driver_fn,
     }
-    plan = _Plan(gid, attempt, length, total, requests, data, origin, links=links)
+    plan = _Plan(
+        gid,
+        attempt,
+        length,
+        total,
+        requests,
+        data,
+        origin,
+        links=filled.links,
+        downstream=frozenset(filled.downstream),
+    )
     if given is not None:
         window = given.calibration_window(prior.burn_in, origin)
         plan.given[0] = np.concatenate(
@@ -4179,72 +4332,129 @@ def _plan_regression(
     return plan
 
 
-class _Cause(NamedTuple):
-    """The hidden cause of linked drivers, the covariate slots they take, and
-    whether the target responds to it instead of to them, as well, or not."""
+class _HiddenDriver(NamedTuple):
+    """A cause without a channel: the source of linked drivers, or one of them."""
 
     driver: DriverSpec
     seed: int
+
+
+class _LinkedSlots(NamedTuple):
+    """The covariate slots of linked drivers, the hidden driver the target can
+    respond to, by index, and whether it does so instead of to them or as well."""
+
     slots: range
+    cause: int
     effect: Literal["proxy", "confounded"] | None
 
 
-def _fill_slots(
-    entries: Sequence[DriverSpec | LinkedDrivers], streams: Sequence[int]
-) -> tuple[list[DriverSpec], dict[int, _LinkPlan], list[_Cause]]:
-    """The driver of every covariate slot. ``entries`` holds one per slot; a
-    linked entry takes the slots after it too, whose own entries are left out.
+@dataclass
+class _Slots:
+    """The driver of every covariate slot, and what linked ones follow. Links
+    are between the requests of a plan: the target, then the covariates and then
+    the hidden drivers."""
 
-    Also returns the links between the requests of a plan, in which the target
-    comes first, then the covariates and then the returned hidden sources.
-    """
-    drivers: list[DriverSpec] = []
-    links: dict[int, _LinkPlan] = {}
-    sources: list[_Cause] = []
-    while (slot := len(drivers)) < len(entries):
+    drivers: list[DriverSpec] = field(default_factory=list)
+    hidden: list[_HiddenDriver] = field(default_factory=list)
+    linked: list[_LinkedSlots] = field(default_factory=list)
+    links: dict[int, _LinkPlan] = field(default_factory=dict)
+    downstream: set[int] = field(default_factory=set)
+
+
+def _fill_slots(
+    entries: Sequence[DriverSpec | LinkedDrivers], streams: Sequence[int], n_inf: int
+) -> _Slots:
+    """Fill the covariate slots, the first ``n_inf`` of them informative.
+    ``entries`` holds one per slot; a linked entry takes the slots after it too,
+    whose own entries are left out."""
+    out = _Slots()
+    while (slot := len(out.drivers)) < len(entries):
         entry = entries[slot]
-        if not isinstance(entry, LinkedDrivers):
-            drivers.append(entry)
-            continue
-        rng = np.random.default_rng([streams[slot], _LINK_STREAM])
-        order = rng.permutation(len(entry.drivers))
-        seed, u = _seeds(rng, 1)[0], rng.random()
-        effect: Literal["proxy", "confounded"] | None = None
-        if u < entry.p_proxy + entry.p_confounded:
-            effect = "proxy" if u < entry.p_proxy else "confounded"
-        if entry.n_drivers is not None:
-            order = order[: rng.integers(entry.n_drivers[0], entry.n_drivers[1] + 1)]
-        chosen = [entry.drivers[i] for i in order[: len(entries) - slot]]
-        # What a driver can follow: the source and the drivers before it
-        requests = [1 + len(entries) + len(sources), *range(1 + slot, 1 + len(entries))]
-        series = [entry.source.series, *(driver.series for driver in chosen)]
-        for i, driver in enumerate(chosen):
-            own = np.random.default_rng([streams[slot + i], _LINK_STREAM, _LINK_DRAW])
-            chained, earlier = own.random() < entry.p_chain, int(own.integers(i or 1))
-            picks = [1 + earlier if chained and i else 0]
-            if i and entry.n_causes[1] > 1:
-                n = int(own.integers(entry.n_causes[0], entry.n_causes[1] + 1))
-                others = [k for k in range(1 + i) if k != picks[0]]
-                picks += own.permutation(others)[: n - 1].tolist()
-            links[1 + slot + i] = _draw_link(
-                driver.link or entry.link,
-                [(requests[k], series[k]) for k in picks],
-                driver.series,
-                own,
-            )
-        drivers += chosen
-        slots = range(slot, slot + len(chosen))
-        sources.append(_Cause(entry.source, seed, slots, effect))
-    return drivers, links, sources
+        if isinstance(entry, LinkedDrivers):
+            _fill_linked(out, entry, slot, streams, n_inf)
+        else:
+            out.drivers.append(entry)
+    return out
+
+
+def _fill_linked(
+    out: _Slots, entry: LinkedDrivers, slot: int, streams: Sequence[int], n_inf: int
+) -> None:
+    """Draw the drivers of a linked entry from ``slot`` on, and their causes."""
+    rng = np.random.default_rng([streams[slot], _LINK_STREAM])
+    order = rng.permutation(len(entry.drivers)).tolist()
+    u = rng.random()
+    effect: Literal["proxy", "confounded"] | None = None
+    if u < entry.p_proxy + entry.p_confounded:
+        effect = "proxy" if u < entry.p_proxy else "confounded"
+    n_hidden = int(rng.integers(entry.n_hidden[0], entry.n_hidden[1] + 1))
+    shown = order[n_hidden:]
+    if entry.n_drivers is not None:
+        shown = shown[: rng.integers(entry.n_drivers[0], entry.n_drivers[1] + 1)]
+    shown = shown[: len(streams) - slot]
+    first_hidden = len(out.hidden)
+    cause = first_hidden + int(rng.integers(1 + n_hidden))
+    seeds = _seeds(rng, 1 + n_hidden)
+    # Hidden drivers come anywhere but last, so that another one follows them
+    is_hidden = rng.permutation([True] * n_hidden + [False] * (len(shown) - 1))
+    kinds = [True, *is_hidden.tolist(), False]
+
+    # In this order every driver follows the target or something before it
+    nodes: list[tuple[int, DriverSpec]] = []
+    hidden, slots = (
+        iter([entry.source, *(entry.drivers[i] for i in order)]),
+        iter(shown),
+    )
+    for i, unseen in enumerate(kinds):
+        if unseen:
+            driver = next(hidden)
+            k = len(out.hidden) - first_hidden
+            request = 1 + len(streams) + len(out.hidden)
+            key = [streams[slot], _LINK_STREAM, _HIDDEN_DRAW, k]
+            out.hidden.append(_HiddenDriver(driver, seeds[k]))
+        else:
+            driver = entry.drivers[next(slots)]
+            j = len(out.drivers)
+            request, key = 1 + j, [streams[j], _LINK_STREAM, _LINK_DRAW]
+            out.drivers.append(driver)
+        nodes.append((request, driver))
+        if i == 0:
+            continue  # the source
+        own = np.random.default_rng(key)
+        from_target, chained = own.random(2) < (entry.p_consequence, entry.p_chain)
+        # The target may respond to hidden drivers: they never follow it
+        before = [k for k in range(i) if not (unseen and nodes[k][0] in out.downstream)]
+        pick = int(own.integers(max(len(before) - 1, 1)))
+        earlier = before[1 + pick] if len(before) > 1 else 0
+        causes: list[tuple[int, GeneratorSpec | None]] = []
+        if i > 1 and kinds[i - 1]:
+            picks = [i - 1]
+        elif from_target and not unseen and 0 < n_inf < request:
+            picks = []
+            causes.append((0, None))
+        else:
+            picks = [earlier if chained else 0]
+        if entry.n_causes[1] > 1:
+            n = int(own.integers(entry.n_causes[0], entry.n_causes[1] + 1))
+            others = [k for k in before if k not in picks]
+            picks += own.permutation(others)[: n - 1].tolist()
+        causes += [(nodes[k][0], nodes[k][1].series) for k in picks]
+        out.links[request] = _draw_link(
+            driver.link or entry.link, causes, driver.series, own
+        )
+        if any(parent == 0 or parent in out.downstream for parent, _ in causes):
+            out.downstream.add(request)
+    out.linked.append(_LinkedSlots(range(slot, len(out.drivers)), cause, effect))
 
 
 def _draw_link(
     link: Link,
-    causes: Sequence[tuple[int, GeneratorSpec]],
+    causes: Sequence[tuple[int, GeneratorSpec | None]],
     follower: GeneratorSpec,
     rng: np.random.Generator,
 ) -> _LinkPlan:
-    """How ``follower`` follows its ``causes``, requests with their series."""
+    """How ``follower`` follows its ``causes``, requests with their series; None
+    for the target."""
     share = float(rng.uniform(*link.share))
     joins = _joins_events(follower)
     plans = [_draw_cause(link, *cause, joins, rng) for cause in causes]
@@ -4258,7 +4468,7 @@ def _draw_link(
 def _draw_cause(
     link: Link,
     parent: int,
-    cause: GeneratorSpec,
+    cause: GeneratorSpec | None,
     joins: bool,
     rng: np.random.Generator,
 ) -> _CausePlan:
@@ -4270,14 +4480,15 @@ def _draw_cause(
     adstock = _maybe(rng, link.p_adstock, link.adstock_decay)
     lag = _draw_lag(link.max_lag, rng)
     kind, param = _draw_kind(link.edge_kinds, rng)
-    if joins and cause._is_events:
+    has_events = cause is not None and cause._is_events
+    if joins and has_events:
         return _CausePlan(parent, lag)
     if link.sign is not None:
         sign = link.sign
-    if joins and _joins_events(cause):
+    if joins and cause is not None and _joins_events(cause):
         # The events of a price are its discounts
         kind, param, sign = "linear", None, -1
-    elif cause._is_events:
+    elif has_events:
         kind, param = "linear", None
     return _CausePlan(
         parent, lag, kind, param, adstock, sign, event_share if joins else None
@@ -4332,14 +4543,20 @@ def _draw_count(
 
 
 def _draw_observation(
-    spec: RegressionSpec, driver: DriverSpec, rng: np.random.Generator, stream: int
+    spec: RegressionSpec,
+    driver: DriverSpec,
+    p_known: float,
+    rng: np.random.Generator,
+    stream: int,
 ) -> tuple[str, dict[str, Any] | None]:
-    """A covariate's role and its forecast, if it is one. Takes the same two
+    """A covariate's role and its forecast, if it is one; ``p_known`` holds for
+    a driver without its own ``p_known_future``. Takes the same two
     draws from ``rng`` whatever the settings, and the forecast's own from a
     sub-stream, so that they leave the response in place."""
     known, chosen = rng.random(), rng.random()
-    p_known = driver.p_known_future
-    if known >= (spec.p_known_future if p_known is None else p_known):
+    if driver.p_known_future is not None:
+        p_known = driver.p_known_future
+    if known >= p_known:
         return "past", None
     forecast = driver.forecast
     if (
@@ -4604,15 +4821,15 @@ def _plan_fixed(
 
 
 def _linked_requests(plan: _Plan) -> tuple[dict[int, int], list[int]]:
-    """The emitted channel of every covariate request, and the requests that
-    linked covariates follow without a channel: the sources, and the covariate
-    a forecast of the target replaced."""
+    """The emitted channel of the target and every covariate request, and the
+    requests that linked covariates follow without a channel: the hidden
+    drivers, and the covariate a forecast of the target replaced."""
     d = plan.data
     n_cov = len(d["roles"])
     position = np.argsort(d["order"]).tolist()
     replaced = None if d["target_forecast"] is None else 1 + d["target_forecast"]
-    emitted = {r: position[r] for r in range(1, 1 + n_cov) if r != replaced}
-    hidden = list(range(1 + n_cov, 1 + n_cov + len(d["sources"])))
+    emitted = {r: position[r] for r in range(1 + n_cov) if r != replaced}
+    hidden = list(range(1 + n_cov, 1 + n_cov + len(d["hidden"])))
     followed = {c.parent for link in plan.links.values() for c in link.causes}
     return emitted, hidden + ([replaced] if replaced in followed else [])
 
@@ -4641,7 +4858,7 @@ def _term_records(
     """Recipe entries for terms whose drivers are recipe channels
     ``offset + driver``."""
     out = []
-    sources = plan.data.get("sources", [])
+    hidden = plan.data.get("hidden", [])
     modulators = plan.data.get("modulators", [])
     n_drivers = len(positions) - offset
 
@@ -4668,7 +4885,7 @@ def _term_records(
         }
         if not shown:
             index = term.driver - n_drivers
-            scale = sources[index].driver.scale
+            scale = hidden[index].driver.scale
             entry["source"] = {
                 "hidden": index,
                 **window_stats(term.driver),
@@ -4679,7 +4896,7 @@ def _term_records(
         if term.period is not None:
             entry["period"] = term.period
         if term.modulator is not None:
-            spec, seed = modulators[term.modulator - n_drivers - len(sources)]
+            spec, seed = modulators[term.modulator - n_drivers - len(hidden)]
             entry["modulator"] = {
                 "spec": spec.describe(),
                 "seed": seed,
@@ -4709,6 +4926,31 @@ def _regression_parts(
     }
 
 
+def _observe_target(
+    prior: GroupPrior, plan: _Plan, comp: dict[str, Any] | None
+) -> str | None:
+    """Add the ``target`` that is observed to a composed one, with what it is
+    ``expected`` to be and the ``factor`` between the two and the composed one,
+    or say why it cannot be."""
+    if comp is None or not comp["ok"]:
+        return "composed target not finite or too large"
+    d = plan.data
+    # Leads bring emitted driver values into the last burn-in steps of the target
+    window = prior.burn_in - max((t.lead for t in d["terms"]), default=0)
+    expected, factor = comp["y"], None
+    if d["count"] is not None:
+        counted = _counts(expected, window, d["count"], comp["base"])
+        if counted is None:
+            return "effect leaves no demand to count on the calibration window"
+        target, factor = counted
+        expected = expected * factor
+    else:
+        target = _round_target(expected, d["support"], d["rounding_seed"])
+        target = np.where(np.arange(plan.total) < d["bounded"], target, expected)
+    comp.update(target=target, expected=expected, factor=factor, window=window)
+    return None
+
+
 def _finish_regression(
     prior: GroupPrior,
     spec: RegressionSpec,  # noqa: ARG001 (shared finisher signature)
@@ -4718,28 +4960,16 @@ def _finish_regression(
     recipes: bool,
     components: bool,
 ):
-    if comp is None or not comp["ok"]:
-        return "composed target not finite or too large"
+    assert comp is not None
     d = plan.data
     b, length, n_cov = prior.burn_in, plan.length, len(d["roles"])
     multiplicative = comp["composition"] == "multiplicative"
     parts = _regression_parts(comp, b, length, components)
-    # Leads bring emitted driver values into the last burn-in steps of the target
-    window = b - max((t.lead for t in d["terms"]), default=0)
-    expected = target = comp["y"]
-    factor = None
-    if d["count"] is not None:
-        counted = _counts(expected, window, d["count"], comp["base"])
-        if counted is None:
-            return "effect leaves no demand to count on the calibration window"
-        target, factor = counted
-        expected = expected * factor
-        if parts is not None:
-            parts["base"] *= factor
-            parts["effect"] *= 1.0 if multiplicative else factor
-    else:
-        target = _round_target(expected, d["support"], d["rounding_seed"])
-        target = np.where(np.arange(plan.total) < d["bounded"], target, expected)
+    target, expected, factor = comp["target"], comp["expected"], comp["factor"]
+    window = comp["window"]
+    if factor is not None and parts is not None:
+        parts["base"] *= factor
+        parts["effect"] *= 1.0 if multiplicative else factor
     latent = np.vstack([target[None], *[s[None] for s in series[1 : 1 + n_cov]]])
     for j, config in d["issued"].items():
         of_target = j == d["target_forecast"]
@@ -4751,11 +4981,14 @@ def _finish_regression(
     channels, out_roles, position = prior._emit(latent, roles, d["order"], length)
     if not recipes:
         return channels, out_roles, {}, parts
-    informative = [j in d["informative"] for j in range(n_cov)]
     emitted, hidden = _linked_requests(plan) if plan.links else ({}, [])
-    for term, reference in zip(d["terms"], comp["reference"], strict=True):
-        if term.kind == "capacity" and not np.isfinite(reference):
-            informative[term.driver] = False
+    # Rows of capacities that turned out to have no effect
+    off = {
+        term.driver
+        for term, reference in zip(d["terms"], comp["reference"], strict=True)
+        if term.kind == "capacity" and not np.isfinite(reference)
+    }
+    informative = [j in d["informative"] and j not in off for j in range(n_cov)]
     entries: list[dict[str, Any]] = [
         {
             "channel": position[0],
@@ -4778,8 +5011,10 @@ def _finish_regression(
         }
         if d["drivers"][j].scale != "window":
             entry["scale"] = d["drivers"][j].scale
-        if j in d["exposed"]:
-            entry["confounded" if j in d["informative"] else "proxy"] = True
+        if 1 + j in plan.downstream:
+            entry["consequence"] = True
+        elif j in d["exposed"] and d["exposed"][j] not in off:
+            entry["confounded" if informative[j] else "proxy"] = True
         if 1 + j in plan.links:
             entry["link"] = _link_record(plan.links[1 + j], emitted, hidden)
         if j == d["target_forecast"]:
@@ -5460,7 +5695,15 @@ def _request_kinds(mechanism: Mechanism, plan: _Plan) -> list[str]:
         n_cov = len(plan.data["roles"])
         return [
             "target",
-            *("informative" if j in informative else "covariate" for j in range(n_cov)),
+            # What follows the target gets its events from it
+            *(
+                "hidden"
+                if 1 + j in plan.downstream
+                else "informative"
+                if j in informative
+                else "covariate"
+                for j in range(n_cov)
+            ),
             *["hidden"] * (len(plan.requests) - 1 - n_cov),
         ]
     if kind == "fixed":

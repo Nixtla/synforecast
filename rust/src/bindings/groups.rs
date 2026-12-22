@@ -488,7 +488,7 @@ fn extract_causes<'a>(args: &'a [CauseArgs<'_>], t_len: usize) -> PyResult<Vec<g
 
 /// A series with a ``share`` of its variance taken from its ``causes`` (see
 /// ``groups::follow``), each as ``(parent, kind, lag, param, adstock, sign,
-/// weight, event_share)``.
+/// weight, event_share)`` and scaled on its first ``known`` steps.
 #[pyfunction]
 pub fn follow<'py>(
     py: Python<'py>,
@@ -496,16 +496,25 @@ pub fn follow<'py>(
     causes: Vec<CauseArgs<'py>>,
     share: f64,
     in_logs: bool,
+    known: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     if !(0.0..=1.0).contains(&share) {
         return Err(PyValueError::new_err("share must be in [0, 1]"));
     }
     let own = own.as_slice()?;
+    check_known(known, own.len())?;
     let causes = extract_causes(&causes, own.len())?;
     Ok(PyArray1::from_vec(
         py,
-        groups::follow(own, &causes, share, in_logs),
+        groups::follow(own, &causes, share, in_logs, known),
     ))
+}
+
+fn check_known(known: usize, length: usize) -> PyResult<()> {
+    if (1..=length).contains(&known) {
+        return Ok(());
+    }
+    Err(PyValueError::new_err("known must be in [1, length]"))
 }
 
 /// 1 in the steps in which any of the ``causes`` (as in ``follow``) has an event.
@@ -514,11 +523,13 @@ pub fn linked_events<'py>(
     py: Python<'py>,
     causes: Vec<CauseArgs<'py>>,
     length: usize,
+    known: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    check_known(known, length)?;
     let causes = extract_causes(&causes, length)?;
     Ok(PyArray1::from_vec(
         py,
-        groups::linked_events(&causes, length),
+        groups::linked_events(&causes, length, known),
     ))
 }
 

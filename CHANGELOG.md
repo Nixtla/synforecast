@@ -27,8 +27,10 @@
     follows its cause: the share of its events or variance that comes from it,
     and the shape, lag and direction. Covariates can follow each other
     (`p_chain`) and have several causes (`n_causes`), and the target can respond
-    to the hidden source instead of to the covariates (`p_proxy`) or as well
-    (`p_confounded`). Covariates of other entries stay independent.
+    to a hidden series instead of to the covariates (`p_proxy`) or as well
+    (`p_confounded`). Some drivers can stay hidden (`n_hidden`), and covariates
+    without an effect can follow the target (`p_consequence`), as returns follow
+    sales. Covariates of other entries stay independent.
     `GroupPrior.draw_covariates()` draws the covariates and hidden series of a
     group again from its recipe.
   - `Closure` and `Capacity`: covariates that shut the target down or cap it.

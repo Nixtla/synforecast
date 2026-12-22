@@ -650,6 +650,7 @@ class groups:
         ],
         share: float,
         in_logs: bool,
+        known: int,
     ) -> npt.NDArray[np.float64]: ...
     @staticmethod
     def linked_events(
@@ -666,6 +667,7 @@ class groups:
             ]
         ],
         length: int,
+        known: int,
     ) -> npt.NDArray[np.float64]: ...
     @staticmethod
     def ar_columns(
