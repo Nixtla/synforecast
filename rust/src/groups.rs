@@ -361,8 +361,12 @@ pub struct ComposeInput<'a> {
     pub log_std: f64,
     /// Scale mode of every driver row; empty means [`SCALE_WINDOW`].
     pub driver_scale: &'a [u8],
-    /// The target rests at zero, so switches close it to zero.
-    pub positive: bool,
+    /// Bounds of the target, infinite where there is none: the composition is
+    /// clipped to them, and a target bounded below rests there while closed.
+    pub low: f64,
+    pub high: f64,
+    /// Steps from the start that the bounds hold for.
+    pub bounded: usize,
     /// Trailing steps drawn for leads and discarded with the burn-in.
     pub tail: usize,
 }
@@ -401,7 +405,9 @@ fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -
         let at = |t: usize| shifted(x, t, term.lag, term.lead);
         match term.kind {
             KIND_SWITCH => {
-                let rest = if input.positive || !calibrate {
+                let rest = if input.low.is_finite() {
+                    input.low
+                } else if !calibrate {
                     0.0
                 } else {
                     y[..b].iter().copied().fold(f64::INFINITY, f64::min)
@@ -444,7 +450,7 @@ fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -
 ///
 /// Terms on unit or relative drivers are not calibrated: events are too sparse
 /// for window statistics, so one unit of such a term has the size one standard
-/// deviation of a calibrated effect has. A `positive` target is floored at zero
+/// deviation of a calibrated effect has. The target is clipped to its bounds
 /// after target AR feedback; rules then act on it.
 pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> ComposeOutput {
     let t_len = input.base.len();
@@ -568,12 +574,14 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
                 .collect()
         };
         ar_filter_steady(&mut y, input.target_ar);
-        if input.positive {
-            // Before the rules, whose references then describe the real target.
-            // NaN and values past the limit stay, for the check to reject.
-            y.iter_mut()
-                .filter(|v| (-MAX_ABS..0.0).contains(*v))
-                .for_each(|v| *v = 0.0);
+        // Before the rules, whose references then describe the real target. NaN
+        // and values past the limit stay, for the check to reject.
+        for v in y.iter_mut().take(input.bounded) {
+            if *v < input.low && *v > -MAX_ABS {
+                *v = input.low;
+            } else if *v > input.high && *v < MAX_ABS {
+                *v = input.high;
+            }
         }
         (y, applied, scale, calibration)
     };
@@ -703,13 +711,15 @@ mod tests {
             share: 0.5,
             log_std: 0.2,
             driver_scale: &[],
-            positive: false,
+            low: f64::NEG_INFINITY,
+            high: f64::INFINITY,
+            bounded: usize::MAX,
             tail: 0,
         }
     }
 
     #[test]
-    fn flooring_keeps_invalid_targets_invalid() {
+    fn clipping_keeps_invalid_targets_invalid() {
         let base = [1.0; 6];
         let drivers = [2.0; 6];
         let linear = |coef: f64| Term {
@@ -718,17 +728,22 @@ mod tests {
         };
         let run = |terms: &[Term]| {
             let input = ComposeInput {
-                positive: true,
+                low: 0.0,
+                high: 1.5,
+                bounded: usize::MAX,
                 ..fixed(&base, &drivers, terms)
             };
             compose(&input, 2, false)
         };
         let floored = run(&[linear(-1.0)]);
         assert!(floored.ok && floored.y.iter().all(|v| *v == 0.0));
+        let capped = run(&[linear(3.0)]);
+        assert!(capped.ok && capped.y.iter().all(|v| *v == 1.5));
         // inf - inf, -inf and a value past the limit
         assert!(!run(&[linear(1e308), linear(-1e308)]).ok);
         assert!(!run(&[linear(-1e308)]).ok);
         assert!(!run(&[linear(-1e9)]).ok);
+        assert!(!run(&[linear(1e9)]).ok);
     }
 
     #[test]
@@ -924,7 +939,9 @@ mod tests {
                     share: 0.6,
                     log_std: 0.2,
                     driver_scale: &[],
-                    positive: false,
+                    low: f64::NEG_INFINITY,
+                    high: f64::INFINITY,
+                    bounded: usize::MAX,
                     tail: 0,
                 },
                 50,
@@ -974,7 +991,9 @@ mod tests {
                     share: 0.6,
                     log_std: 0.2,
                     driver_scale: &[],
-                    positive: false,
+                    low: f64::NEG_INFINITY,
+                    high: f64::INFINITY,
+                    bounded: usize::MAX,
                     tail: 0,
                 },
                 burn_in,

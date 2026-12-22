@@ -127,7 +127,7 @@ class TestCoupled:
             assert np.abs(group.values).max() < 1e8
 
     def test_positive_channels_keep_their_zeros(self) -> None:
-        spec = GeneratorSpec(generator=IntermittentDemandGenerator, positive=True)
+        spec = GeneratorSpec(generator=IntermittentDemandGenerator, support="count")
         prior = _coupled(spec={"base_pool": [spec]}, freq="D")
         for group in prior.sample(5, seed=0):
             assert group.recipe["space"] == "log"

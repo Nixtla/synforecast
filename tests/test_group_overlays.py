@@ -191,9 +191,9 @@ def test_shared_events_coincide_across_channels_and_follow_shared_scale():
         assert shared["items"] == list(range(group.values.shape[0]))
         assert all(0.5 <= abs(s) <= 1.5 for s in shared["scales"])
         signs.update(np.sign(shared["scales"]).tolist())
-        # Channels that are non-negative by definition are floored at zero
+        # Channels with a support are brought back to it
         signed = [
-            not (e.get("spec") or {}).get("positive", False)
+            not (e.get("spec") or {}).get("support")
             for e in sorted(group.recipe["channels"], key=lambda e: e["channel"])
         ]
         assert (group.values[~np.array(signed)] >= 0).all()
@@ -231,16 +231,17 @@ def test_shared_channel_selection(channels, touched):
             continue
         target = group.target_index
         moved = (delta != 0).any(axis=1)
+        entries = group.recipe["channels"]
         if touched == "covariate":
-            assert (
-                not moved[target]
-                and moved[[c for c in range(len(moved)) if c != target]].all()
-            )
+            selected = {e["channel"] for e in entries} - {target}
         else:
-            informative = {
-                e["channel"] for e in group.recipe["channels"] if e.get("informative")
-            } | {target}
-            assert set(np.flatnonzero(moved)) == informative
+            selected = {e["channel"] for e in entries if e.get("informative")}
+            selected.add(target)
+        # A change below half a grid step rounds away
+        on_grid = {
+            e["channel"] for e in entries if "step" in e["spec"].get("support", {})
+        }
+        assert selected - on_grid <= set(np.flatnonzero(moved)) <= selected
 
 
 def test_driver_events_reach_the_target_only_through_the_edges():
