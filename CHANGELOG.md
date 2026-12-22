@@ -11,10 +11,13 @@
     (`p_rebound`), time-varying coefficients (`p_modulation`), and the edge
     kinds `vshape` and `difference`.
   - `RegressionSpec` rules and observation: closure flags (`p_closure`),
-    capacities (`p_capacity`), known-future covariates that are issued
-    forecasts of the driver (`p_issued`) or of the target
-    (`p_target_forecast`), and counts (`p_count`). `Term` has the matching
+    capacities (`p_capacity`) and counts (`p_count`). `Term` has the matching
     `switch` and `capacity` kinds, `lead`, `adstock` and `period`.
+  - `ForecastSpec`: known-future covariates that are forecasts rather than the
+    realized series, with the size, persistence, growth over the horizon and
+    bias of their errors. Set as `forecast` of `RegressionSpec`,
+    `FixedRegressionSpec`, `CoupledSpec` and `EnergySpec`;
+    `RegressionSpec(target_forecast=...)` adds a forecast of the target.
   - `GeneratorSpec(scale=, sign=)`: `scale='unit'` and `'relative'` size the
     effect of flags and prices from their own units, so an event that never
     occurs in the calibration window keeps a sensible effect; `sign` fixes the

@@ -1037,7 +1037,9 @@ size their effect without calibration-window statistics: one active event, or a
 20% price change, has the effect of one standard deviation of a calibrated
 driver. `event_driver_pool()` holds such covariates and
 `retail_regression()` combines the options for sales data. `GroupPrior(horizon=)`
-draws a forecast origin per group; errors of issued forecasts grow after it.
+draws a forecast origin per group; errors of forecasts grow after it.
+`FixedRegressionSpec`, `CoupledSpec` and `EnergySpec` take a `forecast` too;
+`VARXSpec` does not, because its oracle needs the realized regressors.
 `GroupPrior.sample_onto(series, seed)` puts sampled covariate effects on given
 series, and `CovariateEffects` does so for a DataFrame; non-negative series and
 series of whole numbers stay so. The effect is sized on

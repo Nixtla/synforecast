@@ -22,6 +22,8 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.EnergySpec
 
+::: synforecast.groups.ForecastSpec
+
 ::: synforecast.groups.GroupOverlaySpec
 
 ::: synforecast.groups.ObservationSpec

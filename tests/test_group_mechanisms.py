@@ -12,6 +12,7 @@ from synforecast import (
     CoupledSpec,
     EnergySpec,
     FixedRegressionSpec,
+    ForecastSpec,
     GeneratorSpec,
     GroupBatch,
     GroupOverlaySpec,
@@ -79,8 +80,8 @@ EVERYTHING = {
     "p_modulation": 0.3,
     "p_closure": 0.3,
     "p_capacity": 0.3,
-    "p_target_forecast": 0.3,
-    "p_issued": 0.4,
+    "target_forecast": ForecastSpec(p=0.3),
+    "forecast": ForecastSpec(p=0.4),
     "p_count": 0.3,
 }
 
@@ -496,7 +497,7 @@ def test_target_statistics_exclude_steps_a_lead_fills(monkeypatch) -> None:
         p_lead=1.0,
         max_lead=6,
         p_count=1.0,
-        p_target_forecast=1.0,
+        target_forecast=ForecastSpec(),
     )
     windows = {"_counts": [], "_window_stats": []}
     for name, seen in windows.items():
@@ -517,7 +518,7 @@ def test_target_statistics_exclude_steps_a_lead_fills(monkeypatch) -> None:
 def test_issued_covariates_are_forecasts_of_the_driver() -> None:
     horizon = (100, 100)
     truth = _plain(1000, horizon).sample(80, seed=3)
-    issued = _plain(1000, horizon, p_issued=1.0, forecast_error=(0.3, 0.3)).sample(
+    issued = _plain(1000, horizon, forecast=ForecastSpec(error=(0.3, 0.3))).sample(
         80, seed=3
     )
     errors = []
@@ -537,7 +538,7 @@ def test_issued_covariates_are_forecasts_of_the_driver() -> None:
 
 def test_forecast_errors_after_the_origin_are_fresh() -> None:
     """The archive before the origin says nothing about the run issued at it."""
-    prior = _plain(400, (50, 50), p_issued=1.0)
+    prior = _plain(400, (50, 50), forecast=ForecastSpec())
     truth = _plain(400, (50, 50)).sample(300, seed=9)
     pairs = []
     for a, b in zip(truth, prior.sample(300, seed=9), strict=True):
@@ -549,12 +550,104 @@ def test_forecast_errors_after_the_origin_are_fresh() -> None:
     assert abs(r) < 5 / np.sqrt(len(pairs))
 
 
+@pytest.mark.parametrize(
+    "mechanism",
+    [
+        CoupledSpec(base_pool=[WHITE], targets="one", n_channels=(4, 4)),
+        CoupledSpec(base_pool=[WHITE], targets="followers", n_channels=(4, 4)),
+        FixedRegressionSpec(
+            drivers=(WHITE, WHITE),
+            terms=(Term(kind="linear", driver=0, coef=1.0),),
+            noise_std=0.1,
+            n_distractors=1,
+        ),
+    ],
+    ids=["one", "followers", "fixed"],
+)
+def test_every_mechanism_can_forecast_its_covariates(mechanism) -> None:
+    """Only known-future covariates change; targets and past-only covariates
+    keep responding to the realized series."""
+    spec = ForecastSpec(p=0.6, error=(0.3, 0.3), p_bias=0.0)
+    forecast = type(mechanism)(**{**dict(mechanism), "forecast": spec})
+    plain, issued = (
+        GroupPrior(mechanism=m, length=(400, 400), horizon=(40, 40), burn_in=256)
+        for m in (mechanism, forecast)
+    )
+    n_future = n_issued = 0
+    for a, b in zip(plain.sample(60, seed=1), issued.sample(60, seed=1), strict=True):
+        assert a.roles == b.roles
+        for entry in b.recipe["channels"]:
+            c = entry["channel"]
+            n_future += b.roles[c] == "future"
+            if "issued" not in entry:
+                np.testing.assert_array_equal(a.values[c], b.values[c])
+                continue
+            n_issued += 1
+            assert b.roles[c] == "future" and entry["issued"]["gain"] == 1.0
+            error = (b.values[c] - a.values[c])[:360]
+            assert 0.05 < error.std() / a.values[c].std() < 0.8
+        again = issued.replay(b.recipe)
+        np.testing.assert_array_equal(again.values, b.values)
+    assert 0.4 < n_issued / n_future < 0.8
+
+
+def test_forecast_settings_are_drawn_from_their_ranges() -> None:
+    spec = ForecastSpec(
+        error=(0.2, 0.4),
+        persistence=(0.5, 0.6),
+        growth=(1.0, 2.0),
+        p_bias=1.0,
+        gain=(0.5, 0.7),
+        offset=0.0,
+    )
+    for group in _plain(100, (10, 10), forecast=spec).sample(30, seed=0):
+        config = group.recipe["channels"][1]["issued"]
+        assert 0.2 <= config["error"] <= 0.4 and 0.5 <= config["phi"] <= 0.6
+        assert 1.0 <= config["growth"] <= 2.0 and 0.5 <= config["gain"] <= 0.7
+        assert config["offset"] == 0.0
+
+
+def test_scheduled_covariates_are_not_forecasts() -> None:
+    kw = {"drivers": (FLAG, WHITE), "terms": (), "forecast": ForecastSpec()}
+    prior = GroupPrior(mechanism=FixedRegressionSpec(**kw), length=(100, 100))
+    _, flag, white = prior.sample(1, seed=0)[0].recipe["channels"]
+    assert "issued" not in flag and "issued" in white
+    prior = _plain(driver_pool=[FLAG], forecast=ForecastSpec())
+    assert "issued" not in prior.sample(1, seed=0)[0].recipe["channels"][1]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"p": 1.5},
+        {"error": (0.0, 1.0)},
+        {"error": (0.5, 0.2)},
+        {"persistence": (0.0, 1.0)},
+        {"growth": (-1.0, 1.0)},
+        {"gain": (0.0, 1.0)},
+        {"offset": -0.1},
+        {"p_bias": 2.0},
+    ],
+)
+def test_forecast_validation(bad) -> None:
+    with pytest.raises(ValidationError):
+        ForecastSpec(**bad)
+
+
+def test_forecasts_need_known_future_covariates() -> None:
+    with pytest.raises(ValidationError, match="targets='one'"):
+        CoupledSpec(forecast=ForecastSpec())
+    with pytest.raises(ValidationError, match="role='future'"):
+        FixedRegressionSpec(
+            drivers=(WHITE,), terms=(), role="past", forecast=ForecastSpec()
+        )
+
+
 def test_target_forecast_tracks_the_target() -> None:
     prior = _plain(
         400,
         (40, 40),
-        p_target_forecast=1.0,
-        forecast_error=(0.1, 0.1),
+        target_forecast=ForecastSpec(error=(0.1, 0.1)),
         p_known_future=0,
     )
     for group in prior.sample(20, seed=2):
@@ -706,7 +799,11 @@ def test_load_responds_to_the_temperature() -> None:
 
 
 def test_energy_forecasts_differ_from_measurements_consistently() -> None:
-    kw = {"n_covariates": (3, 3), "noise": (0.0, 0.0), "forecast_error": (0.2, 0.2)}
+    kw = {
+        "n_covariates": (3, 3),
+        "noise": (0.0, 0.0),
+        "forecast": ForecastSpec(error=(0.2, 0.2)),
+    }
     actual = _energy("solar", p_known_future=0.0, **kw).sample(8, seed=5)
     known = _energy("solar", p_known_future=1.0, **kw).sample(8, seed=5)
     for a, f in zip(actual, known, strict=True):
@@ -720,6 +817,24 @@ def test_energy_forecasts_differ_from_measurements_consistently() -> None:
         clear_a = va["irradiance"][day] / (1 - 0.75 * va["cloud"][day] ** 3.4)
         clear_f = vf["irradiance"][day] / (1 - 0.75 * vf["cloud"][day] ** 3.4)
         np.testing.assert_allclose(clear_a, clear_f)
+
+
+def test_energy_groups_without_forecasts_show_the_weather() -> None:
+    actual = _energy("solar", p_known_future=0.0).sample(20, seed=5)
+    known, never, some = (
+        _energy("solar", p_known_future=1.0, forecast=f).sample(20, seed=5)
+        for f in (None, ForecastSpec(p=0.0), ForecastSpec(p=0.5))
+    )
+    exact = []
+    for a, k, n, s in zip(actual, known, never, some, strict=True):
+        np.testing.assert_array_equal(a.values, k.values)
+        np.testing.assert_array_equal(a.values, n.values)
+        assert set(k.roles) == {"target", "future"}
+        exact.append(np.array_equal(a.values, s.values))
+        assert exact[-1] == (s.recipe["process"]["issued"] is None)
+        observed = {e["observed_as"] for e in s.recipe["channels"][1:]}
+        assert observed == {"measurement" if exact[-1] else "forecast"}
+    assert 4 <= sum(exact) <= 16
 
 
 def test_energy_follows_the_calendar_and_the_frequency() -> None:
@@ -763,7 +878,10 @@ def _supports(recipe) -> dict[int, Support]:
     channels = recipe["channels"]
     if recipe["mechanism"] == "coupled":
         support = Support(**recipe["spec"].get("support", {}))
-        return {e["channel"]: support for e in channels}
+        return {
+            e["channel"]: support.continuous if "issued" in e else support
+            for e in channels
+        }
     if recipe["mechanism"] == "energy":
         process = recipe["process"]
         known = {"cloud": Support(low=0, high=1)}
@@ -794,8 +912,8 @@ def _supports(recipe) -> dict[int, Support]:
             target_pool=[COUNTS, WHITE],
             effect_share=(0.8, 0.9),
             p_multiplicative=0.3,
-            p_issued=0.7,
-            p_target_forecast=0.5,
+            forecast=ForecastSpec(p=0.7),
+            target_forecast=ForecastSpec(p=0.5),
             p_count=0.2,
         ),
         CoupledSpec(base_pool=[COUNTS, WHITE]),
@@ -812,8 +930,23 @@ def _supports(recipe) -> dict[int, Support]:
             **EVERYTHING,
         ),
         CoupledSpec(base_pool=[FLAG, SHARE, PRICE]),
+        CoupledSpec(
+            base_pool=[COUNTS, SHARE, WHITE], targets="one", forecast=ForecastSpec()
+        ),
+        FixedRegressionSpec(
+            drivers=(COUNTS, SHARE), terms=(), target=COUNTS, forecast=ForecastSpec()
+        ),
     ],
-    ids=["regression", "coupled", "energy", "fixed", "everything", "coupled/bounded"],
+    ids=[
+        "regression",
+        "coupled",
+        "energy",
+        "fixed",
+        "everything",
+        "coupled/bounded",
+        "coupled/forecast",
+        "fixed/forecast",
+    ],
 )
 def test_channels_keep_their_support(mechanism, overlays) -> None:
     """No effect, noise, forecast error or overlay takes a channel out of its
@@ -925,7 +1058,11 @@ def test_preset_supports_describe_their_generators(pool) -> None:
 
 
 def test_given_series_keep_the_support_they_show() -> None:
-    prior = _plain(effect_share=(0.9, 0.9), p_target_forecast=0.5, n_covariates=(2, 2))
+    prior = _plain(
+        effect_share=(0.9, 0.9),
+        target_forecast=ForecastSpec(p=0.5),
+        n_covariates=(2, 2),
+    )
     rng = np.random.default_rng(0)
     sales = rng.poisson(3000, size=300) * rng.integers(0, 2, 300).astype(float)
     sales[50:60] = np.nan
@@ -1017,7 +1154,7 @@ def test_given_effect_has_the_size_of_the_series(level, start) -> None:
 
 def test_given_effect_ignores_values_after_the_origin() -> None:
     prior = GroupPrior(
-        mechanism=RegressionSpec(**{**EVERYTHING, "p_target_forecast": 0.0}),
+        mechanism=RegressionSpec(**{**EVERYTHING, "target_forecast": None}),
         horizon=(30, 30),
     )
     x = 10 + np.random.default_rng(0).normal(size=100)
@@ -1047,7 +1184,7 @@ def test_given_support_is_that_of_the_history(later, apply_to) -> None:
     changed[100] += later
     for p_null in (0.0, 1.0):
         mechanism = RegressionSpec(
-            **{**EVERYTHING, "p_null": p_null, "p_target_forecast": 0.0}
+            **{**EVERYTHING, "p_null": p_null, "target_forecast": None}
         )
         prior = GroupPrior(mechanism=mechanism, horizon=(30, 30), overlays=overlays)
         a = prior.sample_onto([sales] * 40, seed=1)
@@ -1108,7 +1245,7 @@ def test_given_recipes_record_rules_in_target_units(level) -> None:
 
 
 def test_given_target_forecasts_are_in_target_units() -> None:
-    prior = _plain(400, (40, 40), p_target_forecast=1.0, forecast_error=(0.05, 0.05))
+    prior = _plain(400, (40, 40), target_forecast=ForecastSpec(error=(0.05, 0.05)))
     x = 1e6 * (10 + np.random.default_rng(0).normal(size=400))
     for group in prior.sample_onto([x] * 6, seed=0):
         f, y = _xy(group)
@@ -1141,7 +1278,8 @@ def test_given_series_rejects_what_it_cannot_use() -> None:
         {"rebound": (0.5, 1.5)},
         {"closure_level": (0.4, 0.2)},
         {"oscillation_period": (1.0, 5.0)},
-        {"forecast_error": (0.0, 1.0)},
+        {"forecast": {"error": (0.0, 1.0)}},
+        {"p_issued": 0.5},
         {"capacity_pool": [WHITE]},
         {"modulator_pool": []},
     ],

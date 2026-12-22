@@ -156,14 +156,6 @@ _COEF_RANGE = (0.5, 1.0)
 _P_LAG_ZERO = 0.5
 _P_LAG_SHORT = 0.35
 _SHORT_LAG = 8
-# AR(1) range of the errors of issued forecasts, and of the growth of their
-# variance over the horizon
-_ISSUE_PHI = (0.0, 0.97)
-_ISSUE_GROWTH = (0.0, 4.0)
-# Probability and ranges of a miscalibrated issued forecast: gain and offset
-_P_ISSUE_BIAS = 0.3
-_ISSUE_GAIN = (0.8, 1.2)
-_ISSUE_OFFSET = 0.3
 # Decay of the rebound after an effect
 _REBOUND_DECAY = (0.5, 0.95)
 # Largest expected count, and range of the shape of over-dispersed counts
@@ -181,6 +173,8 @@ _OVERLAY_STREAM = 0x6F76
 _OBSERVATION_STREAM = 29
 # Rounding of composed targets, with the target's own seed
 _ROUNDING_STREAM = 0x726F
+# Whether an energy group has forecasts, with the seed of its forecast errors
+_FORECAST_STREAM = 0x6663
 # Sub-stream of an observation plan's future cuts, separate so other draws stay
 _CUT_STREAM = 1
 # Sub-streams of one channel's local overlays, as pretraining_pool's (overlay_seed, index[, stream])
@@ -665,6 +659,68 @@ def _check_range(
         raise ValueError(f"{name} must satisfy {low} <= low <= high <= {high}")
 
 
+class ForecastSpec(_Spec):
+    """Known-future covariates that are forecasts, not the realized series.
+
+    A model that is served weather or demand forecasts should be trained on
+    them: their errors make a covariate less useful than its realized values
+    suggest. Without a ``horizon`` on the prior, a forecast is an archive of
+    forecasts at a fixed lead, with stationary AR(1) errors. With one, the
+    errors after the forecast origin are those of a single forecast run: fresh,
+    and growing with the lead time. The forecast replaces the emitted channel
+    only; the target responds to the realized series.
+
+    Used by ``forecast`` of :class:`RegressionSpec`,
+    :class:`FixedRegressionSpec`, :class:`CoupledSpec` and :class:`EnergySpec`,
+    and by ``target_forecast`` of :class:`RegressionSpec`. Covariates whose
+    ``scale`` is not ``'window'`` (events, setpoints and prices) are set in
+    advance rather than forecast, and stay as they are. :class:`VARXSpec` has
+    no forecasts: its oracle needs the realized regressors.
+
+    Args:
+        p (float): Probability that a covariate it can apply to is a forecast
+            (default: 1).
+        error (tuple[float, float]): Range of the error std relative to the
+            std of the series on the calibration window, log-uniform
+            (default: (0.05, 1)).
+        persistence (tuple[float, float]): Range of the AR(1) coefficient of
+            the errors (default: (0, 0.97)).
+        growth (tuple[float, float]): Range of the growth of the error
+            variance over the horizon: at its end the variance is
+            ``1 + growth`` times that before the origin (default: (0, 4)).
+        p_bias (float): Probability of a miscalibrated forecast, with a gain
+            and an offset (default: 0.3).
+        gain (tuple[float, float]): Range of the gain on the deviations from
+            the mean (default: (0.8, 1.2)).
+        offset (float): Std of the offset, relative to the std of the series
+            (default: 0.3).
+
+    Example:
+        >>> weather = ForecastSpec(error=(0.1, 0.3), p_bias=0.0)
+        >>> prior = GroupPrior(
+        ...     mechanism=RegressionSpec(forecast=weather), horizon=(24, 24)
+        ... )
+    """
+
+    p: float = Field(default=1.0, ge=0.0, le=1.0)
+    error: tuple[float, float] = (0.05, 1.0)
+    persistence: tuple[float, float] = (0.0, 0.97)
+    growth: tuple[float, float] = (0.0, 4.0)
+    p_bias: float = Field(default=0.3, ge=0.0, le=1.0)
+    gain: tuple[float, float] = (0.8, 1.2)
+    offset: float = Field(default=0.3, ge=0.0)
+
+    @model_validator(mode="after")
+    def _check(self) -> ForecastSpec:
+        for name in ("error", "gain"):
+            lo, hi = getattr(self, name)
+            if not 0 < lo <= hi:
+                raise ValueError(f"{name} must satisfy 0 < low <= high")
+        _check_range("persistence", self.persistence, 0.0, 0.99)
+        _check_range("growth", self.growth, 0.0, np.inf)
+        return self
+
+
 class RegressionSpec(_Spec):
     """Random structural regression of one target on sampled covariates.
 
@@ -690,17 +746,14 @@ class RegressionSpec(_Spec):
       last informative covariates in this order: a closure flag that shuts the
       target down (``p_closure``), a capacity that caps a non-negative target
       (``p_capacity``), and a forecast of the target itself
-      (``p_target_forecast``);
+      (``target_forecast``);
     - **observation**: known-future covariates that are forecasts rather than
-      the realized driver (``p_issued``), informative or not, and
+      the realized driver (``forecast``), informative or not, and
       non-negative targets observed as counts (``p_count``).
 
-    Issued forecasts carry autocorrelated errors with a relative standard
-    deviation drawn from ``forecast_error``, sometimes a wrong gain and
-    offset, and, when the prior has a ``horizon``, errors after the origin
-    that are fresh and grow with the lead time. A forecast of the target
-    carries information about its future on purpose: it teaches a model to use
-    such covariates.
+    See :class:`ForecastSpec` for the errors of forecasts. A forecast of the
+    target carries information about its future on purpose: it teaches a model
+    to use such covariates.
 
     Args:
         target_pool (list[GeneratorSpec]): Target base dynamics (default:
@@ -770,13 +823,10 @@ class RegressionSpec(_Spec):
             relative to the mean target (default: (0.6, 1.6)).
         capacity_pool (list[GeneratorSpec]): Non-negative capacities
             (default: :func:`default_capacity_pool`).
-        p_target_forecast (float): Probability of a known-future forecast of
-            the target (default: 0).
-        p_issued (float): Probability that a known-future covariate with
-            ``scale='window'`` is a forecast of the driver (default: 0).
-        forecast_error (tuple[float, float]): Range of the error std of
-            issued forecasts relative to the forecast series, log-uniform
-            (default: (0.05, 1)).
+        target_forecast (ForecastSpec | None): A known-future forecast of the
+            target, in a group with probability ``p`` (default: None).
+        forecast (ForecastSpec | None): Known-future covariates that are
+            forecasts of their driver (default: None).
         p_count (float): Probability that a non-negative target is observed
             as Poisson or negative-binomial counts (default: 0).
         count_mean (tuple[float, float]): Range of the mean count on the
@@ -801,9 +851,8 @@ class RegressionSpec(_Spec):
             "p_capacity",
             "capacity_ratio",
             "capacity_pool",
-            "p_target_forecast",
-            "p_issued",
-            "forecast_error",
+            "target_forecast",
+            "forecast",
             "p_count",
             "count_mean",
         }
@@ -853,9 +902,8 @@ class RegressionSpec(_Spec):
     capacity_pool: tuple[GeneratorSpec, ...] = Field(
         default_factory=lambda: tuple(default_capacity_pool())
     )
-    p_target_forecast: float = Field(default=0.0, ge=0.0, le=1.0)
-    p_issued: float = Field(default=0.0, ge=0.0, le=1.0)
-    forecast_error: tuple[float, float] = (0.05, 1.0)
+    target_forecast: ForecastSpec | None = None
+    forecast: ForecastSpec | None = None
     p_count: float = Field(default=0.0, ge=0.0, le=1.0)
     count_mean: tuple[float, float] = (0.5, 50.0)
 
@@ -889,7 +937,7 @@ class RegressionSpec(_Spec):
         _check_range("rebound", self.rebound, 0.0, 1.0)
         _check_range("modulation_depth", self.modulation_depth, 0.0, 1.0)
         _check_range("closure_level", self.closure_level, 0.0, 1.0)
-        for name in ("capacity_ratio", "forecast_error", "count_mean"):
+        for name in ("capacity_ratio", "count_mean"):
             lo, hi = getattr(self, name)
             if not 0 < lo <= hi:
                 raise ValueError(f"{name} must satisfy 0 < low <= high")
@@ -942,7 +990,11 @@ class FixedRegressionSpec(_Spec):
         n_distractors (int): Uninformative covariates (default: 0).
         role (str): Role of every covariate, 'future' or 'past'
             (default: 'future').
+        forecast (ForecastSpec | None): Known-future covariates that are
+            forecasts of their driver; needs ``role='future'`` (default: None).
     """
+
+    _optional: ClassVar[frozenset[str]] = frozenset({"forecast"})
 
     kind: Literal["fixed"] = "fixed"
     drivers: tuple[GeneratorSpec, ...]
@@ -953,11 +1005,14 @@ class FixedRegressionSpec(_Spec):
     target: GeneratorSpec | None = None
     n_distractors: int = Field(default=0, ge=0)
     role: Role = "future"
+    forecast: ForecastSpec | None = None
 
     @model_validator(mode="after")
     def _check(self) -> FixedRegressionSpec:
         if not self.drivers:
             raise ValueError("drivers must not be empty")
+        if self.forecast is not None and self.role != "future":
+            raise ValueError("forecast needs role='future'")
         for term in self.terms:
             if max(term.drivers()) >= len(self.drivers):
                 raise ValueError("a term references a driver that does not exist")
@@ -1039,7 +1094,12 @@ class CoupledSpec(_Spec):
             'leadlag' coupling (default: 'all').
         p_known_future (float): Probability that a covariate is known in the
             future under ``targets='one'`` and ``'followers'`` (default: 0.5).
+        forecast (ForecastSpec | None): Known-future covariates that are
+            forecasts of their channel; needs covariates, so not
+            ``targets='all'`` (default: None).
     """
+
+    _optional: ClassVar[frozenset[str]] = frozenset({"forecast"})
 
     kind: Literal["coupled"] = "coupled"
     base_pool: tuple[GeneratorSpec, ...] = Field(
@@ -1053,6 +1113,7 @@ class CoupledSpec(_Spec):
     p_leadlag: float = Field(default=0.5, ge=0.0, le=1.0)
     targets: Literal["all", "one", "followers"] = "all"
     p_known_future: float = Field(default=0.5, ge=0.0, le=1.0)
+    forecast: ForecastSpec | None = None
 
     @model_validator(mode="after")
     def _check(self) -> CoupledSpec:
@@ -1062,6 +1123,8 @@ class CoupledSpec(_Spec):
             raise ValueError("couplings must not be empty")
         if self.targets == "followers" and "leadlag" not in self.couplings:
             raise ValueError("targets='followers' needs the 'leadlag' coupling")
+        if self.forecast is not None and self.targets == "all":
+            raise ValueError("forecast needs targets='one' or 'followers'")
         lo, hi = self.n_channels
         if not 1 <= lo <= hi:
             raise ValueError("n_channels must satisfy 1 <= low <= high")
@@ -1223,9 +1286,9 @@ class EnergySpec(_Spec):
     - ``"wind"``: a power curve with cut-in, rated and cut-out speeds;
     - ``"price"``: a convex supply curve on load net of wind and solar.
 
-    A covariate known in the future is an issued *forecast*; one that is not
+    A covariate known in the future is a *forecast*; one that is not
     (probability ``1 - p_known_future``) is the past-only measurement. One
-    forecast system covers the group: errors enter the latent weather, and
+    forecast system (:class:`ForecastSpec`) covers the group: errors enter the latent weather, and
     derived covariates (irradiance, wind speed, the load and renewables
     forecasts of a price group) follow from the forecast weather, so they are
     consistent with each other. With a ``horizon`` on the prior, errors after
@@ -1245,10 +1308,11 @@ class EnergySpec(_Spec):
             enters the target's response (default: (1, 3)).
         n_distractors (tuple[int, int]): Inclusive range of the covariates of
             an unrelated site (default: (0, 1)).
-        p_known_future (float): Probability that a covariate is an issued
-            forecast (default: 0.9).
-        forecast_error (tuple[float, float]): Range of the error std relative
-            to the forecast variable, log-uniform (default: (0.05, 0.6)).
+        p_known_future (float): Probability that a covariate is known in the
+            future (default: 0.9).
+        forecast (ForecastSpec | None): The group's forecast system. Its ``p``
+            is per group; without forecasts, known-future covariates are the
+            realized weather (default: ``ForecastSpec(error=(0.05, 0.6))``).
         noise (tuple[float, float]): Range of the target noise relative to its
             level (load, solar, wind) or std (price) (default: (0.005, 0.05)).
         log10_scale (tuple[float, float]): Range of the log10 unit of load,
@@ -1260,7 +1324,7 @@ class EnergySpec(_Spec):
     n_covariates: tuple[int, int] = (1, 3)
     n_distractors: tuple[int, int] = (0, 1)
     p_known_future: float = Field(default=0.9, ge=0.0, le=1.0)
-    forecast_error: tuple[float, float] = (0.05, 0.6)
+    forecast: ForecastSpec | None = ForecastSpec(error=(0.05, 0.6))
     noise: tuple[float, float] = (0.005, 0.05)
     log10_scale: tuple[float, float] = (0.0, 4.0)
 
@@ -1272,8 +1336,6 @@ class EnergySpec(_Spec):
             raise ValueError("n_covariates must satisfy 1 <= low <= high")
         if not 0 <= self.n_distractors[0] <= self.n_distractors[1]:
             raise ValueError("n_distractors must satisfy 0 <= low <= high")
-        if not 0 < self.forecast_error[0] <= self.forecast_error[1]:
-            raise ValueError("forecast_error must satisfy 0 < low <= high")
         _check_range("noise", self.noise, 0.0, 1.0)
         _check_range("log10_scale", self.log10_scale, -6.0, 7.0)
         return self
@@ -3447,11 +3509,13 @@ def _draw_options(
     # A closed target stays closed whatever the capacity: apply switches last
     rules.reverse()
     target_forecast = None
-    if left and rng.random() < spec.p_target_forecast:
-        left -= 1
-        target_forecast = left
-        roles[left] = "future"
-        issued[left] = _draw_issue(spec.forecast_error, rng)
+    if left:
+        config = _draw_forecast(spec.target_forecast, rng)
+        if config is not None:
+            left -= 1
+            target_forecast = left
+            roles[left] = "future"
+            issued[left] = config
 
     edges, modulators = [], []
     n_cov = len(driver_specs)
@@ -3489,11 +3553,8 @@ def _draw_options(
             )
 
     special = {r.driver for r in rules} | {target_forecast}
-    for j in range(n_cov):
-        if j in special or roles[j] != "future" or driver_specs[j].scale != "window":
-            continue
-        if rng.random() < spec.p_issued:
-            issued[j] = _draw_issue(spec.forecast_error, rng)
+    eligible = [j for j in range(n_cov) if j not in special and roles[j] == "future"]
+    issued |= _draw_forecasts(spec.forecast, rng, driver_specs, eligible)
     count = None
     if nonnegative and rng.random() < spec.p_count:
         lo, hi = np.log(spec.count_mean)
@@ -3520,17 +3581,42 @@ def _pick(pool: Sequence[GeneratorSpec], rng: np.random.Generator) -> GeneratorS
     return pool[int(rng.integers(len(pool)))]
 
 
-def _draw_issue(error: tuple[float, float], rng: np.random.Generator) -> dict[str, Any]:
+def _draw_issue(spec: ForecastSpec, rng: np.random.Generator) -> dict[str, Any]:
     """Configuration of one issued forecast."""
-    biased = rng.random() < _P_ISSUE_BIAS
+    biased = rng.random() < spec.p_bias
     return {
-        "error": float(np.exp(rng.uniform(*np.log(error)))),
-        "phi": float(rng.uniform(*_ISSUE_PHI)),
-        "growth": float(rng.uniform(*_ISSUE_GROWTH)),
-        "gain": float(rng.uniform(*_ISSUE_GAIN)) if biased else 1.0,
-        "offset": float(rng.normal(0.0, _ISSUE_OFFSET)) if biased else 0.0,
+        "error": float(np.exp(rng.uniform(*np.log(spec.error)))),
+        "phi": float(rng.uniform(*spec.persistence)),
+        "growth": float(rng.uniform(*spec.growth)),
+        "gain": float(rng.uniform(*spec.gain)) if biased else 1.0,
+        "offset": float(rng.normal(0.0, spec.offset)) if biased else 0.0,
         "seed": _seeds(rng, 1)[0],
     }
+
+
+def _draw_forecast(
+    spec: ForecastSpec | None, rng: np.random.Generator
+) -> dict[str, Any] | None:
+    """An issued forecast with the probability of ``spec``. Draws once without
+    one, so that asking for forecasts leaves other draws in place."""
+    chosen = rng.random()
+    if spec is None or chosen >= spec.p:
+        return None
+    return _draw_issue(spec, rng)
+
+
+def _draw_forecasts(
+    spec: ForecastSpec | None,
+    rng: np.random.Generator,
+    specs: Sequence[GeneratorSpec],
+    known_future: Sequence[int],
+) -> dict[int, dict[str, Any]]:
+    """The issued forecasts among the known-future covariates ``known_future``,
+    drawn from ``specs``."""
+    drawn = {
+        j: _draw_forecast(spec, rng) for j in known_future if specs[j].scale == "window"
+    }
+    return {j: config for j, config in drawn.items() if config is not None}
 
 
 def _issue(
@@ -3558,6 +3644,22 @@ def _issue(
         errors[origin:] = fresh * np.sqrt(1.0 + config["growth"] * lead)
     centered = config["gain"] * (truth - mean) + config["offset"] * std
     return mean + centered + config["error"] * std * errors
+
+
+def _issue_row(
+    latent: np.ndarray,
+    row: int,
+    truth: np.ndarray,
+    window: int,
+    plan: _Plan,
+    burn_in: int,
+    config: dict[str, Any],
+) -> None:
+    """Replace the emitted window of a latent channel by an issued forecast of
+    ``truth``, sized on its first ``window`` steps."""
+    mean, std = _window_stats(truth, window)
+    emitted = slice(burn_in, burn_in + plan.length)
+    latent[row, emitted] = _issue(truth[emitted], mean, std, plan.origin, config)
 
 
 def _window_stats(x: np.ndarray, burn_in: int) -> tuple[float, float]:
@@ -3632,6 +3734,9 @@ def _plan_fixed(
         "share": 0.0,
         "log_std": 0.0,
         "order": order,
+        "issued": _draw_forecasts(
+            spec.forecast, rng, specs, range(n_drv) if spec.role == "future" else ()
+        ),
         "request_channels": list(range(1, n_drv + 1))
         + ([0] if spec.target is not None else []),
         "base_fn": base_fn,
@@ -3729,10 +3834,7 @@ def _finish_regression(
     for j, config in d["issued"].items():
         of_target = j == d["target_forecast"]
         truth = expected if of_target else series[1 + j]
-        mean, std = _window_stats(truth, window if of_target else b)
-        latent[1 + j, b : b + length] = _issue(
-            truth[b : b + length], mean, std, plan.origin, config
-        )
+        _issue_row(latent, 1 + j, truth, window if of_target else b, plan, b, config)
     if (d["issued"] or factor is not None) and not _ok(latent[:, b : b + length]):
         return "observed channels not finite or too large"
     roles = ["target", *d["roles"]]
@@ -3817,6 +3919,10 @@ def _finish_fixed(
     n_drv = len(d["specs"])
     target = _round_target(comp["y"], d["support"], d["base_seed"])
     latent = np.vstack([target[None], *[s[None] for s in series[:n_drv]]])
+    for j, config in d["issued"].items():
+        _issue_row(latent, 1 + j, series[j], b, plan, b, config)
+    if d["issued"] and not _ok(latent[:, b : b + plan.length]):
+        return "observed channels not finite or too large"
     roles = ["target"] + [spec.role] * n_drv
     channels, out_roles, position = prior._emit(latent, roles, d["order"], plan.length)
     parts = _regression_parts(comp, b, plan.length, components)
@@ -3844,6 +3950,7 @@ def _finish_fixed(
                     "informative": j in used,
                     "spec": d["specs"][j].describe(),
                     "seed": d["seeds"][j],
+                    **({"issued": d["issued"][j]} if j in d["issued"] else {}),
                 }
                 for j in range(n_drv)
             ],
@@ -3916,6 +4023,12 @@ def _plan_coupled(
         "roles": roles,
         "target": target,
         "order": order,
+        "issued": _draw_forecasts(
+            spec.forecast,
+            rng,
+            [base_spec] * n,
+            [j for j, role in enumerate(roles) if role == "future"],
+        ),
         "request_channels": list(range(n)),
     }
     return _Plan(
@@ -3983,6 +4096,10 @@ def _finish_coupled(
     if logs_coupled and support.step is not None:
         # Zeros are the channel's own
         out = np.where(occurs, np.maximum(out, support.step), out)
+    for j, config in d["issued"].items():
+        _issue_row(out, j, out[j].copy(), b, plan, b, config)
+    if d["issued"] and not _ok(out[:, b:]):
+        return "observed channels not finite or too large"
     channels, out_roles, position = prior._emit(
         out, d["roles"], d["order"], plan.length
     )
@@ -4002,6 +4119,8 @@ def _finish_coupled(
         }
         if target is not None:
             entry["derived_from_target"] = target in ancestors[j]
+        if j in d["issued"]:
+            entry["issued"] = d["issued"][j]
         entries.append(entry)
     recipe = {
         "length": plan.length,
@@ -4184,13 +4303,14 @@ def _plan_energy(
         _ENERGY_WEATHER[int(rng.integers(len(_ENERGY_WEATHER)))] for _ in range(n_far)
     ]
     layout = [(kind, False) for kind in chosen[:n_cov]] + [(k, True) for k in far]
-    data = {
+    forecast = spec.forecast or ForecastSpec(p=0.0)
+    data: dict[str, Any] = {
         "target": target,
         "layout": layout,
         "roles": [
             "future" if rng.random() < spec.p_known_future else "past" for _ in layout
         ],
-        "issue": _draw_issue(spec.forecast_error, rng),
+        "issue": _draw_issue(forecast, rng),
         "noise": float(rng.uniform(*spec.noise)),
         "scale": float(10.0 ** rng.uniform(*spec.log10_scale)),
         "utc_offset": int(rng.integers(-11, 13)),
@@ -4198,6 +4318,9 @@ def _plan_energy(
         "order": rng.permutation(1 + len(layout)),
         "rng": rng,
     }
+    draw = np.random.default_rng([data["issue"]["seed"], _FORECAST_STREAM]).random()
+    if draw >= forecast.p:
+        data["issue"] = None
     return _Plan(gid, attempt, length, total, [], data, origin)
 
 
@@ -4251,6 +4374,8 @@ def _finish_energy(
 
     def issued(truth: Weather, stream: int) -> Weather:
         """The group's forecast system applied to a site's latent weather."""
+        if d["issue"] is None:
+            return truth
         fields = {}
         for k, name in enumerate(("cloud_z", "temperature", "wind_z")):
             x = getattr(truth, name)
@@ -4357,7 +4482,9 @@ def _finish_energy(
                 "variable": name,
                 "informative": informative[j],
                 "site": "unrelated" if distractor else "target",
-                "observed_as": "forecast" if role == "future" else "measurement",
+                "observed_as": "forecast"
+                if role == "future" and d["issue"] is not None
+                else "measurement",
             }
         )
     process = {
@@ -4432,7 +4559,11 @@ def _supports(mechanism: Mechanism, plan: _Plan) -> list[Support]:
     """The support of every channel, in latent order (before the shuffle)."""
     d = plan.data
     if mechanism.kind == "coupled":
-        return [d["base_spec"].support] * len(d["roles"])
+        support = d["base_spec"].support
+        return [
+            support.continuous if j in d["issued"] else support
+            for j in range(len(d["roles"]))
+        ]
     if mechanism.kind == "energy":
         target = _ENERGY_SUPPORTS[d["target"]].scaled(d["scale"])
         # Load net of the site's own solar generation can be negative
@@ -4445,7 +4576,7 @@ def _supports(mechanism: Mechanism, plan: _Plan) -> list[Support]:
         target = COUNT if d.get("count") is not None else d["support"]
         out = [target, *(spec.support for spec in specs)]
         for j in d.get("issued", {}):
-            forecasts_target = j == d["target_forecast"]
+            forecasts_target = j == d.get("target_forecast")
             out[1 + j] = (target if forecasts_target else out[1 + j]).continuous
         return out
     return [REAL] * len(d["order"])
