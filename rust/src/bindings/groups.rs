@@ -136,13 +136,15 @@ pub fn draw_series<'py>(
 /// Compose many groups' targets in parallel (see ``groups::compose``).
 ///
 /// Returns ``(y, effect, cal_mean, cal_std, center, scale, calibration,
-/// composition, ok, realized)``; ``y`` and ``effect`` follow ``base_offsets``,
-/// ``cal_mean`` and ``cal_std`` hold one value per driver in group order.
+/// composition, ok, realized, unit_scale, rule_reference)``; ``y`` and
+/// ``effect`` follow ``base_offsets``, ``cal_mean`` and ``cal_std`` hold one
+/// value per driver and ``rule_reference`` one per term, in group order.
 #[pyfunction]
 #[pyo3(signature = (
     base, base_offsets, drivers, n_drivers, term_offsets, kind, driver, partner, lag,
-    partner_lag, coef, param, adstock, persistence, target_ar, composition, share, log_std,
-    burn_in, calibrate, n_workers=0
+    partner_lag, coef, param, adstock, lead, period, modulator, depth, driver_scale,
+    persistence, target_ar, composition, share, log_std, positive, tail, burn_in, calibrate,
+    n_workers=0
 ))]
 pub fn compose_batch<'py>(
     py: Python<'py>,
@@ -159,11 +161,18 @@ pub fn compose_batch<'py>(
     coef: PyReadonlyArray1<'py, f64>,
     param: PyReadonlyArray1<'py, f64>,
     adstock: PyReadonlyArray1<'py, f64>,
+    lead: PyReadonlyArray1<'py, i64>,
+    period: PyReadonlyArray1<'py, f64>,
+    modulator: PyReadonlyArray1<'py, i64>,
+    depth: PyReadonlyArray1<'py, f64>,
+    driver_scale: PyReadonlyArray1<'py, u8>,
     persistence: PyReadonlyArray1<'py, f64>,
     target_ar: PyReadonlyArray1<'py, f64>,
     composition: PyReadonlyArray1<'py, i32>,
     share: PyReadonlyArray1<'py, f64>,
     log_std: PyReadonlyArray1<'py, f64>,
+    positive: PyReadonlyArray1<'py, u8>,
+    tail: PyReadonlyArray1<'py, i64>,
     burn_in: usize,
     calibrate: bool,
     n_workers: usize,
@@ -183,6 +192,8 @@ pub fn compose_batch<'py>(
         composition.len()?,
         share.len()?,
         log_std.len()?,
+        positive.len()?,
+        tail.len()?,
     ];
     if per_group.iter().any(|&n| n != g) {
         return Err(PyValueError::new_err(
@@ -197,6 +208,10 @@ pub fn compose_batch<'py>(
         coef.len()?,
         param.len()?,
         adstock.len()?,
+        lead.len()?,
+        period.len()?,
+        modulator.len()?,
+        depth.len()?,
     ];
     if per_term.iter().any(|&n| n != n_terms) {
         return Err(PyValueError::new_err(
@@ -207,6 +222,8 @@ pub fn compose_batch<'py>(
     // Driver offsets follow from per-group lengths and driver counts.
     let mut driver_offsets = Vec::with_capacity(g + 1);
     driver_offsets.push(0usize);
+    let mut row_offsets = Vec::with_capacity(g + 1);
+    row_offsets.push(0usize);
     for i in 0..g {
         let t_len = (bo[i + 1] - bo[i]) as usize;
         let k = usize::try_from(nd[i]).map_err(|_| PyValueError::new_err("negative n_drivers"))?;
@@ -215,11 +232,22 @@ pub fn compose_batch<'py>(
             .and_then(|size| driver_offsets[i].checked_add(size))
             .ok_or_else(|| PyValueError::new_err("driver sizes overflow"))?;
         driver_offsets.push(next);
+        row_offsets.push(row_offsets[i] + k);
     }
     if driver_offsets[g] != drivers.len() {
         return Err(PyValueError::new_err(
             "drivers length does not match lengths x n_drivers",
         ));
+    }
+
+    let driver_scale = driver_scale.as_slice()?;
+    if driver_scale.len() != row_offsets[g] {
+        return Err(PyValueError::new_err(
+            "driver_scale must have one entry per driver",
+        ));
+    }
+    if driver_scale.iter().any(|&m| m > groups::SCALE_RELATIVE) {
+        return Err(PyValueError::new_err("unknown driver scale"));
     }
 
     let (kind, driver, partner, lag, partner_lag) = (
@@ -230,20 +258,34 @@ pub fn compose_batch<'py>(
         partner_lag.as_slice()?,
     );
     let (coef, param, adstock) = (coef.as_slice()?, param.as_slice()?, adstock.as_slice()?);
+    let (lead, period, modulator, depth) = (
+        lead.as_slice()?,
+        period.as_slice()?,
+        modulator.as_slice()?,
+        depth.as_slice()?,
+    );
     let mut terms = Vec::with_capacity(n_terms);
     for gi in 0..g {
         let k = nd[gi];
         for ti in to[gi] as usize..to[gi + 1] as usize {
             let in_range = |i: i64| i >= 0 && i < k;
-            if !in_range(driver[ti]) || (partner[ti] >= 0 && !in_range(partner[ti])) {
+            if !in_range(driver[ti])
+                || (partner[ti] >= 0 && !in_range(partner[ti]))
+                || (modulator[ti] >= 0 && !in_range(modulator[ti]))
+            {
                 return Err(PyValueError::new_err(format!(
                     "term {ti} references a driver outside its group"
                 )));
             }
-            if lag[ti] < 0 || partner_lag[ti] < 0 {
-                return Err(PyValueError::new_err("lags must be non-negative"));
+            if lag[ti] < 0 || partner_lag[ti] < 0 || lead[ti] < 0 {
+                return Err(PyValueError::new_err("lags and leads must be non-negative"));
             }
-            if kind[ti] > groups::KIND_GATE {
+            if !period[ti].is_nan() && (adstock[ti].is_nan() || period[ti] < 2.0) {
+                return Err(PyValueError::new_err(
+                    "an oscillation needs a period of at least 2 steps and a decay",
+                ));
+            }
+            if kind[ti] > groups::KIND_CAPACITY {
                 return Err(PyValueError::new_err(format!(
                     "unknown term kind {}",
                     kind[ti]
@@ -264,6 +306,9 @@ pub fn compose_batch<'py>(
                 coef: coef[ti],
                 param: (!param[ti].is_nan()).then_some(param[ti]),
                 adstock: (!adstock[ti].is_nan()).then_some(adstock[ti]),
+                lead: lead[ti] as usize,
+                period: (!period[ti].is_nan()).then_some(period[ti]),
+                modulator: (modulator[ti] >= 0).then_some((modulator[ti] as usize, depth[ti])),
             });
         }
     }
@@ -275,6 +320,10 @@ pub fn compose_batch<'py>(
         share.as_slice()?,
         log_std.as_slice()?,
     );
+    let (positive, tail) = (positive.as_slice()?, tail.as_slice()?);
+    if tail.iter().any(|&n| n < 0) {
+        return Err(PyValueError::new_err("tail must be non-negative"));
+    }
     let inputs: Vec<groups::ComposeInput> = (0..g)
         .map(|gi| groups::ComposeInput {
             base: &base[bo[gi] as usize..bo[gi + 1] as usize],
@@ -286,6 +335,9 @@ pub fn compose_batch<'py>(
             composition: composition[gi],
             share: share[gi],
             log_std: log_std[gi],
+            driver_scale: &driver_scale[row_offsets[gi]..row_offsets[gi + 1]],
+            positive: positive[gi] != 0,
+            tail: tail[gi] as usize,
         })
         .collect();
 
@@ -303,6 +355,8 @@ pub fn compose_batch<'py>(
     let mut comp = Vec::with_capacity(g);
     let mut ok = Vec::with_capacity(g);
     let mut realized = Vec::with_capacity(g);
+    let mut unit_scale = Vec::with_capacity(g);
+    let mut rule_reference = Vec::with_capacity(n_terms);
     for out in outputs {
         y.extend_from_slice(&out.y);
         effect.extend_from_slice(&out.effect);
@@ -314,6 +368,8 @@ pub fn compose_batch<'py>(
         comp.push(out.composition);
         ok.push(u8::from(out.ok));
         realized.push(out.realized);
+        unit_scale.push(out.unit_scale);
+        rule_reference.extend_from_slice(&out.rule_reference);
     }
     PyTuple::new(
         py,
@@ -328,6 +384,8 @@ pub fn compose_batch<'py>(
             PyArray1::from_vec(py, comp).into_any(),
             PyArray1::from_vec(py, ok).into_any(),
             PyArray1::from_vec(py, realized).into_any(),
+            PyArray1::from_vec(py, unit_scale).into_any(),
+            PyArray1::from_vec(py, rule_reference).into_any(),
         ],
     )
 }

@@ -1,0 +1,319 @@
+//! Covariate-shaped series: events, step levels, prices and schedules.
+//!
+//! Every kernel samples its own configuration (rates, durations, levels) from
+//! the given ranges once per series, so one generator covers a family of
+//! covariates.
+
+use crate::rng::SfRng;
+
+/// Uniform draw in `[lo, hi]`; `lo` when the range is a point.
+fn uniform(rng: &mut SfRng, lo: f64, hi: f64) -> f64 {
+    let u = rng.uniform01();
+    lo + (hi - lo) * u
+}
+
+/// Log-uniform draw in `[lo, hi]`, both positive.
+fn log_uniform(rng: &mut SfRng, lo: f64, hi: f64) -> f64 {
+    uniform(rng, lo.ln(), hi.ln()).exp()
+}
+
+/// Uniform integer in `[lo, hi]`, both ends inclusive.
+fn integer(rng: &mut SfRng, lo: usize, hi: usize) -> usize {
+    lo + rng.below((hi - lo + 1) as u64) as usize
+}
+
+/// Geometric run length of at least one step with the given mean.
+fn run_length(rng: &mut SfRng, mean: f64) -> usize {
+    if mean <= 1.0 {
+        return 1;
+    }
+    let u = 1.0 - rng.uniform01();
+    let steps = (u.ln() / (1.0 - 1.0 / mean).ln()).ceil();
+    steps.clamp(1.0, 1e12) as usize
+}
+
+/// Alternate off and on runs of geometric length, from the stationary state.
+///
+/// `share` is the long-run share of on steps and `duration` the mean on run.
+/// `on(start, stop)` is called for every on run, clipped to the series.
+fn alternate(
+    rng: &mut SfRng,
+    n: usize,
+    share: f64,
+    duration: f64,
+    mut on: impl FnMut(&mut SfRng, usize, usize),
+) {
+    if share <= 0.0 {
+        return;
+    }
+    let duration = duration.max(1.0);
+    // An off run has at least one step, which bounds the share for short events.
+    let gap = (duration * (1.0 - share) / share).max(1.0);
+    let mut active = rng.uniform01() < share;
+    let mut t = 0usize;
+    while t < n {
+        let len = run_length(rng, if active { duration } else { gap });
+        let stop = t.saturating_add(len).min(n);
+        if active {
+            on(rng, t, stop);
+        }
+        t = stop;
+        active = !active;
+    }
+}
+
+/// Events: 0 at rest, the event's depth while active.
+///
+/// `share` and `duration` are ranges; `depth` is drawn per event. With
+/// `period > 0` events recur every `period` steps at a random phase and
+/// `share` is not used.
+pub fn event(
+    out: &mut [f64],
+    share: (f64, f64),
+    duration: (f64, f64),
+    depth: (f64, f64),
+    period: usize,
+    seed: u64,
+) {
+    let mut rng = SfRng::new(seed);
+    out.fill(0.0);
+    let n = out.len();
+    let share = uniform(&mut rng, share.0, share.1);
+    let duration = log_uniform(&mut rng, duration.0, duration.1);
+    if period > 0 {
+        let width = (duration.round() as usize).clamp(1, period);
+        let phase = integer(&mut rng, 0, period - 1);
+        let mut size = uniform(&mut rng, depth.0, depth.1);
+        for (t, v) in out.iter_mut().enumerate() {
+            let position = (t + phase) % period;
+            if position == 0 {
+                size = uniform(&mut rng, depth.0, depth.1);
+            }
+            if position < width {
+                *v = size;
+            }
+        }
+        return;
+    }
+    alternate(&mut rng, n, share, duration, |rng, start, stop| {
+        let size = uniform(rng, depth.0, depth.1);
+        out[start..stop].fill(size);
+    });
+}
+
+pub const LEVELS_NORMAL: i32 = 0;
+pub const LEVELS_BINARY: i32 = 1;
+pub const LEVELS_WALK: i32 = 2;
+pub const LEVELS_LOGNORMAL: i32 = 3;
+
+/// Piecewise-constant levels held for geometric times.
+///
+/// `hold` is the range of the mean hold time. Levels are independent normal,
+/// binary (0 or 1), a random walk, or independent log-normal, with standard
+/// deviation `std` (of the step, for the walk; of the log, for log-normal).
+/// A trailing mean over `ramp` steps turns jumps into ramps.
+pub fn step(
+    out: &mut [f64],
+    hold: (f64, f64),
+    levels: i32,
+    std: f64,
+    ramp: (usize, usize),
+    seed: u64,
+) {
+    let mut rng = SfRng::new(seed);
+    let n = out.len();
+    let hold = log_uniform(&mut rng, hold.0, hold.1);
+    let ramp = integer(&mut rng, ramp.0, ramp.1).max(1);
+    let mut level = 0.0;
+    let mut t = 0usize;
+    while t < n {
+        level = match levels {
+            LEVELS_BINARY => f64::from(u8::from(rng.uniform01() < 0.5)),
+            LEVELS_WALK => level + std * rng.standard_normal(),
+            LEVELS_LOGNORMAL => (std * rng.standard_normal()).exp(),
+            _ => std * rng.standard_normal(),
+        };
+        let stop = t.saturating_add(run_length(&mut rng, hold)).min(n);
+        out[t..stop].fill(level);
+        t = stop;
+    }
+    if ramp > 1 && n > 0 {
+        let raw = out.to_vec();
+        // Sums over a window that holds the first level before the start.
+        let mut sum = raw[0] * ramp as f64;
+        for t in 0..n {
+            sum += raw[t] - raw[t.saturating_sub(ramp)];
+            out[t] = sum / ramp as f64;
+        }
+    }
+}
+
+/// Configuration ranges of [`price`].
+pub struct PriceRanges {
+    pub price: (f64, f64),
+    pub change_rate: (f64, f64),
+    pub change_std: f64,
+    pub promo_share: (f64, f64),
+    pub promo_duration: (f64, f64),
+    pub discount: (f64, f64),
+    /// Decimals of the listed price; negative keeps it unrounded.
+    pub decimals: i32,
+}
+
+/// A regular price with rare log-normal changes and temporary discounts.
+pub fn price(out: &mut [f64], ranges: &PriceRanges, seed: u64) {
+    let mut rng = SfRng::new(seed);
+    let n = out.len();
+    let level = log_uniform(&mut rng, ranges.price.0, ranges.price.1);
+    let rate = uniform(&mut rng, ranges.change_rate.0, ranges.change_rate.1);
+    let share = uniform(&mut rng, ranges.promo_share.0, ranges.promo_share.1);
+    let duration = log_uniform(&mut rng, ranges.promo_duration.0, ranges.promo_duration.1);
+    let mut log_price = level.ln();
+    for v in out.iter_mut() {
+        if rng.uniform01() < rate {
+            log_price += ranges.change_std * rng.standard_normal();
+        }
+        *v = log_price.exp();
+    }
+    alternate(&mut rng, n, share, duration, |rng, start, stop| {
+        let cut = uniform(rng, ranges.discount.0, ranges.discount.1);
+        out[start..stop].iter_mut().for_each(|v| *v *= 1.0 - cut);
+    });
+    if ranges.decimals >= 0 {
+        let unit = 10f64.powi(ranges.decimals);
+        // A listed price never rounds to zero.
+        out.iter_mut()
+            .for_each(|v| *v = ((*v * unit).round() / unit).max(1.0 / unit));
+    }
+}
+
+/// A repeating schedule of integer levels: segments of a period, some closed.
+///
+/// The period is cut into `segments` pieces, each at `round(peak * share)`
+/// with a uniform share, or closed (0) with probability `p_closed`; one
+/// segment always runs at the peak. With probability `p_change` the peak is
+/// redrawn once, at a uniform time.
+pub fn schedule(
+    out: &mut [f64],
+    period: usize,
+    segments: (usize, usize),
+    peak: (usize, usize),
+    p_closed: f64,
+    p_change: f64,
+    seed: u64,
+) {
+    let mut rng = SfRng::new(seed);
+    let n = out.len();
+    let period = period.max(1);
+    let count = integer(&mut rng, segments.0, segments.1).clamp(1, period);
+    // Distinct cut points in 1..period, by a partial Fisher-Yates shuffle.
+    let mut points: Vec<usize> = (1..period).collect();
+    for i in 0..count - 1 {
+        let j = integer(&mut rng, i, points.len() - 1);
+        points.swap(i, j);
+    }
+    let mut cuts = points[..count - 1].to_vec();
+    cuts.sort_unstable();
+    let mut shares: Vec<f64> = (0..count)
+        .map(|_| {
+            let share = rng.uniform01();
+            if rng.uniform01() < p_closed {
+                0.0
+            } else {
+                share
+            }
+        })
+        .collect();
+    let top = integer(&mut rng, 0, count - 1);
+    shares[top] = 1.0;
+    let phase = integer(&mut rng, 0, period - 1);
+    let first = integer(&mut rng, peak.0, peak.1) as f64;
+    let changes = rng.uniform01() < p_change;
+    let at = (rng.uniform01() * n as f64) as usize;
+    let second = integer(&mut rng, peak.0, peak.1) as f64;
+    for (t, v) in out.iter_mut().enumerate() {
+        let position = (t + phase) % period;
+        let segment = cuts.partition_point(|&c| c <= position);
+        let level = if changes && t >= at { second } else { first };
+        *v = (level * shares[segment]).round();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_share_and_duration_match() {
+        let mut out = vec![0.0; 400_000];
+        event(&mut out, (0.1, 0.1), (8.0, 8.0), (1.0, 1.0), 0, 3);
+        assert!(out.iter().all(|v| *v == 0.0 || *v == 1.0));
+        let on: f64 = out.iter().sum();
+        let runs = out
+            .windows(2)
+            .filter(|w| w[0] == 0.0 && w[1] == 1.0)
+            .count();
+        assert!((on / out.len() as f64 - 0.1).abs() < 0.01);
+        assert!((on / runs as f64 - 8.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn periodic_events_repeat() {
+        let mut out = vec![0.0; 96];
+        event(&mut out, (0.1, 0.1), (3.0, 3.0), (1.0, 1.0), 24, 5);
+        assert_eq!(out[..72], out[24..]);
+        assert_eq!(out[..24].iter().sum::<f64>(), 3.0);
+    }
+
+    #[test]
+    fn zero_share_has_no_events() {
+        let mut out = vec![1.0; 100];
+        event(&mut out, (0.0, 0.0), (1.0, 4.0), (1.0, 1.0), 0, 1);
+        assert!(out.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn step_holds_and_ramps() {
+        let mut jumps = vec![0.0; 5000];
+        let mut ramps = vec![0.0; 5000];
+        step(&mut jumps, (50.0, 50.0), LEVELS_NORMAL, 1.0, (1, 1), 7);
+        step(&mut ramps, (50.0, 50.0), LEVELS_NORMAL, 1.0, (10, 10), 7);
+        let changes = jumps.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!((60..140).contains(&changes), "{changes}");
+        // Trailing mean of the held levels (same seed, same levels).
+        let expected: f64 = jumps[991..1001].iter().sum::<f64>() / 10.0;
+        assert!((ramps[1000] - expected).abs() < 1e-9);
+        assert!((ramps[0] - jumps[0]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn price_is_positive_and_discounted() {
+        let ranges = PriceRanges {
+            price: (10.0, 10.0),
+            change_rate: (0.0, 0.0),
+            change_std: 0.1,
+            promo_share: (0.2, 0.2),
+            promo_duration: (5.0, 5.0),
+            discount: (0.25, 0.25),
+            decimals: 2,
+        };
+        let mut out = vec![0.0; 2000];
+        price(&mut out, &ranges, 11);
+        assert!(out.iter().all(|v| *v == 10.0 || *v == 7.5));
+        assert!(out.contains(&7.5) && out.contains(&10.0));
+    }
+
+    #[test]
+    fn schedule_repeats_and_reaches_its_peak() {
+        for seed in 0..50 {
+            let mut out = vec![0.0; 24 * 4];
+            schedule(&mut out, 24, (2, 6), (1, 12), 0.3, 0.0, seed);
+            assert_eq!(out[..72], out[24..]);
+            assert!(out.iter().copied().fold(0.0, f64::max) >= 1.0);
+            assert!(out.iter().all(|v| v.fract() == 0.0));
+        }
+        let mut out = vec![0.0; 10];
+        schedule(&mut out, 1, (1, 6), (2, 2), 0.3, 0.0, 1);
+        assert!(out.iter().all(|v| *v == 2.0));
+    }
+}

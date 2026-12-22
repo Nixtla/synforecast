@@ -1,3 +1,4 @@
+pub mod covariates;
 pub mod domain;
 pub mod kernel_synth;
 pub mod mar;

@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 use rayon::prelude::*;
 
 use crate::generators::{
-    domain, kernel_synth, mar, multivariate, statistical, stochastic, tcm, tsi, volatility,
+    covariates, domain, kernel_synth, mar, multivariate, statistical, stochastic, tcm, tsi,
+    volatility,
 };
 use crate::overlays::{apply_overlays, OverlayPlan};
 
@@ -59,6 +60,10 @@ pub const GEN_TSI: i32 = 28;
 pub const GEN_TCM: i32 = 29;
 pub const GEN_MAR: i32 = 30;
 pub const GEN_KERNEL_SYNTH: i32 = 31;
+pub const GEN_EVENT: i32 = 32;
+pub const GEN_STEP: i32 = 33;
+pub const GEN_PRICE: i32 = 34;
+pub const GEN_SCHEDULE: i32 = 35;
 
 /// Per-series result returned from batch generation.
 #[derive(Debug)]
@@ -321,6 +326,62 @@ pub(crate) fn dispatch_generator(
                 sp[9] as i32,
                 sp[10],
                 sp[11],
+                seed,
+            );
+        }
+        GEN_EVENT => {
+            // sp: [share_lo, share_hi, duration_lo, duration_hi, depth_lo,
+            //      depth_hi, period (0: aperiodic)]
+            check_params!(sp, 7, ap, 0, "event");
+            covariates::event(
+                out,
+                (sp[0], sp[1]),
+                (sp[2], sp[3]),
+                (sp[4], sp[5]),
+                sp[6] as usize,
+                seed,
+            );
+        }
+        GEN_STEP => {
+            // sp: [hold_lo, hold_hi, levels_id, level_std, ramp_lo, ramp_hi]
+            check_params!(sp, 6, ap, 0, "step");
+            covariates::step(
+                out,
+                (sp[0], sp[1]),
+                sp[2] as i32,
+                sp[3],
+                (sp[4] as usize, sp[5] as usize),
+                seed,
+            );
+        }
+        GEN_PRICE => {
+            // sp: [price_lo, price_hi, change_rate_lo, change_rate_hi,
+            //      change_std, promo_share_lo, promo_share_hi,
+            //      promo_duration_lo, promo_duration_hi, discount_lo,
+            //      discount_hi, decimals (-1: unrounded)]
+            check_params!(sp, 12, ap, 0, "price");
+            let ranges = covariates::PriceRanges {
+                price: (sp[0], sp[1]),
+                change_rate: (sp[2], sp[3]),
+                change_std: sp[4],
+                promo_share: (sp[5], sp[6]),
+                promo_duration: (sp[7], sp[8]),
+                discount: (sp[9], sp[10]),
+                decimals: sp[11] as i32,
+            };
+            covariates::price(out, &ranges, seed);
+        }
+        GEN_SCHEDULE => {
+            // sp: [period, segments_lo, segments_hi, peak_lo, peak_hi,
+            //      p_closed, p_change]
+            check_params!(sp, 7, ap, 0, "schedule");
+            covariates::schedule(
+                out,
+                sp[0] as usize,
+                (sp[1] as usize, sp[2] as usize),
+                (sp[3] as usize, sp[4] as usize),
+                sp[5],
+                sp[6],
                 seed,
             );
         }
@@ -1038,6 +1099,24 @@ mod tests {
                     1000.0, 0.03, 0.4, 3.5, 0.3, 0.03, 0.4, 3.5, 1.0, 0.0, 0.05, 0.0,
                 ],
                 "clickstream",
+            ),
+            (
+                GEN_EVENT,
+                vec![0.02, 0.15, 1.0, 24.0, 1.0, 1.0, 0.0],
+                "event",
+            ),
+            (GEN_STEP, vec![20.0, 200.0, 0.0, 1.0, 1.0, 1.0], "step"),
+            (
+                GEN_PRICE,
+                vec![
+                    1.0, 100.0, 0.002, 0.02, 0.05, 0.03, 0.2, 3.0, 14.0, 0.1, 0.4, 2.0,
+                ],
+                "price",
+            ),
+            (
+                GEN_SCHEDULE,
+                vec![24.0, 2.0, 6.0, 1.0, 12.0, 0.3, 0.3],
+                "schedule",
             ),
         ];
 

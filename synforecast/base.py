@@ -88,6 +88,10 @@ _GEN_TYPE_MAP: dict[str, int] = {
     "TCMGenerator": 29,
     "MARGenerator": 30,
     "KernelSynthGenerator": 31,
+    "EventGenerator": 32,
+    "StepGenerator": 33,
+    "PriceGenerator": 34,
+    "ScheduleGenerator": 35,
 }
 
 

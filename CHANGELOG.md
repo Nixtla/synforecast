@@ -4,17 +4,37 @@
 
 ### Added
 
-- `synforecast.simons_covariates` (opt-in, needs scipy): a port of the
-  Simons TSFM recipe's synthetic covariate curriculum. Five effect families
-  (`generic`, `classical`, `energy`, `retail`, `lagged`; `families.make_task`),
-  synthetic covariate effects on base windows (`synthetic_window`, the
-  stage-3/4 covariate pass), 32-slot effect rows (`effect_row`,
-  `EffectRowStream`), covariate roles, end blocks and future cuts on coupled
-  groups (`RolePlanner`, with `structure_from_recipes` for `CoupledSpec`
-  lead-lag recipes and `role_meta_from_roles` for `GroupPrior` roles) and the per-stage curriculum (`CovariateCurriculum.from_simons_stage`).
-  The numpy random stream is consumed as in the reference, so the same seed and
-  base windows give bitwise-equal outputs. Nothing is imported by default;
-  existing draws are unchanged.
+- Covariate mechanisms in `GroupPrior`, all off by default: with an option
+  off, draws, recipes and fingerprints are unchanged.
+  - `RegressionSpec` response shapes: effects that anticipate a known-future
+    covariate (`p_lead`), damped oscillations (`p_oscillation`), rebounds
+    (`p_rebound`), time-varying coefficients (`p_modulation`), and the edge
+    kinds `vshape` and `difference`.
+  - `RegressionSpec` rules and observation: closure flags (`p_closure`),
+    capacities (`p_capacity`), known-future covariates that are issued
+    forecasts of the driver (`p_issued`) or of the target
+    (`p_target_forecast`), and counts (`p_count`). `Term` has the matching
+    `switch` and `capacity` kinds, `lead`, `adstock` and `period`.
+  - `GeneratorSpec(scale=, sign=)`: `scale='unit'` and `'relative'` size the
+    effect of flags and prices from their own units, so an event that never
+    occurs in the calibration window keeps a sensible effect; `sign` fixes the
+    direction of an effect.
+  - `GroupPrior(horizon=...)` draws a forecast origin per group
+    (`Group.origin`, `horizon` in `to_padded()`). Errors of issued forecasts
+    are fresh after it and grow with the lead time, and
+    `ObservationSpec(p_future_cut=...)` ends known-future covariates between
+    the origin and the last step.
+  - `EnergySpec`: load, solar, wind power or price driven by latent weather,
+    observed through consistent forecasts or measurements.
+  - `CoupledSpec(targets='followers')`: lead-lag roots are the covariates.
+  - `GroupPrior.sample_onto(series, seed)`: known covariate effects on given
+    series.
+  - Presets `event_driver_pool()` and `retail_regression()`.
+- `EventGenerator`, `StepGenerator`, `PriceGenerator` and `ScheduleGenerator`:
+  covariates that people set or schedule (promotions, setpoints, prices,
+  staffing), native and usable in any pool.
+- `CovariateEffects`: an augmenter that adds generated covariates with known
+  effects to observed series, as `exog_{k}` columns.
 
 - Group overlays and observation plans (`synforecast.groups`).
   `GroupPrior(overlays=GroupOverlaySpec(...))` draws, per group, shared

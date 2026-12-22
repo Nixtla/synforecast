@@ -4,11 +4,11 @@ Reference for all synthetic time series generators in SynForecast, organized by 
 
 ## Overview
 
-SynForecast provides **32 generators** organized into five categories:
+SynForecast provides **36 generators** organized into five categories:
 - **Statistical** (5): Classical time series models
 - **Stochastic** (13): Stochastic process-based generators
 - **Multivariate** (3): Multi-dimensional time series
-- **Domain-Specific** (7): Industry/application-focused generators
+- **Domain-Specific** (11): Industry/application-focused generators
 - **Pretraining** (4): Diversity-targeted generators for foundation-model corpora
 
 All generators share the same constructor and `generate()` interface. Constructors are keyword-only:
@@ -48,12 +48,12 @@ below states how far that verification reaches:
 | Status | Generators |
 |--------|------------|
 | Theory-tested (23) | RandomWalk, Seasonal, SARIMA, ETS, INAR, GARCH, OrnsteinUhlenbeck, GeometricBrownianMotion, JumpDiffusion, PoissonProcess, Cyclic, FractionalBrownianMotion, HawkesProcess, StochasticVolatility, RegimeSwitching, ChaoticSystem, BoundedProcess, LevyProcess, Copula, VAR, GaussianProcess, StateSpace, IntermittentDemand |
-| Simulator (5) | IoTSensor, EnergyLoad, DailyActiveUsers, VitalSigns, Clickstream |
+| Simulator (9) | IoTSensor, EnergyLoad, DailyActiveUsers, VitalSigns, Clickstream, Event, Step, Price, Schedule |
 | Procedural (4) | TSI, TCM, KernelSynth (published Chronos recipe), MAR (GRATIS recipe) |
 
 Augmentation strategies are frozen specs (`FitAndSimulate`, `Mixup`,
-`MovingBlockBootstrap`, `DBA`) run with `apply(df, ...)`; `SynAugment` is a
-facade over them. See the [README](README.md#augment-observed-series) for seed
+`MovingBlockBootstrap`, `DBA`, `CovariateEffects`) run with `apply(df, ...)`;
+`SynAugment` is a facade over the first four. See the [README](README.md#augment-observed-series) for seed
 semantics, extra columns and `source_col`. The note below applies to both.
 
 A note on fit-and-simulate: outputs match the source series' mean,
@@ -786,6 +786,54 @@ Web traffic with sessions, pageviews, conversions, bounce rates, and bot traffic
 | `bot_fraction` | `0.15` | Fraction of traffic from bots (0-1) |
 | `output_type` | `"sessions"` | Metric: `sessions`, `pageviews`, `conversions`, `bounce_rate` |
 
+### EventGenerator
+
+On/off events: 0 at rest, the event's depth while active. Runs have geometric lengths, or recur with a fixed period. **Applications**: promotions, holidays, closures, maintenance as covariates.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `active_share` | `(0.02, 0.15)` | Range of the share of active steps, drawn per series; unused with `period` |
+| `duration` | `(1, 24)` | Range of the mean event length in steps (>= 1), drawn per series |
+| `depth` | `(1, 1)` | Range of the event size, drawn per event; `(1, 1)` gives a 0/1 flag |
+| `period` | `None` | Recurrence period in steps, at a random phase |
+
+### StepGenerator
+
+Piecewise-constant levels that hold for geometric times, then jump or ramp. **Applications**: setpoints, switched inputs, capacities, staffing levels.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `hold` | `(20, 200)` | Range of the mean hold time in steps (>= 1), drawn per series |
+| `levels` | `"normal"` | Levels: `normal`, `binary`, `walk`, `lognormal` (positive) |
+| `level_std` | `1.0` | Std of the levels, walk steps or log levels |
+| `ramp` | `(1, 1)` | Range of the ramp length in steps; `(1, 1)` jumps |
+
+### PriceGenerator
+
+A listed price: a regular price with rare changes, cut by promotions. **Applications**: retail demand, price elasticity.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `price` | `(1, 100)` | Range of the first regular price, log-uniform |
+| `change_rate` | `(0.002, 0.02)` | Range of the per-step probability of a price change |
+| `change_std` | `0.05` | Std of a change of the log price |
+| `promo_share` | `(0.03, 0.2)` | Range of the share of steps on promotion |
+| `promo_duration` | `(3, 14)` | Range of the mean promotion length in steps |
+| `discount` | `(0.1, 0.4)` | Range of the relative discount, drawn per promotion |
+| `decimals` | `2` | Decimals of the listed price; `None` keeps it unrounded |
+
+### ScheduleGenerator
+
+An integer schedule that repeats every period, with closed segments. **Applications**: staffing, shifts, opening hours.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `period` | `24` | Period in steps |
+| `segments` | `(2, 6)` | Range of the number of segments per period |
+| `peak` | `(1, 12)` | Range of the peak level |
+| `p_closed` | `0.3` | Probability that a segment is closed (0) |
+| `p_change` | `0.3` | Probability that the peak is redrawn once |
+
 ---
 
 ## Pretraining Generators
@@ -960,8 +1008,30 @@ re-sample their constructor-randomized parameters natively per draw.
 |-----------|----------|
 | `RegressionSpec` | One target caused by sampled covariates (linear, saturating, quadratic, square-root, threshold and hinge edges at sampled lags; product and gate interactions; distributed lags; persistence; additive or multiplicative composition) plus distractors from the same pool; 15% null groups and a `p_known_future` role share by default |
 | `FixedRegressionSpec` | An explicit regression on raw driver values; `probe_suite()` builds covariate-extraction probes from it |
-| `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); positive generators are coupled in log space and keep their own zeros; all channels targets, or one target plus covariates |
+| `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); positive generators are coupled in log space and keep their own zeros; all channels targets, one target plus covariates, or lead-lag roots as covariates (`targets='followers'`) |
 | `VARXSpec` | A stable VAR panel of targets driven by shared, future-known and past-only AR(1) regressors with known effects; dense, sparse or cluster lag structures; `VARXTruth` gives the oracle forecast |
+| `EnergySpec` | Load, solar, wind power or price driven by the latent weather of one site, observed through weather forecasts (`future`) or measurements (`past`) that are consistent with each other; needs a sub-daily frequency |
+
+`RegressionSpec` has options for relations beyond the defaults, all off unless
+set. They draw after everything else, so the other draws of a group keep their
+values.
+
+| Option | Relation |
+|--------|----------|
+| `p_lead`, `max_lead` | The target anticipates a known-future covariate |
+| `p_oscillation`, `p_rebound`, `p_modulation` | Damped oscillation, an opposite rebound after the effect, a coefficient that a hidden series moves |
+| `p_closure`, `p_capacity` | A flag that shuts the target down, a capacity that caps it |
+| `p_issued`, `p_target_forecast`, `forecast_error` | Known-future covariates that are forecasts of the driver, or of the target |
+| `p_count` | Non-negative targets observed as counts |
+
+Flags and prices use `GeneratorSpec(scale="unit")` and `scale="relative"`, which
+size their effect without calibration-window statistics: one active event, or a
+20% price change, has the effect of one standard deviation of a calibrated
+driver. `event_driver_pool()` holds such covariates and
+`retail_regression()` combines the options for sales data. `GroupPrior(horizon=)`
+draws a forecast origin per group; errors of issued forecasts grow after it.
+`GroupPrior.sample_onto(series, seed)` puts sampled covariate effects on given
+series, and `CovariateEffects` does so for a DataFrame.
 
 Sampling is batched for pretraining throughput: one `sample()` call plans its
 groups in Python, draws every channel of every group in one parallel native
@@ -1029,6 +1099,10 @@ scripts in `benchmarks/`; benchmark results are not API guarantees.
 | DailyActiveUsers | Domain | Product | User engagement |
 | VitalSigns | Domain | Healthcare | Patient monitoring |
 | Clickstream | Domain | Web Analytics | Sessions, conversions |
+| Event | Domain | Covariates | Promotions, closures, recurring events |
+| Step | Domain | Covariates | Setpoints, capacities, ramps |
+| Price | Domain | Retail covariates | Rare changes, promotions |
+| Schedule | Domain | Covariates | Repeating integer levels, closed segments |
 | TSI | Pretraining | Foundation models | Randomized trend/seasonal/irregular composition |
 | TCM | Pretraining | Foundation models | Random causal graphs, nonlinear lead-lag structure |
 | KernelSynth | Pretraining | Foundation models | GP samples from randomly composed kernels (Chronos recipe) |
