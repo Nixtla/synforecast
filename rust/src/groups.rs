@@ -309,6 +309,11 @@ impl Term {
     }
 }
 
+/// Whether a kind maps one driver to an effect.
+pub fn is_edge(kind: u8) -> bool {
+    !matches!(kind, KIND_PRODUCT | KIND_GATE | KIND_SWITCH | KIND_CAPACITY) && kind <= KIND_CAPACITY
+}
+
 fn edge(kind: u8, x: f64, param: Option<f64>) -> f64 {
     match kind {
         KIND_LINEAR => x,
@@ -382,6 +387,27 @@ fn term_values(term: &Term, z: &[f64], t_len: usize) -> Vec<f64> {
             .for_each(|(v, z)| *v *= 1.0 + depth * z.tanh());
     }
     out
+}
+
+/// What a series shows of its cause: `parent`, standardized over the whole path,
+/// through `term` (an edge with its lag, distributed lag and coefficient) and
+/// standardized again. All zeros if the parent is constant.
+pub fn link_signal(parent: &[f64], term: &Term) -> Vec<f64> {
+    let mut z = parent.to_vec();
+    standardize(&mut z);
+    let mut out = term_values(term, &z, z.len());
+    standardize(&mut out);
+    out
+}
+
+/// Zero mean and unit variance in place; zeros if `x` is constant.
+fn standardize(x: &mut [f64]) {
+    let (m, s) = (mean(x), std(x));
+    if s < MIN_STD {
+        x.fill(0.0);
+    } else {
+        x.iter_mut().for_each(|v| *v = (*v - m) / s);
+    }
 }
 
 /// Inputs of one group's composition.
@@ -1029,6 +1055,21 @@ mod tests {
         };
         let v = term_values(&t, &[1.0; 30], 30);
         assert!(v.iter().all(|x| (x - 1.0).abs() < 1e-12));
+    }
+
+    #[test]
+    fn link_signal_is_a_standardized_edge() {
+        let x: Vec<f64> = (0..50).map(|i| 5.0 + 3.0 * f64::from(i)).collect();
+        let t = Term {
+            lag: 2,
+            coef: -1.0,
+            ..term(KIND_LINEAR)
+        };
+        let v = link_signal(&x, &t);
+        assert!(mean(&v).abs() < 1e-12 && (std(&v) - 1.0).abs() < 1e-12);
+        assert_eq!(v[0], v[2]);
+        assert!(v[2..].windows(2).all(|w| w[1] < w[0]));
+        assert!(link_signal(&[4.0; 20], &t).iter().all(|v| *v == 0.0));
     }
 
     #[test]

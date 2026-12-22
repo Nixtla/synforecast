@@ -21,6 +21,29 @@
 - **Rust batch path** — route fitted-generator simulation through it so
   augmentation scales like generation.
 
+## Covariate groups
+
+- ~~**Related covariates**~~ — done: `LinkedDrivers` holds covariates that follow
+  a hidden cause or each other, and a target that may respond to that cause.
+- **Usefulness** — nothing shows yet that these mechanisms improve a trained
+  model. Train with and without them and compare on real tasks with covariates,
+  such as those in fev-bench. Do this before adding mechanisms.
+- **Recommended prior** — every new mechanism is off by default, and a
+  `GroupPrior` has one mechanism. Add a covariate counterpart of
+  `pretraining_pool()` that mixes them, with weights that the comparison above
+  supports.
+- **Fidelity to real covariates** — compare how covariates relate to the target
+  and to each other in sampled groups and in real panels.
+- **Categorical covariates** — only flags and numbers are generated.
+- **Real series as covariates** — `sample_onto()` puts effects on real targets;
+  also draw the covariates from given series.
+- **Cointegration in `CoupledSpec`** — channels share short-run variation and
+  lags, but no long-run equilibrium.
+- **Interventions** — the same group with one covariate changed, to test whether
+  a model learned an effect or a correlation.
+- **Smaller gaps** — prices that respond to demand, covariates whose history
+  starts late, and several forecasts of the same covariate.
+
 ## Evaluation
 
 - **Feature-space coverage** — shipped in `synforecast.evaluation`: a frozen
@@ -43,6 +66,17 @@
 
 ## Performance
 
+- **`GroupPrior` planning** — the default prior takes about a third more CPU time
+  per group of 1,024 steps than before the covariate mechanisms, because of a
+  random stream per covariate and the projection onto supports. Skip projections
+  that change nothing and make streams cheaper. Groups of `linked_driver_pool()`
+  take almost twice the time of the same covariates unlinked; blend linked series
+  natively.
+- **`EnergySpec` and group overlays** — energy groups are drawn at a bit over a
+  third of the speed of the default prior, and overlays halve it.
+- **Group benchmarks** — `benchmark_groups.py` leaves out energy, linked
+  covariates, overlays and `to_padded()`. Cover them, store the results and
+  check for regressions.
 - **Rust SARIMA exogenous support**, then drop the Python SARIMA path.
 - **Rust batch dispatch** for `Copula`, `VAR`, `DailyActiveUsers`, `IoTSensor`.
 - **Streaming generation** — `generate_values` and `members=` give
@@ -61,6 +95,15 @@
 
 - **Hierarchical panels** — panels that aggregate coherently, for testing
   reconciliation.
+- **Streaming guide** — how to feed a data loader from `GroupPrior`: one shard
+  per worker with `start_group`, `recipes=False` and `to_padded()`. Eight workers
+  gave six times the throughput of one; sixteen gave no more, probably because of
+  the transfer between processes.
+- **Covariate guide** — which mechanism and spec to use when, with a section on
+  `ObservationSpec`, which only the API page covers now. Split the one groups
+  notebook along the way.
+- **Split `groups.py`** — specs, sampling and mechanisms share one module of over
+  5,000 lines.
 - **Generator selection guide** — a decision path to a generator or pool, instead
   of reading all 36 pages.
 

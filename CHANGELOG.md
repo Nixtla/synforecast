@@ -21,9 +21,14 @@
     time-varying coefficients (`p_modulation`) and effects that differ from
     event to event (`event_effect_std`). New edge kinds `vshape` and
     `difference`.
-  - `LinkedDrivers`: a pool entry of several covariates that take part in the
-    same events, such as a promotion that shows in a price and in a flag. Each
-    joins a share (`overlap`) of the events and keeps its own effect and role.
+  - `LinkedDrivers`: a pool entry of several covariates that follow a hidden
+    `source`, such as a promotion that shows in a price and in a flag, or
+    weather that moves several measurements. A `Link` sets how a covariate
+    follows its cause: the share of its events or variance that comes from it,
+    and the shape, lag and direction. Covariates can follow each other
+    (`p_chain`), and the target can respond to the hidden source, which the
+    covariates only show in part (`p_proxy`). Covariates of other entries stay
+    independent.
   - `Closure` and `Capacity`: covariates that shut the target down or cap it.
     Demand above a capacity is lost, or waits for later steps
     (`Capacity(p_backlog=...)`). `Term` has the matching `switch` and `capacity`
@@ -44,8 +49,8 @@
   - `CoupledSpec(targets='followers')`: lead-lag roots are the covariates.
   - `GroupPrior.sample_onto(series, seed)`: known covariate effects on given
     series, sized on their first observed values before the forecast origin.
-  - Presets `event_driver_pool()`, `constraint_driver_pool()` and
-    `retail_regression()`.
+  - Presets `event_driver_pool()`, `constraint_driver_pool()`,
+    `linked_driver_pool()` and `retail_regression()`.
 - `GeneratorSpec(support=...)` replaces `positive`: the values a generator's
   series can take, as a `Support` (bounds and the step of a grid) or one of
   `'nonnegative'`, `'fraction'`, `'count'` and `'binary'`. Every channel of a

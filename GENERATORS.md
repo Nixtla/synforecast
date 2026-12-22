@@ -1041,6 +1041,7 @@ from synforecast import (
     Closure,
     DriverSpec,
     GeneratorSpec,
+    Link,
     LinkedDrivers,
     RegressionSpec,
     Response,
@@ -1052,6 +1053,7 @@ flag = GeneratorSpec(generator=EventGenerator, support="binary")
 sales = RegressionSpec(
     driver_pool=[
         LinkedDrivers(
+            source=flag,
             drivers=[
                 DriverSpec(series=price, scale="relative", sign=-1),
                 DriverSpec(
@@ -1060,7 +1062,8 @@ sales = RegressionSpec(
                     sign=1,
                     response=Response(p_rebound=0.4, event_effect_std=(0.0, 0.6)),
                 ),
-            ]
+            ],
+            link=Link(share=(0.6, 1.0)),
         ),
         DriverSpec(series=flag, response=Closure(), weight=0.2),
         GeneratorSpec(generator=SARIMAGenerator),
@@ -1068,14 +1071,19 @@ sales = RegressionSpec(
 )
 ```
 
-`LinkedDrivers` is a pool entry of several covariates that take part in the same
-events: the price drops while the flag is on. Each takes part in a share
-(`overlap`) of the events and keeps its own effect, or none if it is drawn as a
-distractor, so a model has to learn how to divide an effect between covariates
-that move together.
+`LinkedDrivers` is a pool entry of several covariates that have a hidden cause in
+common, the `source`. Here it is a promotion: the price drops while the flag is
+on. A `Link` says how a covariate follows its cause: events and prices take part
+in a `share` of its events, and other covariates get that share of their variance
+from it, with a shape, lag and direction. With `p_chain` a covariate follows
+another one instead of the source, and with `p_proxy` the target responds to the
+hidden source, so that the covariates predict it without an effect of their own.
+Otherwise each keeps its own effect, or none if it is drawn as a distractor, so a
+model has to learn how to divide an effect between covariates that move together.
 
-`event_driver_pool()` holds events, setpoints, prices and schedules, and
-`retail_regression()` is a prior for sales data. `GroupPrior(horizon=)` draws a
+`event_driver_pool()` holds events, setpoints, prices and schedules,
+`linked_driver_pool()` covariates that move together, and `retail_regression()`
+is a prior for sales data. `GroupPrior(horizon=)` draws a
 forecast origin per group; errors of forecasts grow after it.
 `FixedRegressionSpec`, `CoupledSpec` and `EnergySpec` take a `forecast` too;
 `VARXSpec` does not, because its oracle needs the realized regressors.

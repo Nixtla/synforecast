@@ -634,6 +634,15 @@ class groups:
         n_workers: int = 0,
     ) -> tuple[npt.NDArray, ...]: ...
     @staticmethod
+    def link_signal(
+        parent: npt.NDArray[np.float64],
+        kind: int,
+        param: float,
+        lag: int,
+        adstock: float,
+        sign: float,
+    ) -> npt.NDArray[np.float64]: ...
+    @staticmethod
     def ar_columns(
         x: npt.NDArray[np.float64],
         m: int,

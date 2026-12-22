@@ -425,6 +425,46 @@ pub fn compose_batch<'py>(
     )
 }
 
+/// What a series shows of its cause ``parent`` (see ``groups::link_signal``).
+///
+/// ``kind`` is the code of an edge, with its ``param``, ``lag`` and
+/// distributed lag ``adstock`` (NaN for none), and ``sign`` its direction.
+#[pyfunction]
+pub fn link_signal<'py>(
+    py: Python<'py>,
+    parent: PyReadonlyArray1<'py, f64>,
+    kind: u8,
+    param: f64,
+    lag: usize,
+    adstock: f64,
+    sign: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    if !groups::is_edge(kind) {
+        return Err(PyValueError::new_err(format!("kind {kind} is not an edge")));
+    }
+    if !(adstock.is_nan() || (0.0..1.0).contains(&adstock)) {
+        return Err(PyValueError::new_err("adstock must be in [0, 1)"));
+    }
+    let term = groups::Term {
+        kind,
+        driver: 0,
+        partner: None,
+        lag,
+        partner_lag: 0,
+        coef: sign,
+        param: (!param.is_nan()).then_some(param),
+        adstock: (!adstock.is_nan()).then_some(adstock),
+        lead: 0,
+        period: None,
+        modulator: None,
+        factor: None,
+        backlog: 0.0,
+    };
+    let parent = parent.as_slice()?.to_vec();
+    let out = py.detach(|| groups::link_signal(&parent, &term));
+    Ok(PyArray1::from_vec(py, out))
+}
+
 /// Column-wise AR(1) of a row-major ``(T, m)`` array with initial state ``init``.
 #[pyfunction]
 pub fn ar_columns<'py>(
@@ -507,6 +547,7 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let m = PyModule::new(parent.py(), "groups")?;
     m.add_function(wrap_pyfunction!(draw_series, &m)?)?;
     m.add_function(wrap_pyfunction!(compose_batch, &m)?)?;
+    m.add_function(wrap_pyfunction!(link_signal, &m)?)?;
     m.add_function(wrap_pyfunction!(ar_columns, &m)?)?;
     m.add_function(wrap_pyfunction!(var_filter, &m)?)?;
     m.add_function(wrap_pyfunction!(sample_params, &m)?)?;
