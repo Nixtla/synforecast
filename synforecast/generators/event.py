@@ -1,7 +1,9 @@
 """Event generator: promotions, closures, holidays and other on/off covariates."""
 
+from typing import Self
+
 import numpy as np
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from synforecast._lib import covariates as _rs_cov
 from synforecast.base import BaseGenerator
@@ -15,7 +17,8 @@ class EventGenerator(BaseGenerator):
     active share (an off run has at least one step, which caps the share for
     short events). Each series draws its own active share and mean duration;
     each event draws its own depth. With ``period`` set, events recur every
-    ``period`` steps at a random phase and last the drawn duration.
+    ``period`` steps at a random phase and last the drawn duration, which is
+    then drawn below ``period`` so that every period has a step at rest.
 
     Args:
         min_length (int): Minimum length of each series.
@@ -24,7 +27,9 @@ class EventGenerator(BaseGenerator):
         active_share (tuple[float, float]): Range of the share of active
             steps, uniform; unused with ``period`` (default: (0.02, 0.15)).
         duration (tuple[float, float]): Range of the mean event length in
-            steps, log-uniform, at least 1 (default: (1, 24)).
+            steps, log-uniform, at least 1; with ``period`` the range ends at
+            ``period - 1`` at the latest and must start below ``period``
+            (default: (1, 24)).
         depth (tuple[float, float]): Range of the event size, uniform per
             event; (1, 1) gives a 0/1 flag (default: (1, 1)).
         period (int | None): Recurrence period in steps (default: None).
@@ -62,6 +67,12 @@ class EventGenerator(BaseGenerator):
         if not 0.0 < value[0] <= value[1] < np.inf:
             raise ValueError("depth must satisfy 0 < low <= high")
         return value
+
+    @model_validator(mode="after")
+    def _check_period(self) -> Self:
+        if self.period is not None and self.duration[0] > self.period - 1:
+            raise ValueError("duration must start below period")
+        return self
 
     def _get_batch_params(self) -> tuple[np.ndarray, list[np.ndarray]]:
         return (

@@ -44,6 +44,14 @@ def test_periodic_events_repeat() -> None:
     assert x[:24].sum() == 4
 
 
+def test_periodic_events_always_rest() -> None:
+    """The default duration reaches past a short period, but no event does."""
+    for period in (2, 7):
+        x = _make(period=period, min_length=70, max_length=70).generate(n_series=60)
+        for vals in series_values(x).values():
+            assert 1 <= np.count_nonzero(vals[:period]) < period
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -52,6 +60,7 @@ def test_periodic_events_repeat() -> None:
         {"duration": (0.5, 2.0)},
         {"depth": (0.0, 1.0)},
         {"period": 1},
+        {"period": 7, "duration": (7, 9)},
     ],
 )
 def test_validation(bad: dict) -> None:

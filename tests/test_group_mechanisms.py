@@ -13,6 +13,7 @@ from synforecast import (
     EnergySpec,
     FixedRegressionSpec,
     GeneratorSpec,
+    GroupBatch,
     GroupOverlaySpec,
     GroupPrior,
     ObservationSpec,
@@ -323,10 +324,26 @@ def test_rules_in_a_fixed_regression() -> None:
     np.testing.assert_allclose(y, np.where(flag > 0, 0.0, np.minimum(1.5, 2 * level)))
 
 
+def _linear_effect(group) -> np.ndarray:
+    """The additive effect a recipe with one lag-0 linear term describes."""
+    recipe = group.recipe
+    (term,) = [t for t in recipe["terms"] if t["kind"] == "linear"]
+    entry = next(
+        e for e in recipe["channels"] if e["channel"] == term["driver_channel"]
+    )
+    z = group.values[term["driver_channel"]] - entry["calibration_mean"]
+    raw = term["coef"] * z / entry["calibration_std"]
+    return recipe["effect_scale"] * (raw - recipe["effect_center"])
+
+
 def test_counts_are_integers_with_the_requested_mean() -> None:
     prior = _plain(target_pool=[COUNTS], p_count=1.0, length=4000)
     for group in prior.sample(6, seed=1, components=True):
         y = group.values[group.target_index]
+        # The mean is set on the 128 burn-in steps, so it is matched up to noise
+        assert y.mean() == pytest.approx(group.recipe["count"]["mean"], rel=0.25)
+        # The recipe gives the effect in counts
+        np.testing.assert_allclose(_linear_effect(group), group.components["effect"])
         np.testing.assert_array_equal(y, np.round(y))
         assert y.min() >= 0
         expected = np.clip(
@@ -336,6 +353,79 @@ def test_counts_are_integers_with_the_requested_mean() -> None:
         variance = expected + expected**2 / shape
         z = (y - expected).sum() / np.sqrt(variance.sum())
         assert abs(z) < 5
+
+
+def test_count_rules_are_recorded_in_counts() -> None:
+    prior = _plain(
+        target_pool=[COUNTS],
+        n_covariates=(2, 2),
+        n_informative=(2, 2),
+        p_capacity=1.0,
+        capacity_ratio=(0.8, 0.8),
+        p_count=1.0,
+        length=2000,
+    )
+    checked = 0
+    for group in prior.sample(12, seed=0, components=True):
+        (rule,) = [t for t in group.recipe["terms"] if t["kind"] == "capacity"]
+        if rule["reference"] is None:
+            continue
+        cap = rule["reference"] * group.values[rule["driver_channel"]]
+        expected = group.components["base"] + group.components["effect"]
+        expected = np.clip(np.minimum(expected, cap), 0, None)
+        assert (cap < expected.max() + 1e-9).any()
+        y = group.values[group.target_index]
+        shape = group.recipe["count"]["shape"] or np.inf
+        variance = expected + expected**2 / shape
+        assert abs((y - expected).sum()) < 5 * np.sqrt(variance.sum())
+        checked += 1
+    assert checked >= 6
+
+
+def test_counts_need_demand_on_the_calibration_window() -> None:
+    config = {"mean": 10.0, "shape": None, "seed": 0}
+    y = np.r_[np.tile([-3.0, 1.0], 50), np.full(50, 2.0)]
+    counts, factor = groups._counts(y, 100, config)
+    # The mean of the positive part, not of the sum that nearly cancels
+    assert factor == pytest.approx(10.0 / 0.5)
+    assert (counts[:100:2] == 0).all()
+    assert counts[1:100:2].mean() == pytest.approx(20.0, rel=0.2)
+    for swamped in (np.full(150, -1.0), np.zeros(150), y - 0.95):
+        assert groups._counts(swamped, 100, config) is None
+    # Such a group is redrawn
+    prior = GroupPrior(
+        mechanism=RegressionSpec(driver_pool=event_driver_pool(), p_count=1.0),
+        length=(200, 200),
+    )
+    redrawn = 0
+    for group in prior.sample(400, seed=1):
+        redrawn += any("no demand" in f for f in group.recipe["failures"])
+        if "count" in group.recipe:
+            y = group.values[group.target_index]
+            assert 0 < y.mean() < 20 * group.recipe["count"]["mean"]
+    assert redrawn > 0
+
+
+def test_lasting_retail_prices_always_lower_sales() -> None:
+    prior = GroupPrior(mechanism=retail_regression(), length=(64, 64))
+    seen = 0
+    for group in prior.sample(200, seed=0):
+        price = {
+            e["channel"]
+            for e in group.recipe["channels"]
+            if e["kind"] == "covariate" and "Price" in e["spec"]["generator"]
+        }
+        terms = group.recipe["terms"]
+        assert all(t["partner"] is None for t in terms)
+        for channel in price:
+            # A rebound is a later, smaller term of the opposite sign
+            effects = [t for t in terms if t["driver_channel"] == channel]
+            if effects:
+                assert effects[0]["coef"] < 0
+                assert sum(t["coef"] for t in effects) < 0
+                assert len({(t["kind"], t["param"]) for t in effects}) == 1
+                seen += 1
+    assert seen > 20
 
 
 # -- origins, issued forecasts and future cuts ----------------------------------------
@@ -365,6 +455,19 @@ def test_padded_horizon_counts_the_kept_forecast_steps() -> None:
     ]:
         out = batch.to_padded(align=align, max_length=max_length)
         assert (out["horizon"] == kept).all(), (align, max_length)
+
+
+def test_padded_origin_position() -> None:
+    batch = GroupPrior(length=(60, 120), horizon=(5, 20)).sample(8, seed=0)
+    assert len({g.length for g in batch}) > 1
+    for align in ("end", "start"):
+        out = batch.to_padded(align=align, dtype=np.float64)
+        stop = out["values"].shape[-1] if align == "end" else out["lengths"]
+        for i, at in enumerate(np.broadcast_to(stop, len(batch)) - out["horizon"]):
+            group = batch[i]
+            np.testing.assert_array_equal(
+                out["values"][i, : len(group.roles), at], group.values[:, group.origin]
+            )
 
 
 def test_target_statistics_exclude_steps_a_lead_fills(monkeypatch) -> None:
@@ -479,8 +582,30 @@ def test_shuffled_controls_keep_a_valid_origin() -> None:
         length=(60, 120),
         horizon=(10, 10),
     ).sample(12, seed=0)
-    for group in batch.shuffle_covariates(seed=1):
-        assert group.origin is None or 0 < group.origin < group.length
+    shuffled = batch.shuffle_covariates(seed=1)
+    for group, control in zip(batch, shuffled, strict=True):
+        if "cropped_to" in control.recipe:
+            donor = batch[control.recipe["covariates_from"]]
+            assert control.origin == control.recipe["origin"] == donor.origin
+        else:
+            assert control.origin == group.origin
+            assert "origin" not in control.recipe
+
+
+def test_shuffled_controls_can_be_observed_with_future_cuts() -> None:
+    """The longest group is cropped to a donor shorter than its own origin."""
+    mechanism = RegressionSpec(n_covariates=(2, 2), p_known_future=1.0)
+    parts = [
+        GroupPrior(mechanism=mechanism, length=(n, n), horizon=(20, 20)).sample(k, 0)
+        for n, k in ((400, 1), (100, 3))
+    ]
+    batch = GroupBatch(tuple(g for p in parts for g in p), parts[0].time_dtype)
+    shuffled = batch.shuffle_covariates(seed=0)
+    assert shuffled[0].length == 100 and shuffled[0].origin == 80
+    observed = shuffled.observe(ObservationSpec(slots=2, p_future_cut=1.0), seed=0)
+    for group in observed:
+        hidden = np.isnan(group.values[group.covariate_indices])
+        assert hidden.any() and not hidden[:, : group.origin + 1].any()
 
 
 # -- followers ---------------------------------------------------------------------
@@ -536,6 +661,30 @@ def test_energy_measurements_explain_the_target(target) -> None:
             assert (np.diff(v["price"][order]) >= -1e-9).all()
     if correlations:
         assert np.median(correlations) > 0.7
+
+
+def test_load_responds_to_the_temperature() -> None:
+    """Without its response to the temperature, the load repeats every week."""
+    prior = _energy("load", n_covariates=(4, 4), p_known_future=0.0, noise=(0.0, 0.0))
+    moved = []
+    for group in prior.sample(30, seed=2):
+        r = group.recipe["process"]["response"]
+        if r["embedded_solar_share"]:
+            continue
+        v = _variables(group)
+        decay = 0.5 ** (1.0 / r["thermal_half_life_hours"])
+        smoothed = v["temperature"].copy()
+        for t in range(1, len(smoothed)):
+            smoothed[t] = decay * smoothed[t - 1] + (1 - decay) * smoothed[t]
+        response = r["heating_per_degree"] * np.maximum(
+            r["heating_below"] - smoothed, 0
+        ) + r["cooling_per_degree"] * np.maximum(smoothed - r["cooling_above"], 0)
+        profile = v["load"] / (1 + response)
+        # The filter's start is forgotten after 240 h, ten half-lives or more
+        week = slice(240, 480 - 168), slice(240 + 168, 480)
+        np.testing.assert_allclose(profile[week[0]], profile[week[1]], rtol=5e-3)
+        moved.append(np.abs(v["load"][week[0]] / v["load"][week[1]] - 1).max())
+    assert len(moved) >= 10 and np.median(moved) > 0.02
 
 
 def test_energy_forecasts_differ_from_measurements_consistently() -> None:
@@ -626,7 +775,102 @@ def test_given_null_groups_keep_the_series() -> None:
         np.testing.assert_allclose(group.values[group.target_index], x)
 
 
+@pytest.mark.parametrize("level", [1e-6, 0.01, 1.0, 5000.0, 1e9])
+@pytest.mark.parametrize("start", [0.0, np.nan])
+def test_given_effect_has_the_size_of_the_series(level, start) -> None:
+    """Neither the unit nor a flat or missing start changes the effect."""
+    prior = _plain(effect_share=(0.5, 0.5))
+    rng = np.random.default_rng(0)
+    x = 10 + rng.normal(size=400)
+    late = np.r_[np.full(150, start), x]
+    for group in prior.sample_onto([level * late] * 5, seed=0, components=True):
+        assert group.recipe["calibration"] == "calibrated"
+        effect = group.components["effect"][150:] / level
+        # Equal shares; one constant step at 0 widens the calibration window
+        assert 0.7 < effect.std() < 1.6
+        np.testing.assert_allclose(
+            _linear_effect(group), group.components["effect"], rtol=1e-9
+        )
+
+
+def test_given_effect_ignores_values_after_the_origin() -> None:
+    prior = GroupPrior(
+        mechanism=RegressionSpec(**{**EVERYTHING, "p_target_forecast": 0.0}),
+        horizon=(30, 30),
+    )
+    x = 10 + np.random.default_rng(0).normal(size=100)
+    changed = x.copy()
+    changed[70:] *= 5
+    a = prior.sample_onto([x] * 40, seed=1)
+    b = prior.sample_onto([changed] * 40, seed=1)
+    for before, after in zip(a, b, strict=True):
+        assert before.recipe["attempt"] == after.recipe["attempt"]
+        np.testing.assert_allclose(before.values[:, :70], after.values[:, :70])
+        i = before.target_index
+        assert not np.allclose(before.values[i, 70:], after.values[i, 70:]) or any(
+            t["kind"] in ("switch", "capacity") for t in before.recipe["terms"]
+        )
+
+
+@pytest.mark.parametrize("last", [1e8, 1e12])
+def test_given_history_is_usable_whatever_follows_it(last) -> None:
+    prior = _plain(100, (1, 1), effect_share=(0.5, 0.5))
+    x = np.r_[np.zeros(20), np.tile([1.0, 2.0], 150)]
+    changed = x.copy()
+    changed[-1] = last
+    a = prior.sample_onto([x] * 5, seed=0)
+    b = prior.sample_onto([changed] * 5, seed=0)
+    for before, after in zip(a, b, strict=True):
+        assert after.recipe["calibration"] == "calibrated"
+        np.testing.assert_allclose(before.values[:, :-1], after.values[:, :-1])
+        assert after.values[after.target_index, -1] == pytest.approx(last, rel=1e-3)
+
+
+@pytest.mark.parametrize("level", [0.01, 1.0, 1e6])
+def test_given_recipes_record_rules_in_target_units(level) -> None:
+    rng = np.random.default_rng(0)
+    x = level * (10 + np.sin(np.arange(400) / 9) + 0.2 * rng.normal(size=400))
+    kw = {"n_covariates": (2, 2), "n_informative": (2, 2)}
+    capped = _plain(p_capacity=1.0, capacity_ratio=(0.9, 0.9), **kw)
+    for group in capped.sample_onto([x] * 8, seed=0, components=True):
+        (rule,) = [t for t in group.recipe["terms"] if t["kind"] == "capacity"]
+        cap = rule["reference"] * group.values[rule["driver_channel"]]
+        total = group.components["base"] + group.components["effect"]
+        assert (cap < total).any()
+        np.testing.assert_allclose(
+            group.values[group.target_index], np.minimum(total, cap)
+        )
+    closed = _plain(p_closure=1.0, closure_level=(0.0, 0.0), **kw)
+    seen = 0
+    # A series with negative values rests at its lowest calibration value
+    for group in closed.sample_onto([x - 10 * level] * 8, seed=0, components=True):
+        (rule,) = [t for t in group.recipe["terms"] if t["kind"] == "switch"]
+        off = group.values[rule["driver_channel"]] > 0
+        y = group.values[group.target_index]
+        assert rule["reference"] < 0
+        np.testing.assert_allclose(y[off], rule["reference"])
+        total = group.components["base"] + group.components["effect"]
+        np.testing.assert_allclose(y[~off], total[~off])
+        seen += off.any()
+    assert seen > 0
+
+
+def test_given_target_forecasts_are_in_target_units() -> None:
+    prior = _plain(400, (40, 40), p_target_forecast=1.0, forecast_error=(0.05, 0.05))
+    x = 1e6 * (10 + np.random.default_rng(0).normal(size=400))
+    for group in prior.sample_onto([x] * 6, seed=0):
+        f, y = _xy(group)
+        assert np.abs(f.mean() / y.mean() - 1) < 0.1
+        assert np.corrcoef(f, y)[0, 1] > 0.9
+
+
 def test_given_series_rejects_what_it_cannot_use() -> None:
+    for constant in (np.full(50, 3.0), np.zeros(50), np.r_[np.nan, np.full(9, 1.0)]):
+        with pytest.raises(ValueError, match="series 1 needs two different values"):
+            _plain().sample_onto([np.arange(50.0), constant], seed=0)
+    with pytest.raises(ValueError, match="before the forecast origin"):
+        # Only the horizon varies
+        _plain(100, (10, 10)).sample_onto([np.r_[np.ones(40), np.arange(10.0)]], 0)
     with pytest.raises(ValueError, match="finite"):
         _plain().sample_onto([np.full(50, np.nan)], seed=0)
     with pytest.raises(ValueError, match="at least 11"):

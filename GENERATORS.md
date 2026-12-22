@@ -998,8 +998,9 @@ Not a generator: `synforecast.GroupPrior` samples groups of aligned channels,
 each a target or a covariate that is known in the future (`future`) or only up
 to the forecast origin (`past`), and returns the ground truth of every group as
 a versioned recipe. A discarded burn-in window absorbs lags and filters and
-fixes every scale, so the covariate effect at a time step uses no later value;
-the wrapped generators still draw whole latent paths. Generators enter through
+fixes every scale, so the covariate effect at a time step uses no later value,
+except for terms with a lead (`p_lead`), which read their covariate ahead; the
+wrapped generators still draw whole latent paths. Generators enter through
 `GeneratorSpec`; those whose native parameters do not depend on the seed are
 drawn from one cached template, and SARIMA, ETS, GARCH, INAR and StateSpace
 re-sample their constructor-randomized parameters natively per draw.
@@ -1031,7 +1032,8 @@ driver. `event_driver_pool()` holds such covariates and
 `retail_regression()` combines the options for sales data. `GroupPrior(horizon=)`
 draws a forecast origin per group; errors of issued forecasts grow after it.
 `GroupPrior.sample_onto(series, seed)` puts sampled covariate effects on given
-series, and `CovariateEffects` does so for a DataFrame.
+series, and `CovariateEffects` does so for a DataFrame. The effect is sized on
+the first observed values before the forecast origin, after any constant start.
 
 Sampling is batched for pretraining throughput: one `sample()` call plans its
 groups in Python, draws every channel of every group in one parallel native

@@ -157,6 +157,8 @@ def test_custom_columns(aug):
         (CovariateEffects, {"n_augment": 0}),
         (CovariateEffects, {"horizon": 0}),
         (CovariateEffects, {"burn_in": 8}),
+        (CovariateEffects, {"n_jobs": 0}),
+        (CovariateEffects, {"n_jobs": -2}),
         (FitAndSimulate, {"n_augment": 0}),
         (FitAndSimulate, {"generator_override": {"0": "NotAGenerator"}}),
         (FitAndSimulate, {"preserve_timestamps": True}),
@@ -845,3 +847,63 @@ def test_covariate_effects_skips_unusable_series_and_checks_columns(caplog):
         CovariateEffects(horizon=500).apply(src)
     with pytest.raises(ValueError, match="clash"):
         CovariateEffects(seed=0).apply(src_x.assign(exog_0=1.0))
+
+
+def test_covariate_effects_mark_missing_values_as_null():
+    rng = np.random.default_rng(0)
+    y = pl.Series(rng.normal(size=200)).scatter(range(20, 25), None)
+    df = pl.DataFrame({"unique_id": "a", "ds": range(200), "y": y})
+    out = CovariateEffects(seed=0, n_augment=6).apply(df)
+    exog = [c for c in out.columns if c.startswith("exog_")]
+    assert not any(out[c].is_nan().any() for c in [*exog, "y"])
+    original = out.filter(pl.col("unique_id") == "a")
+    assert all(original[c].is_null().all() for c in exog)
+    copies = out.filter(pl.col("unique_id") != "a")
+    assert copies["y"].null_count() == 6 * 5
+    # Copies have different numbers of covariates: a column is full or null
+    counts = copies.group_by("unique_id").agg(pl.col(exog).null_count())
+    assert set(counts.select(exog).to_numpy().ravel()) == {0, 200}
+
+
+def test_covariate_effects_handle_late_starts_and_skip_constants(caplog):
+    rng = np.random.default_rng(0)
+    late = np.r_[np.zeros(150), 0.01 * (5 + rng.normal(size=150))]
+    df = pd.DataFrame(
+        {
+            "unique_id": np.repeat(["constant", "late"], 300),
+            "ds": np.tile(np.arange(300), 2),
+            "y": np.r_[np.full(300, 7.0), late],
+        }
+    )
+    out = to_pandas(CovariateEffects(seed=0, n_augment=20).apply(df))
+    assert "constant" in caplog.text
+    copies = out[out["unique_id"].astype(str).str.contains("_cov_")]
+    assert copies["unique_id"].astype(str).str.startswith("late_").all()
+    effects = copies["y"].to_numpy().reshape(20, 300) - late
+    assert 0 < np.median(effects[:, 150:].std(axis=1)) < 0.1
+
+
+def test_covariate_effects_do_not_depend_on_threads_or_chunks(monkeypatch):
+    spec = CovariateEffects(seed=4, n_augment=3)
+    expected = to_pandas(spec.apply(src))
+    threaded = spec.model_copy(update={"n_jobs": -1})
+    assert_frame_equal(to_pandas(threaded.apply(src)), expected)
+    calls = []
+    original = GroupPrior.sample_onto
+
+    def spy(self, series, *args, **kwargs):
+        calls.append(len(series))
+        return original(self, series, *args, **kwargs)
+
+    monkeypatch.setattr(GroupPrior, "sample_onto", spy)
+    monkeypatch.setattr("synforecast.augment._MAX_CHUNK_STEPS", 200)
+    assert_frame_equal(to_pandas(spec.apply(src)), expected)
+    assert calls == [2, 2, 2, 2, 1]
+
+
+def test_covariate_effects_without_covariates():
+    spec = CovariateEffects(
+        seed=0, mechanism=RegressionSpec(n_covariates=(0, 0), p_target_ar=0.0)
+    )
+    out = to_pandas(spec.apply(src))
+    assert not any(str(c).startswith("exog_") for c in out)

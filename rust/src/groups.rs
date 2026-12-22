@@ -1,9 +1,10 @@
 //! Kernels behind `synforecast.groups`: pooled series draws, effect
 //! composition, and the recursive filters of grouped tasks.
 //!
-//! Every kernel is causal: the output at time `t` reads inputs at or before
-//! `t`, plus statistics of the first `burn_in` steps (the calibration window),
-//! which the Python side discards.
+//! Apart from terms with a lead, which read their driver ahead, every kernel is
+//! causal: the output at time `t` reads inputs at or before `t`, plus
+//! statistics of the first `burn_in` steps (the calibration window), which the
+//! Python side discards.
 
 use rayon::prelude::*;
 

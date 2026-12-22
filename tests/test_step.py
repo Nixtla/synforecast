@@ -59,3 +59,15 @@ def test_hold_time_and_level_std() -> None:
     assert abs(n / m - 40) < 5 * 40 / np.sqrt(m)
     assert abs(levels.std() - 2.0) < 5 * 2.0 / np.sqrt(2 * m)
     assert abs(levels.mean()) < 5 * 2.0 / np.sqrt(m)
+
+
+@pytest.mark.parametrize("hold", [(0.0, 50.0), (float("nan"), 50.0), (50.0, 2.0)])
+def test_values_assigned_after_construction_are_checked(hold) -> None:
+    """Assignment skips the constructor's validation; the native kernel would
+    never reach the end of the series with such a hold time."""
+    gen = _make()
+    gen.hold = hold
+    with pytest.raises(ValueError, match="hold"):
+        gen.generate(n_series=1)
+    with pytest.raises(ValueError, match="hold"):
+        gen.generate_single_series(50)

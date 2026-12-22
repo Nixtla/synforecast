@@ -28,7 +28,7 @@
     observed through consistent forecasts or measurements.
   - `CoupledSpec(targets='followers')`: lead-lag roots are the covariates.
   - `GroupPrior.sample_onto(series, seed)`: known covariate effects on given
-    series.
+    series, sized on their first observed values before the forecast origin.
   - Presets `event_driver_pool()` and `retail_regression()`.
 - `EventGenerator`, `StepGenerator`, `PriceGenerator` and `ScheduleGenerator`:
   covariates that people set or schedule (promotions, setpoints, prices,

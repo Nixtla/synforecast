@@ -28,8 +28,65 @@ fn run_length(rng: &mut SfRng, mean: f64) -> usize {
         return 1;
     }
     let u = 1.0 - rng.uniform01();
-    let steps = (u.ln() / (1.0 - 1.0 / mean).ln()).ceil();
-    steps.clamp(1.0, 1e12) as usize
+    let steps = (u.ln() / (-1.0 / mean).ln_1p()).ceil();
+    // The outer max keeps callers advancing even on a NaN mean.
+    (steps.clamp(1.0, 1e12) as usize).max(1)
+}
+
+/// Reject a range that is not finite, ordered and within `[min, max]`.
+fn check_range(name: &str, (lo, hi): (f64, f64), min: f64, max: f64) -> Result<(), String> {
+    if lo.is_finite() && hi.is_finite() && min <= lo && lo <= hi && hi <= max {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} must be a finite range within [{min:?}, {max:?}], got ({lo:?}, {hi:?})"
+        ))
+    }
+}
+
+/// Largest value below 1, for shares and rates in `[0, 1)`.
+const BELOW_ONE: f64 = 1.0 - f64::EPSILON / 2.0;
+/// Largest count or period a parameter may hold.
+const MAX_COUNT: f64 = 1e12;
+/// Longest schedule period: its cut points are drawn from an array of this size.
+const MAX_SCHEDULE_PERIOD: f64 = 1e6;
+
+/// Check the parameters of [`event`], in the batch dispatcher's layout.
+pub fn check_event(sp: &[f64]) -> Result<(), String> {
+    check_range("active_share", (sp[0], sp[1]), 0.0, BELOW_ONE)?;
+    check_range("duration", (sp[2], sp[3]), 1.0, f64::MAX)?;
+    check_range("depth", (sp[4], sp[5]), 0.0, f64::MAX)?;
+    if sp[6] != 0.0 {
+        check_range("period", (sp[6], sp[6]), 2.0, MAX_COUNT)?;
+    }
+    Ok(())
+}
+
+/// Check the parameters of [`step`], in the batch dispatcher's layout.
+pub fn check_step(sp: &[f64]) -> Result<(), String> {
+    check_range("hold", (sp[0], sp[1]), 1.0, f64::MAX)?;
+    check_range("level_std", (sp[3], sp[3]), 0.0, f64::MAX)?;
+    check_range("ramp", (sp[4], sp[5]), 1.0, MAX_COUNT)
+}
+
+/// Check the parameters of [`price`], in the batch dispatcher's layout.
+pub fn check_price(sp: &[f64]) -> Result<(), String> {
+    check_range("price", (sp[0], sp[1]), f64::MIN_POSITIVE, f64::MAX)?;
+    check_range("change_rate", (sp[2], sp[3]), 0.0, BELOW_ONE)?;
+    check_range("change_std", (sp[4], sp[4]), 0.0, f64::MAX)?;
+    check_range("promo_share", (sp[5], sp[6]), 0.0, BELOW_ONE)?;
+    check_range("promo_duration", (sp[7], sp[8]), 1.0, f64::MAX)?;
+    check_range("discount", (sp[9], sp[10]), 0.0, BELOW_ONE)?;
+    check_range("decimals", (sp[11], sp[11]), -1.0, 9.0)
+}
+
+/// Check the parameters of [`schedule`], in the batch dispatcher's layout.
+pub fn check_schedule(sp: &[f64]) -> Result<(), String> {
+    check_range("period", (sp[0], sp[0]), 1.0, MAX_SCHEDULE_PERIOD)?;
+    check_range("segments", (sp[1], sp[2]), 1.0, MAX_COUNT)?;
+    check_range("peak", (sp[3], sp[4]), 1.0, MAX_COUNT)?;
+    check_range("p_closed", (sp[5], sp[5]), 0.0, 1.0)?;
+    check_range("p_change", (sp[6], sp[6]), 0.0, 1.0)
 }
 
 /// Alternate off and on runs of geometric length, from the stationary state.
@@ -66,7 +123,8 @@ fn alternate(
 ///
 /// `share` and `duration` are ranges; `depth` is drawn per event. With
 /// `period > 0` events recur every `period` steps at a random phase and
-/// `share` is not used.
+/// `share` is not used; durations are then drawn below `period`, so every
+/// period has a step at rest.
 pub fn event(
     out: &mut [f64],
     share: (f64, f64),
@@ -79,7 +137,12 @@ pub fn event(
     out.fill(0.0);
     let n = out.len();
     let share = uniform(&mut rng, share.0, share.1);
-    let duration = log_uniform(&mut rng, duration.0, duration.1);
+    let longest = if period > 0 {
+        (period as f64 - 1.0).max(1.0)
+    } else {
+        f64::INFINITY
+    };
+    let duration = log_uniform(&mut rng, duration.0.min(longest), duration.1.min(longest));
     if period > 0 {
         let width = (duration.round() as usize).clamp(1, period);
         let phase = integer(&mut rng, 0, period - 1);
@@ -263,6 +326,62 @@ mod tests {
         event(&mut out, (0.1, 0.1), (3.0, 3.0), (1.0, 1.0), 24, 5);
         assert_eq!(out[..72], out[24..]);
         assert_eq!(out[..24].iter().sum::<f64>(), 3.0);
+    }
+
+    #[test]
+    fn periodic_events_always_rest() {
+        for seed in 0..200 {
+            let mut out = vec![0.0; 70];
+            event(&mut out, (0.1, 0.1), (1.0, 24.0), (1.0, 1.0), 7, seed);
+            let on: f64 = out[..7].iter().sum();
+            assert!((1.0..=6.0).contains(&on), "seed {seed}: {on}");
+        }
+    }
+
+    #[test]
+    fn run_lengths_always_advance() {
+        let mut rng = SfRng::new(0);
+        for mean in [f64::NAN, -1.0, 0.0, 1.0] {
+            assert!(run_length(&mut rng, mean) >= 1);
+        }
+        // A huge mean gives long runs, not runs of one step.
+        assert!((0..100).all(|_| run_length(&mut rng, 1e17) > 1_000_000));
+    }
+
+    #[test]
+    fn parameter_checks_reject_bad_ranges() {
+        let step = [20.0, 200.0, 0.0, 1.0, 1.0, 1.0];
+        assert!(check_step(&step).is_ok());
+        for (i, bad) in [
+            (0, 0.0),
+            (0, 300.0),
+            (1, f64::NAN),
+            (3, f64::INFINITY),
+            (4, 5.0),
+        ] {
+            let mut sp = step;
+            sp[i] = bad;
+            assert!(check_step(&sp).is_err(), "step {i} = {bad}");
+        }
+        let schedule = [24.0, 2.0, 6.0, 1.0, 12.0, 0.3, 0.3];
+        assert!(check_schedule(&schedule).is_ok());
+        for (i, bad) in [(0, 1e10), (0, 0.0), (1, 7.0), (3, 13.0), (5, 1.5)] {
+            let mut sp = schedule;
+            sp[i] = bad;
+            assert!(check_schedule(&sp).is_err(), "schedule {i} = {bad}");
+        }
+        assert!(check_event(&[0.02, 0.15, 1.0, 24.0, 1.0, 1.0, 0.0]).is_ok());
+        assert!(check_event(&[0.02, 1.0, 1.0, 24.0, 1.0, 1.0, 0.0]).is_err());
+        assert!(check_event(&[0.02, 0.15, 1.0, 24.0, 1.0, 1.0, 1.0]).is_err());
+        let price = [
+            1.0, 100.0, 0.002, 0.02, 0.05, 0.03, 0.2, 3.0, 14.0, 0.1, 0.4, -1.0,
+        ];
+        assert!(check_price(&price).is_ok());
+        for (i, bad) in [(0, 0.0), (7, 0.5), (10, 1.0), (11, 400.0)] {
+            let mut sp = price;
+            sp[i] = bad;
+            assert!(check_price(&sp).is_err(), "price {i} = {bad}");
+        }
     }
 
     #[test]

@@ -333,6 +333,7 @@ pub(crate) fn dispatch_generator(
             // sp: [share_lo, share_hi, duration_lo, duration_hi, depth_lo,
             //      depth_hi, period (0: aperiodic)]
             check_params!(sp, 7, ap, 0, "event");
+            covariates::check_event(sp).map_err(|e| format!("event: {e}"))?;
             covariates::event(
                 out,
                 (sp[0], sp[1]),
@@ -345,6 +346,7 @@ pub(crate) fn dispatch_generator(
         GEN_STEP => {
             // sp: [hold_lo, hold_hi, levels_id, level_std, ramp_lo, ramp_hi]
             check_params!(sp, 6, ap, 0, "step");
+            covariates::check_step(sp).map_err(|e| format!("step: {e}"))?;
             covariates::step(
                 out,
                 (sp[0], sp[1]),
@@ -360,6 +362,7 @@ pub(crate) fn dispatch_generator(
             //      promo_duration_lo, promo_duration_hi, discount_lo,
             //      discount_hi, decimals (-1: unrounded)]
             check_params!(sp, 12, ap, 0, "price");
+            covariates::check_price(sp).map_err(|e| format!("price: {e}"))?;
             let ranges = covariates::PriceRanges {
                 price: (sp[0], sp[1]),
                 change_rate: (sp[2], sp[3]),
@@ -375,6 +378,7 @@ pub(crate) fn dispatch_generator(
             // sp: [period, segments_lo, segments_hi, peak_lo, peak_hi,
             //      p_closed, p_change]
             check_params!(sp, 7, ap, 0, "schedule");
+            covariates::check_schedule(sp).map_err(|e| format!("schedule: {e}"))?;
             covariates::schedule(
                 out,
                 sp[0] as usize,

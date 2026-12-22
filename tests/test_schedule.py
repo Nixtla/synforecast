@@ -55,3 +55,13 @@ def test_peak_changes_once() -> None:
 def test_validation(bad: dict) -> None:
     with pytest.raises(ValueError):
         _make(**bad)
+
+
+@pytest.mark.parametrize(
+    "field, value", [("peak", (5, 4)), ("segments", (0, 3)), ("period", 10**12)]
+)
+def test_values_assigned_after_construction_are_checked(field, value) -> None:
+    gen = _make()
+    setattr(gen, field, value)
+    with pytest.raises(ValueError, match=field):
+        gen.generate(n_series=1)

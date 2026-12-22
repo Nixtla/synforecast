@@ -8,7 +8,7 @@
 - **Strategy selection** — ~~unified API~~ — done: fit-and-simulate, mixup, MBB
   and DBA ship as frozen specs with `apply()`. Still open: the jitter/scale/warp
   baselines.
-- **Wider fitter coverage** — 9 fitters against 36 generators, so only a third of
+- **Wider fitter coverage** — 9 fitters against 36 generators, so only a quarter of
   the library is reachable; add ETS, StateSpace, INAR, multi-period seasonal.
 - **Panel-aware augmentation** — augment jointly to preserve cross-series
   correlation instead of series-by-series.

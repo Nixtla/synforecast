@@ -159,6 +159,9 @@ _ISSUE_OFFSET = 0.3
 _REBOUND_DECAY = (0.5, 0.95)
 # Largest expected count, and range of the shape of over-dispersed counts
 _MAX_COUNT = 1e7
+# Smallest positive part of a count target on the calibration window, relative
+# to its mean absolute value.
+_MIN_COUNT_SHARE = 0.1
 _COUNT_SHAPE = (1.0, 50.0)
 # Template length used to resolve a generator's native parameters
 _TEMPLATE_LENGTH = 64
@@ -365,7 +368,8 @@ class Term(_Spec):
     targets, else the calibration-window minimum), and ``capacity`` caps it at
     ``coef * x``. Under :class:`RegressionSpec` both sides of a capacity are
     relative to their calibration-window means. The recipe's ``reference`` is
-    the rest level, or the target units per driver unit.
+    the rest level, or the target units per driver unit, in the units of the
+    emitted target.
 
     Scale: under :class:`RegressionSpec`, terms act on drivers standardized
     with calibration-window statistics and ``coef`` is a relative weight
@@ -530,10 +534,11 @@ def event_driver_pool(period: int = 24) -> list[GeneratorSpec]:
 def retail_regression(period: int = 7, **overrides: Any) -> RegressionSpec:
     """Sales driven by price and promotions, as a :class:`RegressionSpec`.
 
-    Non-negative demand responds multiplicatively to a price (always with a
-    negative elasticity), promotion flags of varying depth and recurring
-    events. Effects may anticipate a known event and rebound after it,
-    closures stop sales, and most targets are observed as counts.
+    Non-negative demand responds multiplicatively to a price (a higher price
+    that lasts always lowers it, also net of a rebound), promotion flags of varying depth and recurring
+    events, without interactions between them. Effects may anticipate a known
+    event and rebound after it, closures stop sales, and most targets are
+    observed as counts.
 
     Args:
         period (int): Steps of the shortest calendar cycle (default: 7, for
@@ -580,6 +585,8 @@ def retail_regression(period: int = 7, **overrides: Any) -> RegressionSpec:
         "p_known_future": 0.9,
         "p_multiplicative": 1.0,
         "log_effect_std": (0.1, 0.7),
+        # A product with a price could turn its elasticity positive
+        "p_interaction": 0.0,
         "p_lead": 0.15,
         "max_lead": 3,
         "p_rebound": 0.4,
@@ -743,7 +750,8 @@ class RegressionSpec(_Spec):
         p_count (float): Probability that a non-negative target is observed
             as Poisson or negative-binomial counts (default: 0).
         count_mean (tuple[float, float]): Range of the mean count on the
-            calibration window, log-uniform (default: (0.5, 50)).
+            calibration window, log-uniform (default: (0.5, 50)). A group
+            whose effect leaves almost no demand there is redrawn.
     """
 
     _optional: ClassVar[frozenset[str]] = frozenset(
@@ -1585,12 +1593,13 @@ class GroupBatch:
         ``observed`` ``(B, C, T)`` (False for padding and missing values),
         ``target_mask``, ``known_future_mask`` and ``channel_mask``
         ``(B, C)``, and ``lengths`` ``(B,)``. Groups with a forecast origin add
-        ``horizon`` ``(B,)``, the forecast steps among the kept steps, so the
-        origin is at ``lengths - horizon`` (0 for groups without one). ``align='end'`` right-aligns
-        series (left padding) so the last observed steps line up; longer
-        groups keep their last ``max_length`` steps (``'end'``) or first
-        steps (``'start'``). Groups with more channels than ``max_channels``
-        raise.
+        ``horizon`` ``(B,)``, the forecast steps among the kept steps (0 for
+        groups without an origin). ``align='end'`` right-aligns series (left
+        padding) so the last observed steps line up; longer groups keep their
+        last ``max_length`` steps (``'end'``) or first steps (``'start'``). On
+        the time axis of the arrays the origin is therefore at ``T - horizon``
+        with ``align='end'`` and at ``lengths - horizon`` with ``'start'``.
+        Groups with more channels than ``max_channels`` raise.
         """
         if align not in ("end", "start"):
             raise ValueError("align must be 'end' or 'start'")
@@ -1781,7 +1790,8 @@ class GroupBatch:
         are cropped to the receiver's length (their first steps, which keeps
         the crop causal). If no donor is that long, the longest other group is
         used and the control group is cropped to its length (recorded as
-        ``cropped_to``). Every (target count, covariate count) bucket needs at
+        ``cropped_to``) and takes its forecast origin, which its issued
+        forecasts are built around (recorded as ``origin``). Every (target count, covariate count) bucket needs at
         least two groups. Whole covariate sets move together, so relations
         between covariates are preserved while their relation to the targets
         is broken. Targets keep their channel positions; the donor's
@@ -1832,8 +1842,12 @@ class GroupBatch:
                 "covariates_from": donor.group_id,
                 "covariate_sources": sources,
             }
+            origin = group.origin
             if length < group.length:
                 recipe["cropped_to"] = length
+                if origin is not None:
+                    origin = donor.origin
+                    recipe["origin"] = origin
             shuffled.append(
                 replace(
                     group,
@@ -1842,9 +1856,7 @@ class GroupBatch:
                     roles=tuple(roles),
                     recipe=recipe,
                     components=None,
-                    origin=None
-                    if group.origin is None or group.origin >= length
-                    else group.origin,
+                    origin=origin,
                 )
             )
         return GroupBatch(tuple(shuffled), self.time_dtype)
@@ -2228,8 +2240,9 @@ class GroupPrior(_Spec):
     lags and AR filters read it, the standardization of drivers and the
     strength of the effect are fixed on it, and it is then discarded. No
     statistic of the emitted window feeds back into the composition, so the
-    covariate effect at time ``t`` uses no later value. Latent series come
-    from the wrapped generators as whole paths.
+    covariate effect at time ``t`` uses no later value, except for terms with
+    a ``lead``, which read their covariate that many steps ahead. Latent
+    series come from the wrapped generators as whole paths.
 
     Effect strength (``RegressionSpec``): under additive composition the
     centered effect is scaled so that its variance on the calibration window
@@ -2471,8 +2484,10 @@ class GroupPrior(_Spec):
         Only for :class:`RegressionSpec`. Group ``i`` keeps the length of
         ``series[i]`` (the prior's ``length`` and ``target_pool`` are unused),
         and depends only on ``(seed, start_group + i)`` and that series. The
-        calibration window is the first ``burn_in`` steps of the series,
-        mirrored in front of it. Non-negative series compose, close and
+        effect is sized on the first ``burn_in`` observed values of the series
+        before the forecast origin, repeated if there are fewer, and leaving
+        out a constant start (a product that is not sold yet). A series
+        without two different values there is rejected. Non-negative series compose, close and
         saturate as positive targets; the target gets no AR feedback and no
         count noise, which would change the series' own dynamics. Missing
         values are interpolated for the composition and are missing in the
@@ -2485,44 +2500,33 @@ class GroupPrior(_Spec):
         if self.mechanism.kind != "regression":
             raise ValueError("sample_onto needs a RegressionSpec mechanism")
         ids = list(range(start_group, start_group + len(series)))
-        bases, missing, units = {}, [], []
-        shortest = 2 if self.horizon is None else self.horizon[1] + 1
-        for gid, values in zip(ids, series, strict=True):
-            x = np.array(values, dtype=np.float64).reshape(-1)
-            finite = np.isfinite(x)
-            if x.size < shortest or not finite.any():
-                raise ValueError(
-                    f"series {gid - start_group} needs at least {shortest} steps "
-                    "and one finite value"
-                )
-            if not finite.all():
-                steps = np.arange(x.size)
-                x = np.interp(steps, steps[finite], x[finite])
-            # Compose large series in a unit well inside the magnitude limit
-            unit = max(1.0, float(np.abs(x).max()) / 1e4)
-            bases[gid] = x / unit
-            missing.append(~finite)
-            units.append(unit)
+        bases = {}
+        for i, values in enumerate(series):
+            base = _given_base(values, self.horizon, self.burn_in)
+            if isinstance(base, str):
+                raise ValueError(f"series {i} needs {base}")
+            bases[start_group + i] = base
         groups = []
-        for group, gaps, unit in zip(
+        for group, base in zip(
             self._sample_ids(seed, ids, n_jobs, True, components, bases),
-            missing,
-            units,
+            bases.values(),
             strict=True,
         ):
+            unit = base.unit
             values = np.array(group.values)
             for entry in group.recipe["channels"]:
                 if entry["kind"] in ("target", "target_forecast"):
                     values[entry["channel"]] *= unit
-            values[group.target_index, gaps] = np.nan
+            values[group.target_index, ~base.observed] = np.nan
             parts = group.components
+            additive = group.recipe["composition"] == "additive"
             if parts is not None:
-                additive = group.recipe["composition"] == "additive"
                 parts = {
                     "base": parts["base"] * unit,
                     "effect": parts["effect"] * (unit if additive else 1.0),
                 }
-            recipe = {**group.recipe, "base": "given", "base_unit": unit}
+            recipe = {**group.recipe, "base": "given"}
+            _rescale_truth(recipe, unit, additive)
             if not recipes:
                 recipe = {
                     k: recipe[k]
@@ -2534,7 +2538,6 @@ class GroupPrior(_Spec):
                         "attempt",
                         "mechanism",
                         "base",
-                        "base_unit",
                     )
                 }
             groups.append(
@@ -2602,7 +2605,7 @@ class GroupPrior(_Spec):
         n_jobs: int,
         recipes: bool,
         components: bool,
-        bases: dict[int, np.ndarray] | None = None,
+        bases: dict[int, _GivenBase] | None = None,
     ) -> list[Group]:
         workers = 0 if n_jobs == -1 else max(int(n_jobs), 1)
         pending = dict.fromkeys(ids, 0)
@@ -3134,16 +3137,83 @@ def _stack_drivers(
     return np.stack(ser[start:stop])
 
 
+@dataclass(frozen=True)
+class _GivenBase:
+    """A given target base, in units of ``unit``."""
+
+    values: np.ndarray  # missing values interpolated
+    observed: np.ndarray
+    unit: float
+    start: int  # observed values before the last one of the constant start
+
+    def calibration_window(self, burn_in: int, origin: int | None) -> np.ndarray:
+        """``burn_in`` observed values from before the origin, which only
+        serve to size the effect: the first ones after a constant start,
+        repeated if there are fewer."""
+        history = self.values[:origin][self.observed[:origin]][self.start :]
+        # Symmetric padding keeps the first change inside the window
+        return np.pad(history, (burn_in, 0), mode="symmetric")[:burn_in]
+
+
+def _power_of_two(x: float) -> float:
+    """Smallest power of two at or above ``x > 0``: an exact change of units."""
+    return float(2.0 ** np.ceil(np.log2(x)))
+
+
+def _given_base(
+    values: Any, horizon: tuple[int, int] | None, burn_in: int
+) -> _GivenBase | str:
+    """Prepare a series for :meth:`GroupPrior.sample_onto`, or say what it
+    lacks."""
+    x = np.array(values, dtype=np.float64).reshape(-1)
+    observed = np.isfinite(x)
+    longest = 0 if horizon is None else horizon[1]
+    shortest = max(2, longest + 1)
+    if x.size < shortest or not observed.any():
+        return f"at least {shortest} steps and one finite value"
+    if not observed.all():
+        steps = np.arange(x.size)
+        x = np.interp(steps, steps[observed], x[observed])
+    # Whether and from where the history is usable, and the magnitude it is
+    # composed at, must not depend on values after the origin
+    known = slice(x.size - longest)
+    history = x[known][observed[known]]
+    level = float(np.abs(history).max(initial=0.0))
+    unit = _power_of_two(level / 100.0) if level > 0 else 1.0
+    # One change of this size in ``burn_in`` steps has a std above MIN_STD
+    moved = np.flatnonzero(np.abs(history - history[:1]) > MIN_STD * burn_in * unit)
+    if not moved.size:
+        return "two different values before the forecast origin"
+    # Only a peak near the magnitude limit asks for a larger unit
+    unit = max(unit, _power_of_two(float(np.abs(x).max()) / (MAX_ABS / 100.0)))
+    return _GivenBase(x / unit, observed, unit, int(moved[0]) - 1)
+
+
+def _rescale_truth(recipe: dict[str, Any], unit: float, additive: bool) -> None:
+    """Express a recipe's target-sized numbers in a target unit that is
+    ``unit`` times smaller (replaces the entries, does not mutate them)."""
+    if additive:
+        for name in ("effect_scale", "unit_effect_scale"):
+            if name in recipe:
+                recipe[name] = recipe[name] * unit
+    recipe["terms"] = [
+        {**term, "reference": term["reference"] * unit}
+        if term.get("reference") is not None
+        else term
+        for term in recipe["terms"]
+    ]
+
+
 def _plan_regression(
     prior: GroupPrior,
     spec: RegressionSpec,
     rng: np.random.Generator,
     gid: int,
     attempt: int,
-    given: np.ndarray | None = None,
+    given: _GivenBase | None = None,
 ) -> _Plan:
     length, total, origin = prior._draw_length(
-        rng, None if given is None else given.shape[0]
+        rng, None if given is None else given.values.shape[0]
     )
     n_cov = int(rng.integers(spec.n_covariates[0], spec.n_covariates[1] + 1))
     is_null = bool(rng.random() < spec.p_null)
@@ -3204,7 +3274,7 @@ def _plan_regression(
         if rng.random() < spec.p_target_ar
         else 0.0
     )
-    positive = target_spec.positive if given is None else bool(given.min() >= 0)
+    positive = target_spec.positive if given is None else bool(given.values.min() >= 0)
     multiplicative = bool(positive and rng.random() < spec.p_multiplicative)
     share = float(rng.uniform(*spec.effect_share))
     log_std = float(rng.uniform(*spec.log_effect_std))
@@ -3250,7 +3320,10 @@ def _plan_regression(
     }
     plan = _Plan(gid, attempt, length, total, requests, data, origin)
     if given is not None:
-        plan.given[0] = np.pad(given, (prior.burn_in, prior._tail), mode="reflect")
+        window = given.calibration_window(prior.burn_in, origin)
+        plan.given[0] = np.concatenate(
+            [window, np.pad(given.values, (0, prior._tail), mode="edge")]
+        )
     return plan
 
 
@@ -3406,11 +3479,16 @@ def _window_stats(x: np.ndarray, burn_in: int) -> tuple[float, float]:
 
 def _counts(
     y: np.ndarray, burn_in: int, count: dict[str, Any]
-) -> tuple[np.ndarray, float]:
-    """Counts with expectation proportional to ``y``, and the factor used."""
+) -> tuple[np.ndarray, float] | None:
+    """Counts with expectation proportional to the positive part of ``y``, and
+    the factor used; None if the effect leaves too little of it on the
+    calibration window to set a mean."""
     rng = np.random.default_rng(count["seed"])
-    level = float(y[:burn_in].mean())
-    factor = count["mean"] / level if level >= MIN_STD else 1.0
+    window = y[:burn_in]
+    level = float(np.clip(window, 0.0, None).mean())
+    if level < max(MIN_STD, _MIN_COUNT_SHARE * float(np.abs(window).mean())):
+        return None
+    factor = count["mean"] / level
     expected = np.clip(y * factor, 0.0, _MAX_COUNT)
     if count["shape"] is not None:
         shape = count["shape"]
@@ -3539,7 +3617,10 @@ def _finish_regression(
     expected = target = comp["y"]
     factor = None
     if d["count"] is not None:
-        target, factor = _counts(expected, window, d["count"])
+        counted = _counts(expected, window, d["count"])
+        if counted is None:
+            return "effect leaves no demand to count on the calibration window"
+        target, factor = counted
         expected = expected * factor
         if parts is not None:
             parts["base"] *= factor
@@ -3616,6 +3697,7 @@ def _finish_regression(
         recipe["unit_effect_scale"] = comp["unit_scale"]
     if factor is not None:
         recipe["count"] = {**d["count"], "factor": factor}
+        _rescale_truth(recipe, factor, not multiplicative)
     return channels, out_roles, recipe, parts
 
 

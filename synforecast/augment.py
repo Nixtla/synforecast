@@ -11,7 +11,7 @@ import logging
 import math
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Self, get_args
 
@@ -33,9 +33,12 @@ from synforecast._dtw import nearest_dtw_neighbors
 from synforecast._fitting import fit_generator_params
 from synforecast._lib import augmentation as _rs_augmentation
 from synforecast.base import _categorize_ids
-from synforecast.groups import GroupPrior, RegressionSpec
+from synforecast.groups import Group, GroupPrior, RegressionSpec, _given_base
 
 logger = logging.getLogger(__name__)
+
+# Steps CovariateEffects composes at a time, which bounds its working memory
+_MAX_CHUNK_STEPS = 2**20
 
 FittableGenerator = Literal[
     "RandomWalkGenerator",
@@ -1021,9 +1024,9 @@ class CovariateEffects(BaseAugmenter):
     ground truth of every copy use :meth:`~synforecast.GroupPrior.sample_onto`,
     which this strategy runs.
 
-    Missing target values stay missing. Series without a finite value, with
-    fewer than two rows, or not longer than ``horizon`` are skipped with a
-    logged warning.
+    Missing target values stay missing. Series without two different values
+    before the horizon, which leave nothing to size an effect on, are skipped
+    with a logged warning.
 
     Args:
         mechanism (RegressionSpec): Covariates and their effects; its
@@ -1033,8 +1036,10 @@ class CovariateEffects(BaseAugmenter):
         horizon (int | None): Forecast horizon at the end of every series:
             covariates that are issued forecasts have errors that grow from
             there on (default: None).
-        burn_in (int): Steps at the start of a series that set the effect's
-            size (default: 128).
+        burn_in (int): Observed values at the start of a series, after any
+            constant start, that set the effect's size (default: 128).
+        n_jobs (int): Native worker threads; -1 uses all cores. Results do not
+            depend on it (default: 1).
         seed (int | None): Default random seed for ``apply``.
 
     Example:
@@ -1056,6 +1061,14 @@ class CovariateEffects(BaseAugmenter):
     burn_in: Int = Field(
         default=128, ge=16, description="Steps that set the effect's size"
     )
+    n_jobs: Int = Field(default=1, ge=-1, description="Native worker threads")
+
+    @field_validator("n_jobs")
+    @classmethod
+    def _check_n_jobs(cls, value: int) -> int:
+        if value == 0:
+            raise ValueError("n_jobs must be -1 or at least 1")
+        return value
 
     def _synthesize(self, run: "_Run") -> list[nw.DataFrame]:
         id_col, _, target_col, _ = run.columns
@@ -1073,7 +1086,7 @@ class CovariateEffects(BaseAugmenter):
         for series_id in unique_ids:
             values = run.partitions[series_id].select(target_col).to_numpy().flatten()
             values = values.astype(float)
-            if len(values) < shortest or not np.isfinite(values).any():
+            if isinstance(_given_base(values, prior.horizon, self.burn_in), str):
                 skipped.append(series_id)
                 continue
             used.append(series_id)
@@ -1081,11 +1094,15 @@ class CovariateEffects(BaseAugmenter):
         _warn_skipped("covariate effects", skipped)
         if unique_ids and not used:
             raise ValueError(
-                "covariate effects require at least 1 usable series (a finite "
-                f"value and >= {shortest} rows)"
+                "covariate effects require at least 1 usable series (two "
+                f"different values before the horizon and >= {shortest} rows)"
             )
         seed = int(run.rng.integers(0, 2**63))
-        groups = prior.sample_onto(bases, seed).groups
+        groups: list[Group] = []
+        for start, stop in _chunks([len(b) for b in bases], _MAX_CHUNK_STEPS):
+            groups += prior.sample_onto(
+                bases[start:stop], seed, start, n_jobs=self.n_jobs, recipes=False
+            )
         n_columns = max((len(g.covariate_indices) for g in groups), default=0)
         columns = [f"exog_{k}" for k in range(n_columns)]
         clash = sorted(set(columns) & set(run.df.columns))
@@ -1118,7 +1135,18 @@ class CovariateEffects(BaseAugmenter):
                 added.append(
                     nw.new_series(name, np.concatenate(parts), backend=run.out_engine)
                 )
-            frames.append(frame.with_columns(*added) if added else frame)
+            # NaN and null differ on polars: mark missing values as null, in the
+            # target if that is how the source marks them
+            missing = list(columns)
+            if run.out_partitions[series_id][target_col].null_count() > 0:
+                missing.append(target_col)
+            frame = frame.with_columns(*added)
+            frames.append(
+                frame.with_columns(
+                    nw.when(~nw.col(c).is_nan()).then(nw.col(c)).alias(c)
+                    for c in missing
+                )
+            )
         return frames
 
 
@@ -1434,6 +1462,18 @@ def _reserve_generated_id(proposed: str, reserved: set[str]) -> str:
         suffix += 1
     reserved.add(candidate)
     return candidate
+
+
+def _chunks(lengths: list[int], limit: int) -> Iterator[tuple[int, int]]:
+    """Consecutive index ranges of at most ``limit`` total steps, or one item."""
+    start, steps = 0, 0
+    for i, length in enumerate(lengths):
+        if i > start and steps + length > limit:
+            yield start, i
+            start, steps = i, 0
+        steps += length
+    if start < len(lengths):
+        yield start, len(lengths)
 
 
 def _copy_reference_frames(
