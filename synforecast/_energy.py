@@ -1,4 +1,4 @@
-"""Energy targets driven by latent weather (behind ``synforecast.groups.EnergySpec``).
+"""Energy targets driven by latent weather (behind ``synforecast.groups.energy_prior``).
 
 One site's cloud cover, temperature and wind are latent AR processes on a
 calendar. Load, solar, wind power and price are deterministic responses to

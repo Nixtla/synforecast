@@ -119,8 +119,13 @@ class _EnergyPlan(Plan):
         }
 
 
-class EnergySpec(MechanismSpec):
-    """Load, solar, wind power or price driven by latent weather.
+class EnergySimulation(MechanismSpec):
+    """Load, solar, wind power or price driven by simulated weather: the
+    mechanism behind :func:`energy_prior`.
+
+    A regression adds the effects of separate covariates to a base series.
+    Here the target and its covariates are computed from one simulated site
+    instead, which gives them the shapes that physics and markets impose.
 
     Per group, one site's cloud cover, temperature and wind are drawn as
     latent processes on the prior's calendar, and one target responds to them:
@@ -133,10 +138,10 @@ class EnergySpec(MechanismSpec):
 
     A covariate known in the future is a *forecast*; one that is not
     (probability ``1 - p_known_future``) is the past-only measurement. One
-    forecast system (:class:`ForecastSpec`) covers the group: errors enter the latent weather, and
-    derived covariates (irradiance, wind speed, the load and renewables
-    forecasts of a price group) follow from the forecast weather, so they are
-    consistent with each other. With a ``horizon`` on the prior, errors after
+    forecast system (:class:`ForecastSpec`) covers the group: errors enter the
+    latent weather, and derived covariates (irradiance, wind speed, the load and
+    renewables forecasts of a price group) follow from the forecast weather, so
+    they are consistent with each other. With a ``horizon`` on the prior, errors after
     the origin are fresh and grow with the lead time. Distractors are weather
     of an unrelated site.
 
@@ -176,7 +181,7 @@ class EnergySpec(MechanismSpec):
     log10_scale: tuple[float, float] = (0.0, 4.0)
 
     @model_validator(mode="after")
-    def _check(self) -> EnergySpec:
+    def _check(self) -> EnergySimulation:
         if not self.targets:
             raise ValueError("targets must not be empty")
         if not 1 <= self.n_covariates[0] <= self.n_covariates[1]:

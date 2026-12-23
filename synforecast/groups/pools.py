@@ -9,10 +9,8 @@ from synforecast.groups.drivers import (
     FollowerSpec,
     Link,
     LinkedDrivers,
-    Response,
     SourceSpec,
 )
-from synforecast.groups.regression import RegressionSpec
 from synforecast.groups.series import GeneratorSpec, default_driver_pool
 from synforecast.support import BINARY, COUNT, FRACTION, NONNEGATIVE, REAL, Support
 
@@ -147,75 +145,3 @@ def linked_driver_pool(weight: float = 1.0) -> list[LinkedDrivers]:
             **shared,
         ),
     ]
-
-
-def retail_regression(period: int = 7, **overrides: Any) -> RegressionSpec:
-    """Sales driven by price and promotions, as a :class:`RegressionSpec`.
-
-    Non-negative demand responds multiplicatively to a price (a higher price
-    that lasts always lowers it, also net of a rebound), promotion flags of
-    varying depth and recurring events, without interactions between them.
-    A promotion usually shows in the price and in its flags at once
-    (:class:`LinkedDrivers`), and some work better than others.
-    Effects may anticipate a known event and rebound after it, closures stop
-    sales, and most targets are observed as counts.
-
-    Args:
-        period (int): Steps of the shortest calendar cycle (default: 7, for
-            daily data).
-        **overrides: :class:`RegressionSpec` fields to replace.
-    """
-    from synforecast import generators as g
-
-    if period < 2:
-        raise ValueError("period must be at least 2")
-
-    def flag(support: Support = BINARY, **params: Any) -> GeneratorSpec:
-        return GeneratorSpec(generator=g.EventGenerator, params=params, support=support)
-
-    fields: dict[str, Any] = {
-        "target_pool": [
-            GeneratorSpec(generator=g.IntermittentDemandGenerator, support=COUNT),
-            GeneratorSpec(generator=g.PoissonProcessGenerator, support=COUNT),
-            GeneratorSpec(generator=g.DailyActiveUsersGenerator, support=NONNEGATIVE),
-        ],
-        "driver_pool": [
-            LinkedDrivers(
-                source=flag(active_share=(0.05, 0.3), duration=(1.0, 7.0)),
-                drivers=(
-                    FollowerSpec(
-                        series=GeneratorSpec(
-                            generator=g.PriceGenerator, support=_CENTS
-                        ),
-                        scale="relative",
-                        sign=-1,
-                    ),
-                    FollowerSpec(series=flag(), scale="unit", sign=1),
-                    FollowerSpec(
-                        series=flag(FRACTION, depth=(0.2, 1.0)), scale="unit", sign=1
-                    ),
-                ),
-                link=Link(share=(0.6, 1.0)),
-                weight=2.0,
-            ),
-            DriverSpec(
-                series=flag(period=4 * period, duration=(1.0, 3.0)), scale="unit"
-            ),
-            # Only the closure: a store has no known capacity
-            constraint_driver_pool()[0],
-        ],
-        "response": Response(
-            edge_kinds=("linear", "saturating"),
-            max_lag=0,
-            p_lead=0.15,
-            max_lead=3,
-            p_rebound=0.4,
-            event_effect_std=(0.0, 0.6),
-        ),
-        "p_known_future": 0.9,
-        "p_multiplicative": 1.0,
-        "log_effect_std": (0.1, 0.7),
-        "p_interaction": 0.0,
-        "p_count": 0.7,
-    }
-    return RegressionSpec(**{**fields, **overrides})

@@ -20,7 +20,7 @@ from synforecast.groups.base import (
 from synforecast.groups.containers import Group, GroupBatch, ObservationSpec
 from synforecast.groups.coupled import CoupledSpec
 from synforecast.groups.energy import (
-    EnergySpec,
+    EnergySimulation,
 )
 from synforecast.groups.fixed import FixedRegressionSpec
 from synforecast.groups.given import _given_base, _GivenBase, _rescale_truth
@@ -41,7 +41,9 @@ from synforecast.groups.series import (
 from synforecast.groups.varx import VARXSpec
 from synforecast.support import Support, SupportName
 
-Mechanism = RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec | EnergySpec
+Mechanism = (
+    RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec | EnergySimulation
+)
 
 
 class GroupPrior(_Spec):
@@ -103,9 +105,9 @@ class GroupPrior(_Spec):
     replayed individually with :meth:`replay`.
 
     Args:
-        mechanism (RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec | EnergySpec):
-            How the channels are generated and related
-            (default: ``RegressionSpec()``).
+        mechanism (RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec):
+            How the channels are generated and related. :func:`energy_prior`
+            uses a simulation of its own (default: ``RegressionSpec()``).
         length (tuple[int, int]): Inclusive range of emitted lengths
             (default: (256, 1024)).
         freq (str | int): Pandas offset alias or positive integer time step

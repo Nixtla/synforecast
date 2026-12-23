@@ -1,5 +1,5 @@
 """Tests for the covariate mechanisms of ``synforecast.groups``: response
-shapes, rules, issued forecasts, forecast origins, followers, energy groups
+shapes, rules, issued forecasts, forecast origins, followers, domain presets
 and composition onto given series."""
 
 import json
@@ -13,7 +13,6 @@ from synforecast import (
     Closure,
     CoupledSpec,
     DriverSpec,
-    EnergySpec,
     FixedRegressionSpec,
     FollowerSpec,
     ForecastSpec,
@@ -32,9 +31,10 @@ from synforecast import (
     constraint_driver_pool,
     default_driver_pool,
     default_target_pool,
+    energy_prior,
     event_driver_pool,
     linked_driver_pool,
-    retail_regression,
+    retail_prior,
 )
 from synforecast.generators import (
     EventGenerator,
@@ -45,6 +45,7 @@ from synforecast.generators import (
     StepGenerator,
 )
 from synforecast.groups import forecasts, regression
+from synforecast.groups.energy import EnergySimulation
 
 WHITE = GeneratorSpec(
     generator=SARIMAGenerator,
@@ -169,14 +170,14 @@ PRIORS = {
         length=(100, 300),
         horizon=(8, 48),
     ),
-    "retail": GroupPrior(
-        mechanism=retail_regression(), length=(120, 200), freq="D", horizon=(7, 28)
-    ),
+    "retail": retail_prior(length=(120, 200)),
     "followers": GroupPrior(
         mechanism=CoupledSpec(targets="followers"), length=(100, 200), horizon=(8, 8)
     ),
     "energy": GroupPrior(
-        mechanism=EnergySpec(n_distractors=(0, 2)), length=(100, 200), horizon=(24, 48)
+        mechanism=EnergySimulation(n_distractors=(0, 2)),
+        length=(100, 200),
+        horizon=(24, 48),
     ),
 }
 
@@ -1895,7 +1896,7 @@ def test_counts_need_demand_on_the_calibration_window(monkeypatch) -> None:
 
 
 def test_lasting_retail_prices_always_lower_sales() -> None:
-    prior = GroupPrior(mechanism=retail_regression(), length=(64, 64))
+    prior = retail_prior(length=(64, 64))
     seen = 0
     for group in prior.sample(200, seed=0):
         price = {
@@ -1920,7 +1921,9 @@ def test_lasting_retail_prices_always_lower_sales() -> None:
 
 
 @pytest.mark.parametrize(
-    "mechanism", [RegressionSpec(), CoupledSpec(), EnergySpec()], ids=lambda m: m.kind
+    "mechanism",
+    [RegressionSpec(), CoupledSpec(), EnergySimulation()],
+    ids=lambda m: m.kind,
 )
 def test_every_mechanism_gets_an_origin(mechanism) -> None:
     prior = GroupPrior(mechanism=mechanism, length=(100, 140), horizon=(10, 20))
@@ -2298,12 +2301,66 @@ def test_followers_are_targets_and_leaders_covariates() -> None:
         CoupledSpec(targets="followers", couplings=("mixing",))
 
 
+# -- domain presets ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("preset", [retail_prior, energy_prior])
+def test_presets_are_priors_with_settings_to_replace(preset) -> None:
+    prior = preset()
+    assert isinstance(prior, GroupPrior)
+    changed = preset(length=(400, 400), horizon=(10, 10), burn_in=200)
+    assert changed.mechanism == prior.mechanism and changed.freq == prior.freq
+    (group,) = changed.sample(1, seed=0)
+    assert group.length == 400 and group.origin == 390
+    with pytest.raises(ValidationError):
+        preset(p_count=1.0)
+
+
+@pytest.mark.parametrize("period", [2, 7, 24])
+def test_retail_lengths_follow_the_period(period) -> None:
+    prior = retail_prior(period)
+    assert prior.length == (26 * period, 104 * period)
+    assert prior.horizon == (period, 4 * period)
+    assert len(prior.sample(3, seed=0)) == 3
+    with pytest.raises(ValueError, match="at least 2"):
+        retail_prior(1)
+
+
+@pytest.mark.parametrize(
+    ("freq", "day"), [("12h", 2), ("8h", 3), ("h", 24), ("15min", 96)]
+)
+def test_energy_groups_follow_the_frequency(freq, day) -> None:
+    prior = energy_prior(freq)
+    assert prior.freq == freq and prior.burn_in == (28 if day == 2 else 7 * day)
+    for group in prior.sample(5, seed=0):
+        assert 14 * day <= group.length <= 42 * day
+        assert day <= group.length - group.origin <= 2 * day
+
+
+@pytest.mark.parametrize("freq", ["D", "7min", 1])
+def test_energy_needs_a_sub_daily_frequency(freq) -> None:
+    with pytest.raises(ValueError, match="sub-daily"):
+        energy_prior(freq)
+
+
+@pytest.mark.parametrize("target", ["load", "solar", "wind", "price"])
+def test_energy_targets_can_be_chosen(target) -> None:
+    prior = energy_prior(targets=[target], p_known_future=1.0, forecast=None)
+    for group in prior.sample(3, seed=0):
+        first, *others = group.recipe["channels"]
+        assert first["variable"] == target
+        assert {e["observed_as"] for e in others} == {"measurement"}
+        assert set(group.roles) == {"target", "future"}
+    with pytest.raises(ValidationError):
+        energy_prior(targets=["gas"])
+
+
 # -- energy ------------------------------------------------------------------------
 
 
 def _energy(target, **kw) -> GroupPrior:
     return GroupPrior(
-        mechanism=EnergySpec(targets=(target,), n_distractors=(0, 0), **kw),
+        mechanism=EnergySimulation(targets=(target,), n_distractors=(0, 0), **kw),
         length=(480, 480),
         horizon=(48, 48),
     )
@@ -2407,13 +2464,15 @@ def test_energy_follows_the_calendar_and_the_frequency() -> None:
     peak = np.average(np.arange(24), weights=np.roll(sun, offset))
     assert 10 < peak < 14
     for freq in ("30min", "15min"):
-        GroupPrior(mechanism=EnergySpec(), freq=freq, length=(96, 96)).sample(3, 0)
+        GroupPrior(mechanism=EnergySimulation(), freq=freq, length=(96, 96)).sample(
+            3, 0
+        )
     for freq in ("D", "7min", 1):
         with pytest.raises(ValidationError, match="sub-daily"):
-            GroupPrior(mechanism=EnergySpec(), freq=freq)
+            GroupPrior(mechanism=EnergySimulation(), freq=freq)
     with pytest.raises(ValidationError, match="apply_to"):
         GroupPrior(
-            mechanism=EnergySpec(), overlays=GroupOverlaySpec(apply_to="drivers")
+            mechanism=EnergySimulation(), overlays=GroupOverlaySpec(apply_to="drivers")
         )
 
 
@@ -2480,7 +2539,7 @@ def _supports(recipe) -> dict[int, Support]:
             p_count=0.2,
         ),
         CoupledSpec(base_pool=[COUNTS, WHITE]),
-        EnergySpec(noise=(1.0, 1.0)),
+        EnergySimulation(noise=(1.0, 1.0)),
         FixedRegressionSpec(
             drivers=(COUNTS,),
             terms=(Term(kind="linear", driver=0, coef=-1.0),),
@@ -2604,8 +2663,8 @@ def test_draws_are_brought_to_their_support() -> None:
         default_target_pool,
         event_driver_pool,
         constraint_driver_pool,
-        lambda: retail_regression().target_pool,
-        lambda: retail_regression().driver_pool,
+        lambda: retail_prior().mechanism.target_pool,
+        lambda: retail_prior().mechanism.driver_pool,
     ],
 )
 def test_preset_supports_describe_their_generators(pool) -> None:

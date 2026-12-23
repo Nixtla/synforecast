@@ -82,7 +82,7 @@
   `linked_driver_pool()` about twice the time of the same covariates unlinked.
   Most of what is left is Python planning, which threads do not help. Planning
   in Rust would.
-- **`EnergySpec` and group overlays** — energy groups are drawn at about 40% of
+- **`energy_prior()` and group overlays** — energy groups are drawn at about 40% of
   the speed of the default prior, and overlays halve it.
 - **Group benchmarks** — `benchmark_groups.py` leaves out energy, linked
   covariates, overlays and `to_padded()`. Cover them, store the results and

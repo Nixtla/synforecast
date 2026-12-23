@@ -32,7 +32,7 @@ class ForecastSpec(_Spec):
     they are, unless their :class:`DriverSpec` has a ``forecast`` of its own.
 
     Used by ``forecast`` of :class:`RegressionSpec`, :class:`DriverSpec`,
-    :class:`FixedRegressionSpec`, :class:`CoupledSpec` and :class:`EnergySpec`,
+    :class:`FixedRegressionSpec`, :class:`CoupledSpec` and :func:`energy_prior`,
     and by ``target_forecast`` of :class:`RegressionSpec`. :class:`VARXSpec`
     has no forecasts: its oracle needs the realized regressors.
 

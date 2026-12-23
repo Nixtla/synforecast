@@ -12,8 +12,11 @@ mechanism decides how the channels relate:
   mixing and lead-lag;
 - :class:`VARXSpec`: a linear VAR panel of targets driven by regressors, with
   an oracle forecast (:class:`VARXTruth`);
-- :class:`EnergySpec`: load, solar, wind or price driven by latent weather,
-  with weather forecasts as covariates.
+
+A mechanism is a method: how channels are generated. How one covariate behaves
+is a property of its driver: its response, links and forecasts. A domain is a
+choice of both, so it is a preset that returns a prior: :func:`retail_prior`, and
+:func:`energy_prior`, which brings a simulation of its own.
 
 A prior with a ``horizon`` gives every group a forecast origin, which
 covariates that are themselves forecasts and future cuts are relative to.
@@ -37,7 +40,8 @@ The modules, from the specs up:
   ``fixed``, ``coupled``, ``varx`` and ``energy`` implement it, with ``links``
   and ``compose`` for the first two;
 - ``sampling``: batched draws of many plans; ``overlays``: patterns on top;
-- ``containers``: the groups that come out; ``prior``: the public entry point.
+- ``containers``: the groups that come out; ``prior``: the public entry
+  point; ``presets``: priors for a domain.
 
 The idea of teaching a forecasting model to use covariates from synthetic
 regression problems follows TabPFN (Hollmann et al., 2025,
@@ -66,7 +70,6 @@ from synforecast.groups.drivers import (
     Response,
     SourceSpec,
 )
-from synforecast.groups.energy import EnergySpec
 from synforecast.groups.fixed import FixedRegressionSpec
 from synforecast.groups.forecasts import ForecastSpec
 from synforecast.groups.overlays import GroupOverlaySpec
@@ -74,8 +77,8 @@ from synforecast.groups.pools import (
     constraint_driver_pool,
     event_driver_pool,
     linked_driver_pool,
-    retail_regression,
 )
+from synforecast.groups.presets import energy_prior, retail_prior
 from synforecast.groups.prior import GroupPrior
 from synforecast.groups.probes import probe_suite
 from synforecast.groups.regression import RegressionSpec
@@ -92,7 +95,6 @@ __all__ = [
     "Closure",
     "CoupledSpec",
     "DriverSpec",
-    "EnergySpec",
     "FixedRegressionSpec",
     "FollowerSpec",
     "ForecastSpec",
@@ -114,8 +116,9 @@ __all__ = [
     "constraint_driver_pool",
     "default_driver_pool",
     "default_target_pool",
+    "energy_prior",
     "event_driver_pool",
     "linked_driver_pool",
     "probe_suite",
-    "retail_regression",
+    "retail_prior",
 ]

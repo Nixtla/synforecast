@@ -45,7 +45,7 @@
   - `ForecastSpec`: known-future covariates that are forecasts rather than the
     realized series, with the size, persistence, growth over the horizon and
     bias of their errors. Set as `forecast` of `RegressionSpec`, `DriverSpec`,
-    `FixedRegressionSpec`, `CoupledSpec` and `EnergySpec`;
+    `FixedRegressionSpec`, `CoupledSpec` and `energy_prior()`;
     `RegressionSpec(target_forecast=...)` adds a forecast of the target. Only
     measured series have forecasts: what people set in advance, which
     `BaseGenerator.nature` tells, is known as it is unless its `DriverSpec` has a
@@ -55,13 +55,15 @@
     are fresh after it and grow with the lead time, and
     `ObservationSpec(p_future_cut=...)` ends known-future covariates between
     the origin and the last step.
-  - `EnergySpec`: load, solar, wind power or price driven by latent weather,
-    observed through consistent forecasts or measurements.
   - `CoupledSpec(targets='followers')`: lead-lag roots are the covariates.
   - `GroupPrior.sample_onto(series, seed)`: known covariate effects on given
     series, sized on their first observed values before the forecast origin.
-  - Presets `event_driver_pool()`, `constraint_driver_pool()`,
-    `linked_driver_pool()` and `retail_regression()`.
+  - Pools `event_driver_pool()`, `constraint_driver_pool()` and
+    `linked_driver_pool()`.
+  - Priors for a domain, `retail_prior()` for sales and `energy_prior()` for
+    load, solar power, wind power or prices driven by simulated weather, observed
+    through consistent forecasts or measurements. They return a complete
+    `GroupPrior`.
 - `GeneratorSpec(support=...)` replaces `positive`: the values a generator's
   series can take, as a `Support` (bounds and the step of a grid) or one of
   `'nonnegative'`, `'fraction'`, `'count'` and `'binary'`. `CoupledSpec` takes

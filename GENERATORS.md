@@ -1024,7 +1024,6 @@ probability.
 | `FixedRegressionSpec` | An explicit regression on raw driver values; `probe_suite()` builds covariate-extraction probes from it |
 | `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); non-negative generators are coupled in log space and keep their own zeros; all channels targets, one target plus covariates, or lead-lag roots as covariates (`targets='followers'`) |
 | `VARXSpec` | A stable VAR panel of targets driven by shared, future-known and past-only AR(1) regressors with known effects; dense, sparse or cluster lag structures; `VARXTruth` gives the oracle forecast |
-| `EnergySpec` | Load, solar, wind power or price driven by the latent weather of one site, observed through weather forecasts (`future`) or measurements (`past`) that are consistent with each other; needs a sub-daily frequency |
 
 The pool of a `RegressionSpec` holds one `DriverSpec` per covariate: its series,
 the target's response to it, and how it is observed. A bare `GeneratorSpec` is a
@@ -1101,15 +1100,24 @@ them. Any covariate that causes another series the target responds to is
 target, and a `consequence` is caused by it.
 
 `event_driver_pool()` holds events, setpoints, prices and schedules,
-`linked_driver_pool()` covariates that move together, and `retail_regression()`
-is a prior for sales data. `GroupPrior(horizon=)` draws a
-forecast origin per group; errors of forecasts grow after it.
-`FixedRegressionSpec`, `CoupledSpec` and `EnergySpec` take a `forecast` too;
+and `linked_driver_pool()` covariates that move together. `GroupPrior(horizon=)`
+draws a forecast origin per group; errors of forecasts grow after it.
+`FixedRegressionSpec`, `CoupledSpec` and `energy_prior()` take a `forecast` too;
 `VARXSpec` does not, because its oracle needs the realized regressors.
 `GroupPrior.sample_onto(series, seed)` puts sampled covariate effects on given
 series, and `CovariateEffects` does so for a DataFrame; non-negative series and
 series of whole numbers stay so. The effect is sized on
 the first observed values before the forecast origin, after any constant start.
+
+A mechanism is a method, and responses, links and forecasts are properties of
+covariates. A domain is a choice of both, so it is a preset that returns a
+complete `GroupPrior`, with a frequency, lengths and a horizon to match. Keyword
+arguments replace its fields, as in `retail_prior(horizon=(14, 14))`.
+
+| Preset | Groups |
+|--------|--------|
+| `retail_prior(period=7)` | Daily sales, mostly counts, that respond to prices, promotions, recurring events and closures |
+| `energy_prior(freq="h", targets=...)` | Electricity load, solar power, wind power or prices that follow from the simulated weather of one site. The covariates, and their forecasts, agree with each other. It has a mechanism of its own, because adding effects to a base series cannot give nights without sun, power curves or price spikes |
 
 Sampling is batched for pretraining throughput: one `sample()` call plans its
 groups in Python, draws every channel of every group in one parallel native
