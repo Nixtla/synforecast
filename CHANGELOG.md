@@ -4,24 +4,31 @@
 
 ### Added
 
-- Covariate mechanisms in `GroupPrior`, all off by default: an option that is
-  off changes no draw and no fingerprint.
-  - `RegressionSpec` response shapes: effects that anticipate a known-future
-    covariate (`p_lead`), damped oscillations (`p_oscillation`), rebounds
-    (`p_rebound`), time-varying coefficients (`p_modulation`), and the edge
-    kinds `vshape` and `difference`.
-  - `RegressionSpec` rules and observation: closure flags (`p_closure`),
-    capacities (`p_capacity`) and counts (`p_count`). `Term` has the matching
-    `switch` and `capacity` kinds, `lead`, `adstock` and `period`.
+- Covariate mechanisms in `GroupPrior`, all off by default. Every covariate
+  draws from its own random stream, so a change to one leaves the others in
+  place. This changes the draws of `RegressionSpec`.
+  - `DriverSpec`: one covariate of a `RegressionSpec` pool, with its series, the
+    target's response to it, how it is observed and its weight in the pool.
+    `response`, `p_known_future` and `forecast` of the `RegressionSpec` hold for
+    drivers without their own, and a bare `GeneratorSpec` is a driver with every
+    default. `scale='unit'` and `'relative'` size the effect of flags and prices
+    from their own units, so an event that never occurs in the calibration
+    window keeps a sensible effect; `sign` fixes the direction of an effect and
+    keeps the covariate out of interactions.
+  - `Response`: edge kinds, lags and distributed lags, which were fields of
+    `RegressionSpec`, and effects that anticipate a known-future covariate
+    (`p_lead`), damped oscillations (`p_oscillation`), rebounds (`p_rebound`)
+    and time-varying coefficients (`p_modulation`). New edge kinds `vshape` and
+    `difference`.
+  - `Closure` and `Capacity`: covariates that shut the target down or cap it.
+    `Term` has the matching `switch` and `capacity` kinds, `lead`, `adstock` and
+    `period`.
+  - `RegressionSpec(p_count=...)`: non-negative targets observed as counts.
   - `ForecastSpec`: known-future covariates that are forecasts rather than the
     realized series, with the size, persistence, growth over the horizon and
-    bias of their errors. Set as `forecast` of `RegressionSpec`,
+    bias of their errors. Set as `forecast` of `RegressionSpec`, `DriverSpec`,
     `FixedRegressionSpec`, `CoupledSpec` and `EnergySpec`;
     `RegressionSpec(target_forecast=...)` adds a forecast of the target.
-  - `GeneratorSpec(scale=, sign=)`: `scale='unit'` and `'relative'` size the
-    effect of flags and prices from their own units, so an event that never
-    occurs in the calibration window keeps a sensible effect; `sign` fixes the
-    direction of an effect.
   - `GroupPrior(horizon=...)` draws a forecast origin per group
     (`Group.origin`, `horizon` in `to_padded()`). Errors of issued forecasts
     are fresh after it and grow with the lead time, and
@@ -32,7 +39,8 @@
   - `CoupledSpec(targets='followers')`: lead-lag roots are the covariates.
   - `GroupPrior.sample_onto(series, seed)`: known covariate effects on given
     series, sized on their first observed values before the forecast origin.
-  - Presets `event_driver_pool()` and `retail_regression()`.
+  - Presets `event_driver_pool()`, `constraint_driver_pool()` and
+    `retail_regression()`.
 - `GeneratorSpec(support=...)` replaces `positive`: the values a generator's
   series can take, as a `Support` (bounds and the step of a grid) or one of
   `'nonnegative'`, `'fraction'`, `'count'` and `'binary'`. Every channel of a
@@ -42,7 +50,7 @@
   expectation; issued forecasts keep the bounds only. `sample_onto()` and
   `CovariateEffects` read the support off each series or take it as `support`.
   Replace `positive=True` with `support='nonnegative'` or a narrower one. This
-  changes draws of the preset pools; recipes are now version 4, and earlier
+  changes draws of the preset pools; recipes are now version 5, and earlier
   ones are rejected by `replay()`.
 - `EventGenerator`, `StepGenerator`, `PriceGenerator` and `ScheduleGenerator`:
   covariates that people set or schedule (promotions, setpoints, prices,

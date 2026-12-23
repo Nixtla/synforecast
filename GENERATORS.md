@@ -1020,24 +1020,42 @@ probability.
 | `VARXSpec` | A stable VAR panel of targets driven by shared, future-known and past-only AR(1) regressors with known effects; dense, sparse or cluster lag structures; `VARXTruth` gives the oracle forecast |
 | `EnergySpec` | Load, solar, wind power or price driven by the latent weather of one site, observed through weather forecasts (`future`) or measurements (`past`) that are consistent with each other; needs a sub-daily frequency |
 
-`RegressionSpec` has options for relations beyond the defaults, all off unless
-set. They draw after everything else, so the other draws of a group keep their
-values.
+The pool of a `RegressionSpec` holds one `DriverSpec` per covariate: its series,
+the target's response to it, and how it is observed. A bare `GeneratorSpec` is a
+driver with every default, and `response`, `p_known_future` and `forecast` of the
+`RegressionSpec` hold for the drivers without their own.
 
-| Option | Relation |
-|--------|----------|
-| `p_lead`, `max_lead` | The target anticipates a known-future covariate |
-| `p_oscillation`, `p_rebound`, `p_modulation` | Damped oscillation, an opposite rebound after the effect, a coefficient that a hidden series moves |
-| `p_closure`, `p_capacity` | A flag that shuts the target down, a capacity that caps it |
-| `p_issued`, `p_target_forecast`, `forecast_error` | Known-future covariates that are forecasts of the driver, or of the target |
-| `p_count` | Non-negative targets observed as counts |
+| Setting | Meaning |
+|---------|---------|
+| `response=Response(...)` | Edge kinds, lags and distributed lags; opt-in anticipation (`p_lead`, `max_lead`), damped oscillation (`p_oscillation`), rebound (`p_rebound`) and a coefficient that a hidden series moves (`p_modulation`) |
+| `response=Closure(...)`, `Capacity(...)` | A flag that shuts the target down, a capacity that caps a non-negative target; `constraint_driver_pool()` has both |
+| `scale`, `sign` | Units and direction of the effect. `"unit"` and `"relative"` size the effect of flags and prices without calibration-window statistics: one active event, or a 20% price change, has the effect of one standard deviation of a calibrated driver. A driver with a sign takes no part in interactions |
+| `p_known_future`, `forecast` | Whether it is known in the future, and as a forecast (`ForecastSpec`) |
+| `weight` | How often it is drawn from the pool |
 
-Flags and prices use `GeneratorSpec(scale="unit")` and `scale="relative"`, which
-size their effect without calibration-window statistics: one active event, or a
-20% price change, has the effect of one standard deviation of a calibrated
-driver. `event_driver_pool()` holds such covariates and
-`retail_regression()` combines the options for sales data. `GroupPrior(horizon=)`
-draws a forecast origin per group; errors of forecasts grow after it.
+Options of the whole group are `target_forecast`, a known-future forecast of the
+target, and `p_count`, non-negative targets observed as counts.
+
+```python
+from synforecast import Closure, DriverSpec, GeneratorSpec, RegressionSpec, Response
+from synforecast.generators import EventGenerator, PriceGenerator, SARIMAGenerator
+
+price = GeneratorSpec(generator=PriceGenerator, support="nonnegative")
+closed = GeneratorSpec(generator=EventGenerator, support="binary")
+sales = RegressionSpec(
+    driver_pool=[
+        DriverSpec(
+            series=price, scale="relative", sign=-1, response=Response(p_rebound=0.4)
+        ),
+        DriverSpec(series=closed, response=Closure(), weight=0.2),
+        GeneratorSpec(generator=SARIMAGenerator),
+    ]
+)
+```
+
+`event_driver_pool()` holds events, setpoints, prices and schedules, and
+`retail_regression()` is a prior for sales data. `GroupPrior(horizon=)` draws a
+forecast origin per group; errors of forecasts grow after it.
 `FixedRegressionSpec`, `CoupledSpec` and `EnergySpec` take a `forecast` too;
 `VARXSpec` does not, because its oracle needs the realized regressors.
 `GroupPrior.sample_onto(series, seed)` puts sampled covariate effects on given

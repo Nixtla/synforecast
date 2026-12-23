@@ -46,7 +46,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Any, ClassVar, Literal, NamedTuple, get_args
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, get_args
 
 import narwhals.stable.v2 as nw
 import numpy as np
@@ -92,7 +92,7 @@ from synforecast.support import (
     SupportName,
 )
 
-RECIPE_VERSION = 4
+RECIPE_VERSION = 5
 
 EdgeKind = Literal[
     "linear",
@@ -173,7 +173,7 @@ _OVERLAY_STREAM = 0x6F76
 _OBSERVATION_STREAM = 29
 # Rounding of composed targets, with the target's own seed
 _ROUNDING_STREAM = 0x726F
-# Whether an energy group has forecasts, with the seed of its forecast errors
+# Forecast settings of a covariate, and whether an energy group has forecasts
 _FORECAST_STREAM = 0x6663
 # Sub-stream of an observation plan's future cuts, separate so other draws stay
 _CUT_STREAM = 1
@@ -260,21 +260,6 @@ class GeneratorSpec(_Spec):
             non-negative support, regression targets may compose
             multiplicatively, and coupled channels are coupled in log space
             with their own zeros kept (default: 'real').
-        scale (str): How a covariate of :class:`RegressionSpec` enters its
-            terms. ``'window'`` standardizes it on the calibration window.
-            Sparse covariates have no usable window statistics, so
-            ``'unit'`` takes the values as they are (event flags) and
-            ``'relative'`` takes relative deviations from the
-            calibration-window mean, 20% being one unit (prices). One unit of
-            these has the effect one standard deviation of a calibrated
-            effect has; they get linear or saturating edges
-            (default: 'window').
-        sign (int | None): Sign of the coefficient of a covariate of
-            :class:`RegressionSpec`, 1 or -1, e.g. -1 for a price; None draws
-            it. It fixes the covariate's own effect, not that of an
-            interaction it takes part in, which can outweigh it: set
-            ``p_interaction=0`` for a response that never changes direction
-            (default: None).
 
     Example:
         >>> from synforecast.generators import SARIMAGenerator
@@ -285,13 +270,11 @@ class GeneratorSpec(_Spec):
 
     model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
 
-    _optional: ClassVar[frozenset[str]] = frozenset({"support", "scale", "sign"})
+    _optional: ClassVar[frozenset[str]] = frozenset({"support"})
 
     generator: type[BaseGenerator]
     params: dict[str, Any] = Field(default_factory=dict)
     support: Support = REAL
-    scale: DriverScale = "window"
-    sign: Literal[-1, 1] | None = None
 
     _params_json: str = PrivateAttr(default="{}")
     _key: str = PrivateAttr(default="")
@@ -511,9 +494,10 @@ def default_target_pool() -> list[GeneratorSpec]:
     ]
 
 
-def event_driver_pool(period: int = 24) -> list[GeneratorSpec]:
+def event_driver_pool(period: int = 24) -> list[DriverSpec]:
     """Covariates that people set or schedule: events, setpoints, prices and
-    schedules. Add it to :func:`default_driver_pool` for a broad mix.
+    schedules. Add it to :func:`default_driver_pool` for a broad mix. Pools of
+    bare generators, as in :class:`CoupledSpec`, take the ``series`` of each.
 
     Args:
         period (int): Steps of the shortest calendar cycle, which recurring
@@ -523,34 +507,66 @@ def event_driver_pool(period: int = 24) -> list[GeneratorSpec]:
 
     if period < 2:
         raise ValueError("period must be at least 2")
-    recurring = {"period": period, "duration": (1.0, max(1.0, period / 4))}
-    return [
-        GeneratorSpec(generator=g.EventGenerator, support=BINARY, scale="unit"),
-        GeneratorSpec(
-            generator=g.EventGenerator,
-            params={"depth": (0.2, 1.0)},
-            support=FRACTION,
-            scale="unit",
-        ),
-        GeneratorSpec(
-            generator=g.EventGenerator, params=recurring, support=BINARY, scale="unit"
-        ),
+
+    def event(support: Support = BINARY, **params: Any) -> DriverSpec:
+        series = GeneratorSpec(
+            generator=g.EventGenerator, params=params, support=support
+        )
+        return DriverSpec(series=series, scale="unit")
+
+    def steps(support: Support = REAL, **params: Any) -> DriverSpec:
         # Levels have unit std by construction, whatever the window shows
-        GeneratorSpec(generator=g.StepGenerator, scale="unit"),
-        GeneratorSpec(
-            generator=g.StepGenerator, params={"ramp": (2, 32)}, scale="unit"
+        series = GeneratorSpec(
+            generator=g.StepGenerator, params=params, support=support
+        )
+        return DriverSpec(series=series, scale="unit")
+
+    schedule = {"period": period, "peak": (4, 12)}
+    return [
+        event(),
+        event(FRACTION, depth=(0.2, 1.0)),
+        event(period=period, duration=(1.0, max(1.0, period / 4))),
+        steps(),
+        steps(ramp=(2, 32)),
+        steps(BINARY, levels="binary", hold=(2.0, 200.0)),
+        DriverSpec(
+            series=GeneratorSpec(generator=g.PriceGenerator, support=_CENTS),
+            scale="relative",
         ),
-        GeneratorSpec(
-            generator=g.StepGenerator,
-            params={"levels": "binary", "hold": (2.0, 200.0)},
-            support=BINARY,
-            scale="unit",
+        DriverSpec(
+            series=GeneratorSpec(
+                generator=g.ScheduleGenerator, params=schedule, support=COUNT
+            )
         ),
-        GeneratorSpec(generator=g.PriceGenerator, support=_CENTS, scale="relative"),
-        GeneratorSpec(
-            generator=g.ScheduleGenerator,
-            params={"period": period, "peak": (4, 12)},
-            support=COUNT,
+    ]
+
+
+def constraint_driver_pool(weight: float = 0.5) -> list[DriverSpec]:
+    """Covariates that limit the target: a closure flag that shuts it down and
+    a capacity that caps it. Add it to another pool.
+
+    Args:
+        weight (float): Weight of each in the pool; other entries have 1 by
+            default (default: 0.5).
+    """
+    from synforecast import generators as g
+
+    closed = {"active_share": (0.01, 0.08), "duration": (1.0, 24.0)}
+    levels = {"levels": "lognormal", "level_std": 0.3, "hold": (24.0, 200.0)}
+    return [
+        DriverSpec(
+            series=GeneratorSpec(
+                generator=g.EventGenerator, params=closed, support=BINARY
+            ),
+            response=Closure(),
+            weight=weight,
+        ),
+        DriverSpec(
+            series=GeneratorSpec(
+                generator=g.StepGenerator, params=levels, support=NONNEGATIVE
+            ),
+            response=Capacity(),
+            weight=weight,
         ),
     ]
 
@@ -559,10 +575,10 @@ def retail_regression(period: int = 7, **overrides: Any) -> RegressionSpec:
     """Sales driven by price and promotions, as a :class:`RegressionSpec`.
 
     Non-negative demand responds multiplicatively to a price (a higher price
-    that lasts always lowers it, also net of a rebound), promotion flags of varying depth and recurring
-    events, without interactions between them. Effects may anticipate a known
-    event and rebound after it, closures stop sales, and most targets are
-    observed as counts.
+    that lasts always lowers it, also net of a rebound), promotion flags of
+    varying depth and recurring events, without interactions between them.
+    Effects may anticipate a known event and rebound after it, closures stop
+    sales, and most targets are observed as counts.
 
     Args:
         period (int): Steps of the shortest calendar cycle (default: 7, for
@@ -573,6 +589,15 @@ def retail_regression(period: int = 7, **overrides: Any) -> RegressionSpec:
 
     if period < 2:
         raise ValueError("period must be at least 2")
+
+    def event(
+        sign: Literal[-1, 1] | None, support: Support = BINARY, **params: Any
+    ) -> DriverSpec:
+        series = GeneratorSpec(
+            generator=g.EventGenerator, params=params, support=support
+        )
+        return DriverSpec(series=series, scale="unit", sign=sign)
+
     fields: dict[str, Any] = {
         "target_pool": [
             GeneratorSpec(generator=g.IntermittentDemandGenerator, support=COUNT),
@@ -580,64 +605,31 @@ def retail_regression(period: int = 7, **overrides: Any) -> RegressionSpec:
             GeneratorSpec(generator=g.DailyActiveUsersGenerator, support=NONNEGATIVE),
         ],
         "driver_pool": [
-            GeneratorSpec(
-                generator=g.PriceGenerator, support=_CENTS, scale="relative", sign=-1
+            DriverSpec(
+                series=GeneratorSpec(generator=g.PriceGenerator, support=_CENTS),
+                scale="relative",
+                sign=-1,
             ),
-            GeneratorSpec(
-                generator=g.EventGenerator,
-                params={"active_share": (0.05, 0.3), "duration": (1.0, 7.0)},
-                support=BINARY,
-                scale="unit",
-                sign=1,
-            ),
-            GeneratorSpec(
-                generator=g.EventGenerator,
-                params={"active_share": (0.05, 0.3), "depth": (0.2, 1.0)},
-                support=FRACTION,
-                scale="unit",
-                sign=1,
-            ),
-            GeneratorSpec(
-                generator=g.EventGenerator,
-                params={"period": 4 * period, "duration": (1.0, 3.0)},
-                support=BINARY,
-                scale="unit",
-            ),
+            event(1, active_share=(0.05, 0.3), duration=(1.0, 7.0)),
+            event(1, FRACTION, active_share=(0.05, 0.3), depth=(0.2, 1.0)),
+            event(None, period=4 * period, duration=(1.0, 3.0)),
+            # Only the closure: a store has no known capacity
+            constraint_driver_pool()[0],
         ],
-        "edge_kinds": ["linear", "saturating"],
-        "max_lag": 0,
+        "response": Response(
+            edge_kinds=("linear", "saturating"),
+            max_lag=0,
+            p_lead=0.15,
+            max_lead=3,
+            p_rebound=0.4,
+        ),
         "p_known_future": 0.9,
         "p_multiplicative": 1.0,
         "log_effect_std": (0.1, 0.7),
-        # A product with a price could turn its elasticity positive
         "p_interaction": 0.0,
-        "p_lead": 0.15,
-        "max_lead": 3,
-        "p_rebound": 0.4,
-        "p_closure": 0.2,
         "p_count": 0.7,
     }
     return RegressionSpec(**{**fields, **overrides})
-
-
-def default_closure_pool() -> list[GeneratorSpec]:
-    """Closure flags: rare events of one step to about a day of hourly data."""
-    from synforecast.generators import EventGenerator
-
-    params = {"active_share": (0.01, 0.08), "duration": (1.0, 24.0)}
-    return [
-        GeneratorSpec(
-            generator=EventGenerator, params=params, support=BINARY, scale="unit"
-        )
-    ]
-
-
-def default_capacity_pool() -> list[GeneratorSpec]:
-    """Capacities: positive levels that hold, then change."""
-    from synforecast.generators import StepGenerator
-
-    params = {"levels": "lognormal", "level_std": 0.3, "hold": (24.0, 200.0)}
-    return [GeneratorSpec(generator=StepGenerator, params=params, support=NONNEGATIVE)]
 
 
 def default_modulator_pool() -> list[GeneratorSpec]:
@@ -670,12 +662,10 @@ class ForecastSpec(_Spec):
     and growing with the lead time. The forecast replaces the emitted channel
     only; the target responds to the realized series.
 
-    Used by ``forecast`` of :class:`RegressionSpec`,
+    Used by ``forecast`` of :class:`RegressionSpec`, :class:`DriverSpec`,
     :class:`FixedRegressionSpec`, :class:`CoupledSpec` and :class:`EnergySpec`,
-    and by ``target_forecast`` of :class:`RegressionSpec`. Covariates whose
-    ``scale`` is not ``'window'`` (events, setpoints and prices) are set in
-    advance rather than forecast, and stay as they are. :class:`VARXSpec` has
-    no forecasts: its oracle needs the realized regressors.
+    and by ``target_forecast`` of :class:`RegressionSpec`. :class:`VARXSpec`
+    has no forecasts: its oracle needs the realized regressors.
 
     Args:
         p (float): Probability that a covariate it can apply to is a forecast
@@ -721,45 +711,227 @@ class ForecastSpec(_Spec):
         return self
 
 
+class Response(_Spec):
+    """How a target responds to a covariate: the prior of one main edge.
+
+    A covariate that informs the target gets one edge of a sampled kind and
+    lag (see :class:`Term`), which may be spread over time, oscillate,
+    anticipate the covariate, rebound, or change in strength.
+
+    Args:
+        edge_kinds (list[str]): Edge kinds (default: all but ``'vshape'`` and
+            ``'difference'``).
+        max_lag (int): Largest lag (default: 64).
+        p_adstock (float): Probability of a geometric distributed lag
+            (default: 0.25).
+        adstock_decay (tuple[float, float]): Range of its decay (default:
+            (0.3, 0.9)).
+        p_lead (float): Probability that the target anticipates a
+            known-future covariate, instead of lagging it (default: 0).
+        max_lead (int): Largest lead in steps; at least 1 with ``p_lead``
+            (default: 0).
+        p_oscillation (float): Probability that a distributed lag oscillates,
+            damped (default: 0).
+        oscillation_period (tuple[float, float]): Range of its period in
+            steps, log-uniform, at least 2 (default: (6, 48)).
+        p_rebound (float): Probability of an opposite rebound after the effect
+            (default: 0).
+        rebound (tuple[float, float]): Range of its size relative to the
+            effect (default: (0.1, 0.5)).
+        p_modulation (float): Probability that a hidden series moves the
+            coefficient over time (default: 0).
+        modulation_depth (tuple[float, float]): Range of its relative
+            amplitude, in [0, 1] (default: (0.3, 1)).
+        modulator_pool (list[GeneratorSpec]): The hidden series (default:
+            :func:`default_modulator_pool`).
+    """
+
+    kind: Literal["response"] = "response"
+    edge_kinds: tuple[EdgeKind, ...] = _EDGE_KINDS
+    max_lag: int = Field(default=64, ge=0)
+    p_adstock: float = Field(default=0.25, ge=0.0, le=1.0)
+    adstock_decay: tuple[float, float] = (0.3, 0.9)
+    p_lead: float = Field(default=0.0, ge=0.0, le=1.0)
+    max_lead: int = Field(default=0, ge=0)
+    p_oscillation: float = Field(default=0.0, ge=0.0, le=1.0)
+    oscillation_period: tuple[float, float] = (6.0, 48.0)
+    p_rebound: float = Field(default=0.0, ge=0.0, le=1.0)
+    rebound: tuple[float, float] = (0.1, 0.5)
+    p_modulation: float = Field(default=0.0, ge=0.0, le=1.0)
+    modulation_depth: tuple[float, float] = (0.3, 1.0)
+    modulator_pool: tuple[GeneratorSpec, ...] = Field(
+        default_factory=lambda: tuple(default_modulator_pool())
+    )
+
+    @model_validator(mode="after")
+    def _check(self) -> Response:
+        if not self.edge_kinds or not self.modulator_pool:
+            raise ValueError("edge_kinds and modulator_pool must not be empty")
+        if self.p_lead > 0 and self.max_lead < 1:
+            raise ValueError("p_lead needs max_lead >= 1")
+        _check_range("adstock_decay", self.adstock_decay, 0.0, 0.99)
+        _check_range("oscillation_period", self.oscillation_period, 2.0, np.inf)
+        _check_range("rebound", self.rebound, 0.0, 1.0)
+        _check_range("modulation_depth", self.modulation_depth, 0.0, 1.0)
+        return self
+
+    @property
+    def largest_lag(self) -> int:
+        """Largest lag any term can read."""
+        extra = int("difference" in self.edge_kinds) + int(self.p_rebound > 0)
+        return self.max_lag + extra
+
+    @property
+    def largest_lead(self) -> int:
+        """Largest lead any term can read."""
+        return self.max_lead if self.p_lead > 0 else 0
+
+
+class Closure(_Spec):
+    """A covariate that shuts the target down while it is above zero.
+
+    Args:
+        level (tuple[float, float]): Range of the share of the target that is
+            left while closed, in [0, 1] (default: (0, 0.3)).
+    """
+
+    kind: Literal["closure"] = "closure"
+    level: tuple[float, float] = (0.0, 0.3)
+
+    @model_validator(mode="after")
+    def _check(self) -> Closure:
+        _check_range("level", self.level, 0.0, 1.0)
+        return self
+
+
+class Capacity(_Spec):
+    """A covariate that caps a non-negative target. Other targets draw no
+    covariate with this response.
+
+    Args:
+        ratio (tuple[float, float]): Range of the mean capacity relative to
+            the mean target (default: (0.6, 1.6)).
+    """
+
+    kind: Literal["capacity"] = "capacity"
+    ratio: tuple[float, float] = (0.6, 1.6)
+
+    @model_validator(mode="after")
+    def _check(self) -> Capacity:
+        lo, hi = self.ratio
+        if not 0 < lo <= hi:
+            raise ValueError("ratio must satisfy 0 < low <= high")
+        return self
+
+
+class DriverSpec(_Spec):
+    """A covariate of :class:`RegressionSpec`: its series, how the target
+    responds to it, and how it is observed.
+
+    ``response``, ``p_known_future`` and ``forecast`` default to those of the
+    :class:`RegressionSpec`, so a pool can hold bare :class:`GeneratorSpec`
+    entries, which are drivers with every default. A driver can be drawn as a
+    distractor too, whatever its response: a closure flag, say, that the
+    target ignores.
+
+    Args:
+        series (GeneratorSpec): Dynamics of the covariate.
+        response (Response | Closure | Capacity | None): How the target
+            responds when the covariate is informative; None takes the
+            mechanism's (default: None).
+        scale (str): How the covariate enters its effect. ``'window'``
+            standardizes it on the calibration window. Sparse covariates have
+            no usable window statistics, so ``'unit'`` takes the values as
+            they are (event flags) and ``'relative'`` takes relative
+            deviations from the calibration-window mean, 20% being one unit
+            (prices). One unit of these has the effect one standard deviation
+            of a calibrated effect has; they get the linear and saturating
+            kinds of ``edge_kinds``, or linear if it has neither
+            (default: 'window').
+        sign (int | None): Direction of the effect, 1 or -1, e.g. -1 for a
+            price; None draws it. A covariate with a sign takes no part in
+            interactions, which could turn its effect around (default: None).
+        p_known_future (float | None): Probability that the covariate is known
+            in the future; None takes the mechanism's (default: None).
+        forecast (ForecastSpec | None): Forecasts of the covariate where it is
+            known in the future. None takes the mechanism's, unless the
+            covariate has another ``scale`` than ``'window'`` or is a closure
+            or capacity: those are set in advance (default: None).
+        weight (float): Chance of being drawn relative to the other entries of
+            the pool (default: 1).
+
+    Example:
+        >>> from synforecast.generators import PriceGenerator
+        >>> price = DriverSpec(
+        ...     series=GeneratorSpec(generator=PriceGenerator, support="nonnegative"),
+        ...     response=Response(max_lag=0, p_rebound=0.4),
+        ...     scale="relative",
+        ...     sign=-1,
+        ... )
+        >>> prior = GroupPrior(mechanism=RegressionSpec(driver_pool=[price]))
+    """
+
+    _optional: ClassVar[frozenset[str]] = frozenset(
+        {"response", "scale", "sign", "p_known_future", "forecast", "weight"}
+    )
+
+    series: GeneratorSpec
+    response: Annotated[
+        Response | Closure | Capacity | None, Field(discriminator="kind")
+    ] = None
+    scale: DriverScale = "window"
+    sign: Literal[-1, 1] | None = None
+    p_known_future: float | None = Field(default=None, ge=0.0, le=1.0)
+    forecast: ForecastSpec | None = None
+    weight: float = Field(default=1.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def _check(self) -> DriverSpec:
+        if isinstance(self.response, (Closure, Capacity)) and (
+            self.scale != "window" or self.sign is not None
+        ):
+            raise ValueError("a closure or capacity takes no scale and no sign")
+        if isinstance(self.response, Capacity) and not self.series.support.nonnegative:
+            raise ValueError("a capacity needs a series with a non-negative support")
+        return self
+
+
 class RegressionSpec(_Spec):
     """Random structural regression of one target on sampled covariates.
 
     Per group: draw the covariate count, decide whether the group is null (no
     covariate carries information), draw informative covariates and
-    distractors from the same ``driver_pool``, sample one main edge per
-    informative covariate plus an optional interaction, optional causal
-    distributed lags (adstock) and effect persistence, and compose the effect
-    with a target base from ``target_pool``. Every covariate is known in the
-    future with probability ``p_known_future`` and past-only otherwise,
+    distractors from the same ``driver_pool``, sample the response to every
+    informative covariate plus an optional interaction and persistence of the
+    summed effect, and compose the effect with a target base from
+    ``target_pool``. A covariate is known in the future or past-only
     independently of whether it is informative. See :class:`GroupPrior` for
     the calibration of the effect strength.
 
-    Options, all off by default, widen the relations. They draw after
-    everything else, so switching one on leaves the other draws of a group in
-    place:
+    :class:`DriverSpec` describes one covariate of the pool: its series, the
+    target's response to it (:class:`Response`, :class:`Closure` or
+    :class:`Capacity`), and how it is observed. ``response``,
+    ``p_known_future`` and ``forecast`` set here hold for the entries without
+    their own. Every covariate draws from its own random stream, so a change
+    to the settings of one leaves the others in place.
 
-    - **response shapes**: an effect that anticipates a known-future covariate
-      (``p_lead``), a damped oscillation (``p_oscillation``), an opposite
-      rebound that follows the effect (``p_rebound``), and a coefficient that
-      a hidden series moves over time (``p_modulation``);
-    - **informative covariates of another type**, which take the place of the
-      last informative covariates in this order: a closure flag that shuts the
-      target down (``p_closure``), a capacity that caps a non-negative target
-      (``p_capacity``), and a forecast of the target itself
-      (``target_forecast``);
-    - **observation**: known-future covariates that are forecasts rather than
-      the realized driver (``forecast``), informative or not, and
-      non-negative targets observed as counts (``p_count``).
-
-    See :class:`ForecastSpec` for the errors of forecasts. A forecast of the
-    target carries information about its future on purpose: it teaches a model
-    to use such covariates.
+    A forecast of the target (``target_forecast``) carries information about
+    its future on purpose: it teaches a model to use such covariates.
 
     Args:
         target_pool (list[GeneratorSpec]): Target base dynamics (default:
             :func:`default_target_pool`).
-        driver_pool (list[GeneratorSpec]): Covariate dynamics (default:
+        driver_pool (list[DriverSpec | GeneratorSpec]): Covariates (default:
             :func:`default_driver_pool`).
+        response (Response): Response to the covariates without their own
+            (default: ``Response()``).
+        p_known_future (float): Probability that a covariate is known in the
+            future (default: 0.5).
+        forecast (ForecastSpec | None): Known-future covariates that are
+            forecasts of their driver (default: None).
+        target_forecast (ForecastSpec | None): A known-future forecast of the
+            target, which takes the place of the last informative covariate
+            with probability ``p`` (default: None).
         n_covariates (tuple[int, int]): Inclusive range of emitted covariates
             (default: (1, 6)).
         n_informative (tuple[int, int]): Inclusive range of informative
@@ -767,17 +939,9 @@ class RegressionSpec(_Spec):
             (default: (1, 3)).
         p_null (float): Probability that every covariate is a distractor
             (default: 0.15).
-        p_known_future (float): Probability that a covariate is known in the
-            future (default: 0.5).
-        edge_kinds (list[str]): Main edge kinds (default: all but
-            ``'vshape'`` and ``'difference'``).
-        max_lag (int): Largest edge lag (default: 64).
         p_interaction (float): Probability of one product or gate interaction
-            when at least two covariates are informative (default: 0.25).
-        p_adstock (float): Per-term probability of a geometric distributed lag
-            (default: 0.25).
-        adstock_decay (tuple[float, float]): Decay range of the distributed
-            lag (default: (0.3, 0.9)).
+            when at least two informative covariates have a
+            :class:`Response` and no ``sign`` (default: 0.25).
         p_persistence (float): Probability of AR(1) persistence of the summed
             effect (default: 0.2).
         persistence_phi (tuple[float, float]): AR coefficient range of the
@@ -795,38 +959,6 @@ class RegressionSpec(_Spec):
         log_effect_std (tuple[float, float]): Range of the effect's standard
             deviation in log space under multiplicative composition, on the
             calibration window (default: (0.05, 0.7)).
-        p_lead (float): Per-edge probability that the target anticipates a
-            known-future covariate, instead of lagging it (default: 0).
-        max_lead (int): Largest lead in steps; at least 1 with ``p_lead``
-            (default: 0).
-        p_oscillation (float): Probability that a distributed lag oscillates
-            (default: 0).
-        oscillation_period (tuple[float, float]): Range of its period in
-            steps, log-uniform, at least 2 (default: (6, 48)).
-        p_rebound (float): Per-edge probability of a rebound (default: 0).
-        rebound (tuple[float, float]): Range of the rebound's size relative to
-            the effect (default: (0.1, 0.5)).
-        p_modulation (float): Per-edge probability of a time-varying
-            coefficient (default: 0).
-        modulation_depth (tuple[float, float]): Range of its relative
-            amplitude, in [0, 1] (default: (0.3, 1)).
-        modulator_pool (list[GeneratorSpec]): Hidden series that move
-            coefficients (default: :func:`default_modulator_pool`).
-        p_closure (float): Probability of a closure flag (default: 0).
-        closure_level (tuple[float, float]): Range of the share of the target
-            kept while closed, in [0, 1] (default: (0, 0.3)).
-        closure_pool (list[GeneratorSpec]): Closure flags, active when
-            positive (default: :func:`default_closure_pool`).
-        p_capacity (float): Probability of a capacity, for non-negative
-            targets (default: 0).
-        capacity_ratio (tuple[float, float]): Range of the mean capacity
-            relative to the mean target (default: (0.6, 1.6)).
-        capacity_pool (list[GeneratorSpec]): Non-negative capacities
-            (default: :func:`default_capacity_pool`).
-        target_forecast (ForecastSpec | None): A known-future forecast of the
-            target, in a group with probability ``p`` (default: None).
-        forecast (ForecastSpec | None): Known-future covariates that are
-            forecasts of their driver (default: None).
         p_count (float): Probability that a non-negative target is observed
             as Poisson or negative-binomial counts (default: 0).
         count_mean (tuple[float, float]): Range of the mean count on the
@@ -835,45 +967,24 @@ class RegressionSpec(_Spec):
     """
 
     _optional: ClassVar[frozenset[str]] = frozenset(
-        {
-            "p_lead",
-            "max_lead",
-            "p_oscillation",
-            "oscillation_period",
-            "p_rebound",
-            "rebound",
-            "p_modulation",
-            "modulation_depth",
-            "modulator_pool",
-            "p_closure",
-            "closure_level",
-            "closure_pool",
-            "p_capacity",
-            "capacity_ratio",
-            "capacity_pool",
-            "target_forecast",
-            "forecast",
-            "p_count",
-            "count_mean",
-        }
+        {"forecast", "target_forecast", "p_count", "count_mean"}
     )
 
     kind: Literal["regression"] = "regression"
     target_pool: tuple[GeneratorSpec, ...] = Field(
         default_factory=lambda: tuple(default_target_pool())
     )
-    driver_pool: tuple[GeneratorSpec, ...] = Field(
-        default_factory=lambda: tuple(default_driver_pool())
+    driver_pool: tuple[DriverSpec, ...] = Field(
+        default_factory=lambda: tuple(default_driver_pool()), validate_default=True
     )
+    response: Response = Field(default_factory=Response)
+    p_known_future: float = Field(default=0.5, ge=0.0, le=1.0)
+    forecast: ForecastSpec | None = None
+    target_forecast: ForecastSpec | None = None
     n_covariates: tuple[int, int] = (1, 6)
     n_informative: tuple[int, int] = (1, 3)
     p_null: float = Field(default=0.15, ge=0.0, le=1.0)
-    p_known_future: float = Field(default=0.5, ge=0.0, le=1.0)
-    edge_kinds: tuple[EdgeKind, ...] = _EDGE_KINDS
-    max_lag: int = Field(default=64, ge=0)
     p_interaction: float = Field(default=0.25, ge=0.0, le=1.0)
-    p_adstock: float = Field(default=0.25, ge=0.0, le=1.0)
-    adstock_decay: tuple[float, float] = (0.3, 0.9)
     p_persistence: float = Field(default=0.2, ge=0.0, le=1.0)
     persistence_phi: tuple[float, float] = (0.1, 0.9)
     p_target_ar: float = Field(default=0.1, ge=0.0, le=1.0)
@@ -881,88 +992,83 @@ class RegressionSpec(_Spec):
     effect_share: tuple[float, float] = (0.1, 0.9)
     p_multiplicative: float = Field(default=0.3, ge=0.0, le=1.0)
     log_effect_std: tuple[float, float] = (0.05, 0.7)
-    p_lead: float = Field(default=0.0, ge=0.0, le=1.0)
-    max_lead: int = Field(default=0, ge=0)
-    p_oscillation: float = Field(default=0.0, ge=0.0, le=1.0)
-    oscillation_period: tuple[float, float] = (6.0, 48.0)
-    p_rebound: float = Field(default=0.0, ge=0.0, le=1.0)
-    rebound: tuple[float, float] = (0.1, 0.5)
-    p_modulation: float = Field(default=0.0, ge=0.0, le=1.0)
-    modulation_depth: tuple[float, float] = (0.3, 1.0)
-    modulator_pool: tuple[GeneratorSpec, ...] = Field(
-        default_factory=lambda: tuple(default_modulator_pool())
-    )
-    p_closure: float = Field(default=0.0, ge=0.0, le=1.0)
-    closure_level: tuple[float, float] = (0.0, 0.3)
-    closure_pool: tuple[GeneratorSpec, ...] = Field(
-        default_factory=lambda: tuple(default_closure_pool())
-    )
-    p_capacity: float = Field(default=0.0, ge=0.0, le=1.0)
-    capacity_ratio: tuple[float, float] = (0.6, 1.6)
-    capacity_pool: tuple[GeneratorSpec, ...] = Field(
-        default_factory=lambda: tuple(default_capacity_pool())
-    )
-    target_forecast: ForecastSpec | None = None
-    forecast: ForecastSpec | None = None
     p_count: float = Field(default=0.0, ge=0.0, le=1.0)
     count_mean: tuple[float, float] = (0.5, 50.0)
+
+    @field_validator("driver_pool", mode="before")
+    @classmethod
+    def _wrap_series(cls, pool: Any) -> Any:
+        if not isinstance(pool, (list, tuple)):
+            return pool
+        return tuple(
+            DriverSpec(series=entry) if isinstance(entry, GeneratorSpec) else entry
+            for entry in pool
+        )
 
     @model_validator(mode="after")
     def _check(self) -> RegressionSpec:
         if not self.target_pool or not self.driver_pool:
             raise ValueError("target_pool and driver_pool must not be empty")
-        if not self.edge_kinds:
-            raise ValueError("edge_kinds must not be empty")
         c_lo, c_hi = self.n_covariates
         if not 0 <= c_lo <= c_hi:
             raise ValueError("n_covariates must satisfy 0 <= low <= high")
         i_lo, i_hi = self.n_informative
         if not 1 <= i_lo <= i_hi:
             raise ValueError("n_informative must satisfy 1 <= low <= high")
-        _check_range("adstock_decay", self.adstock_decay, 0.0, 0.99)
         _check_range("persistence_phi", self.persistence_phi, 0.0, 0.99)
         _check_range("target_ar_phi", self.target_ar_phi, 0.0, 0.99)
         _check_range("effect_share", self.effect_share, 0.0, 0.99)
-        lo, hi = self.log_effect_std
-        if not 0 < lo <= hi:
-            raise ValueError("log_effect_std must satisfy 0 < low <= high")
-        if self.p_lead > 0 and self.max_lead < 1:
-            raise ValueError("p_lead needs max_lead >= 1")
-        for name in ("modulator_pool", "closure_pool", "capacity_pool"):
-            if not getattr(self, name):
-                raise ValueError(f"{name} must not be empty")
-        if not all(spec.support.nonnegative for spec in self.capacity_pool):
-            raise ValueError("capacity_pool needs specs with a non-negative support")
-        _check_range("oscillation_period", self.oscillation_period, 2.0, np.inf)
-        _check_range("rebound", self.rebound, 0.0, 1.0)
-        _check_range("modulation_depth", self.modulation_depth, 0.0, 1.0)
-        _check_range("closure_level", self.closure_level, 0.0, 1.0)
-        for name in ("capacity_ratio", "count_mean"):
+        for name in ("log_effect_std", "count_mean"):
             lo, hi = getattr(self, name)
             if not 0 < lo <= hi:
                 raise ValueError(f"{name} must satisfy 0 < low <= high")
         return self
 
+    def response_of(self, driver: DriverSpec) -> Response | Closure | Capacity:
+        """The response to ``driver``: its own, or the mechanism's."""
+        return self.response if driver.response is None else driver.response
+
+    def _responses(self) -> list[Response]:
+        found = [self.response_of(driver) for driver in self.driver_pool]
+        return [response for response in found if isinstance(response, Response)]
+
     @property
     def largest_lag(self) -> int:
         """Largest lag any term can read."""
-        extra = int("difference" in self.edge_kinds) + int(self.p_rebound > 0)
-        return self.max_lag + extra
+        return max((r.largest_lag for r in self._responses()), default=0)
 
     @property
     def largest_lead(self) -> int:
         """Largest lead any term can read."""
-        return self.max_lead if self.p_lead > 0 else 0
+        return max((r.largest_lead for r in self._responses()), default=0)
 
     def generator_specs(self) -> list[GeneratorSpec]:
         """Every generator spec the mechanism can draw from."""
+        modulators = [
+            spec
+            for response in self._responses()
+            if response.p_modulation > 0
+            for spec in response.modulator_pool
+        ]
         return [
             *self.target_pool,
-            *self.driver_pool,
-            *(self.modulator_pool if self.p_modulation > 0 else ()),
-            *(self.closure_pool if self.p_closure > 0 else ()),
-            *(self.capacity_pool if self.p_capacity > 0 else ()),
+            *(driver.series for driver in self.driver_pool),
+            *modulators,
         ]
+
+    @cached_property
+    def _pools(self) -> dict[bool, tuple[tuple[DriverSpec, ...], np.ndarray]]:
+        """The drivers a target can have, by whether it is non-negative, and
+        their cumulative weights."""
+        out = {}
+        for nonnegative in (False, True):
+            pool = tuple(
+                driver
+                for driver in self.driver_pool
+                if nonnegative or not isinstance(driver.response, Capacity)
+            )
+            out[nonnegative] = (pool, np.cumsum([driver.weight for driver in pool]))
+        return out
 
 
 class FixedRegressionSpec(_Spec):
@@ -3364,95 +3470,93 @@ def _plan_regression(
     )
     n_cov = int(rng.integers(spec.n_covariates[0], spec.n_covariates[1] + 1))
     is_null = bool(rng.random() < spec.p_null)
-    n_inf = 0
-    if not is_null and n_cov > 0:
-        n_inf = min(
-            n_cov, int(rng.integers(spec.n_informative[0], spec.n_informative[1] + 1))
-        )
+    n_inf = int(rng.integers(spec.n_informative[0], spec.n_informative[1] + 1))
+    n_inf = 0 if is_null else min(n_cov, n_inf)
     target_spec = spec.target_pool[int(rng.integers(len(spec.target_pool)))]
-    driver_specs = [
-        spec.driver_pool[int(rng.integers(len(spec.driver_pool)))] for _ in range(n_cov)
-    ]
-    roles = [
-        "future" if rng.random() < spec.p_known_future else "past" for _ in range(n_cov)
-    ]
-    seeds = _seeds(rng, 1 + n_cov)
-
-    # [kind, driver, partner, lag, partner_lag, coef, param, adstock]
-    terms: list[list[Any]] = []
-    for j in range(n_inf):
-        kind = spec.edge_kinds[int(rng.integers(len(spec.edge_kinds)))]
-        param = None
-        if kind == "saturating":
-            lo, hi = np.log(_SOFTNESS_RANGE)
-            param = float(np.exp(rng.uniform(lo, hi)))
-        elif kind in ("threshold", "hinge", "vshape"):
-            param = float(rng.uniform(*_THRESHOLD_RANGE))
-        terms.append(
-            [kind, j, None, _draw_lag(spec.max_lag, rng), 0, _draw_coef(rng), param]
-        )
-    if n_inf >= 2 and rng.random() < spec.p_interaction:
-        a, w = (int(v) for v in rng.choice(n_inf, size=2, replace=False))
-        kind = _INTERACTION_KINDS[int(rng.integers(len(_INTERACTION_KINDS)))]
-        terms.append(
-            [
-                kind,
-                a,
-                w,
-                _draw_lag(spec.max_lag, rng),
-                _draw_lag(spec.max_lag, rng),
-                _draw_coef(rng),
-                float(rng.uniform(*_THRESHOLD_RANGE)) if kind == "gate" else None,
-            ]
-        )
-    for t in terms:
-        t.append(
-            float(rng.uniform(*spec.adstock_decay))
-            if rng.random() < spec.p_adstock
-            else None
-        )
-    persistence = (
-        float(rng.uniform(*spec.persistence_phi))
-        if terms and rng.random() < spec.p_persistence
-        else 0.0
-    )
-    target_ar = (
-        float(rng.uniform(*spec.target_ar_phi))
-        if rng.random() < spec.p_target_ar
-        else 0.0
-    )
     support = target_spec.support if given is None else given.support
-    multiplicative = bool(support.nonnegative and rng.random() < spec.p_multiplicative)
+    pool, weights = spec._pools[support.nonnegative]
+    if not pool and n_cov:
+        raise ValueError("driver_pool only has capacities, for a target that is signed")
+    picks = rng.random(n_cov) * (weights[-1] if pool else 0.0)
+    drivers = [pool[i] for i in np.searchsorted(weights, picks, side="right")]
+    drawn = _seeds(rng, 3 + 2 * n_cov)
+    seeds, streams = drawn[: 1 + n_cov], drawn[1 + n_cov : -2]
+    count_seed, forecast_seed = drawn[-2:]
+    persistence = _maybe(rng, spec.p_persistence, spec.persistence_phi) or 0.0
+    target_ar = _maybe(rng, spec.p_target_ar, spec.target_ar_phi) or 0.0
+    multiplicative = bool(rng.random() < spec.p_multiplicative and support.nonnegative)
     share = float(rng.uniform(*spec.effect_share))
     log_std = float(rng.uniform(*spec.log_effect_std))
     order = rng.permutation(1 + n_cov)
-
-    # Options draw after everything above, so they leave it in place
-    options = _draw_options(
-        spec,
-        rng,
-        [_TermPlan(*t) for t in terms],
-        driver_specs,
-        roles,
-        n_inf,
-        support.nonnegative,
-    )
-    driver_specs, roles = options["driver_specs"], options["roles"]
+    count = None
     if given is not None:
-        target_ar, options["count"] = 0.0, None
+        target_ar = 0.0
+    elif support.nonnegative and spec.p_count > 0:
+        count = _draw_count(spec, np.random.default_rng(count_seed))
+
+    # A forecast of the target takes the place of the last informative covariate
+    target_forecast = None
+    issued: dict[int, dict[str, Any]] = {}
+    if n_inf and spec.target_forecast is not None:
+        config = _draw_forecast(
+            spec.target_forecast, np.random.default_rng(forecast_seed)
+        )
+        if config is not None:
+            target_forecast = n_inf - 1
+            issued[target_forecast] = config
+    roles: list[str] = []
+    edges: list[_TermPlan] = []
+    rules: list[_TermPlan] = []
+    modulators: list[tuple[GeneratorSpec, int]] = []
+    for j, (driver, stream) in enumerate(zip(drivers, streams, strict=True)):
+        own = np.random.default_rng(stream)
+        role, forecast = _draw_observation(spec, driver, own, stream)
+        if j == target_forecast:
+            roles.append("future")
+            continue
+        roles.append(role)
+        if forecast is not None:
+            issued[j] = forecast
+        if j >= n_inf:
+            continue
+        response = spec.response_of(driver)
+        if isinstance(response, Closure):
+            level = float(own.uniform(*response.level))
+            rules.append(_TermPlan("switch", j, coef=level))
+        elif isinstance(response, Capacity):
+            ratio = float(own.uniform(*response.ratio))
+            rules.append(_TermPlan("capacity", j, coef=ratio))
+        else:
+            terms, modulator = _draw_edge(
+                response, driver, j, role, n_cov + len(modulators), own
+            )
+            edges += terms
+            modulators += modulator
+    # A closed target stays closed whatever the capacity: apply switches last
+    rules.sort(key=lambda rule: rule.kind == "switch")
+    edges += _draw_interaction(
+        spec, rng, {j: drivers[j] for j in range(n_inf) if j != target_forecast}
+    )
 
     requests = [
         (target_spec, seeds[0]),
-        *((driver_specs[j], seeds[1 + j]) for j in range(n_cov)),
-        *options["modulators"],
+        *((driver.series, seeds[1 + j]) for j, driver in enumerate(drivers)),
+        *modulators,
     ]
-    n_rows = n_cov + len(options["modulators"])
+    n_rows = n_cov + len(modulators)
     data = {
-        **options,
+        "terms": [*edges, *rules],
+        "drivers": drivers,
+        "driver_specs": [driver.series for driver in drivers],
+        "roles": roles,
+        "modulators": modulators,
+        "issued": issued,
+        "target_forecast": target_forecast,
+        "count": count,
         "n_inf": n_inf,
         "target_spec": None if given is not None else target_spec,
         "seeds": [None, *seeds[1:]] if given is not None else seeds,
-        "persistence": persistence,
+        "persistence": persistence if edges else 0.0,
         "target_ar": target_ar,
         "composition": int(multiplicative),
         "share": share,
@@ -3463,7 +3567,7 @@ def _plan_regression(
         "bounded": total
         if given is None or given.bounded == length
         else prior.burn_in + given.bounded,
-        "scales": [_SCALE_CODES[driver_specs[j].scale] for j in range(n_cov)]
+        "scales": [_SCALE_CODES[driver.scale] for driver in drivers]
         + [0] * (n_rows - n_cov),
         "request_channels": list(range(1 + n_cov)),
         "base_fn": lambda ser: ser[0],
@@ -3478,103 +3582,130 @@ def _plan_regression(
     return plan
 
 
-def _draw_options(
-    spec: RegressionSpec,
-    rng: np.random.Generator,
-    terms: list[_TermPlan],
-    driver_specs: list[GeneratorSpec],
-    roles: list[str],
-    n_inf: int,
-    nonnegative: bool,
-) -> dict[str, Any]:
-    """The opt-in relations of a regression group (see :class:`RegressionSpec`).
+def _maybe(
+    rng: np.random.Generator, p: float, bounds: tuple[float, float]
+) -> float | None:
+    """A uniform value with probability ``p``, else None; always two draws."""
+    chosen, value = rng.random() < p, float(rng.uniform(*bounds))
+    return value if chosen else None
 
-    ``terms`` holds one edge per informative covariate, in order, and at most
-    one interaction.
-    """
-    driver_specs, roles = list(driver_specs), list(roles)
-    rules: list[_TermPlan] = []
-    issued: dict[int, dict[str, Any]] = {}
-    left = n_inf
-    if left and rng.random() < spec.p_closure:
-        left -= 1
-        driver_specs[left] = _pick(spec.closure_pool, rng)
-        level = float(rng.uniform(*spec.closure_level))
-        rules.append(_TermPlan("switch", left, coef=level))
-    if left and nonnegative and rng.random() < spec.p_capacity:
-        left -= 1
-        driver_specs[left] = _pick(spec.capacity_pool, rng)
-        ratio = float(rng.uniform(*spec.capacity_ratio))
-        rules.append(_TermPlan("capacity", left, coef=ratio))
-    # A closed target stays closed whatever the capacity: apply switches last
-    rules.reverse()
-    target_forecast = None
-    if left:
-        config = _draw_forecast(spec.target_forecast, rng)
-        if config is not None:
-            left -= 1
-            target_forecast = left
-            roles[left] = "future"
-            issued[left] = config
 
-    edges, modulators = [], []
-    n_cov = len(driver_specs)
-    for term in terms:
-        if max(term.driver, term.partner or 0) >= left:
-            continue
-        driver = driver_specs[term.driver]
-        if driver.sign is not None:
-            term = term._replace(coef=driver.sign * abs(term.coef))
-        if term.partner is not None:
-            edges.append(term)
-            continue
-        if driver.scale != "window" and term.kind not in _REST_KINDS:
-            term = term._replace(kind="linear", param=None)
-        if roles[term.driver] == "future" and rng.random() < spec.p_lead:
-            lead = int(rng.integers(1, spec.max_lead + 1))
-            term = term._replace(lag=0, lead=lead)
-        if term.adstock is not None and rng.random() < spec.p_oscillation:
-            lo, hi = np.log(spec.oscillation_period)
-            term = term._replace(period=float(np.exp(rng.uniform(lo, hi))))
-        if rng.random() < spec.p_modulation:
-            depth = float(rng.uniform(*spec.modulation_depth))
-            term = term._replace(modulator=n_cov + len(modulators), depth=depth)
-            modulators.append((_pick(spec.modulator_pool, rng), _seeds(rng, 1)[0]))
-        edges.append(term)
-        if rng.random() < spec.p_rebound:
-            edges.append(
-                term._replace(
-                    coef=-float(rng.uniform(*spec.rebound)) * term.coef,
-                    lag=term.lag + 1,
-                    lead=0,
-                    adstock=float(rng.uniform(*_REBOUND_DECAY)),
-                    period=None,
-                )
-            )
+def _log_uniform(rng: np.random.Generator, bounds: tuple[float, float]) -> float:
+    return float(np.exp(rng.uniform(*np.log(bounds))))
 
-    special = {r.driver for r in rules} | {target_forecast}
-    eligible = [j for j in range(n_cov) if j not in special and roles[j] == "future"]
-    issued |= _draw_forecasts(spec.forecast, rng, driver_specs, eligible)
-    count = None
-    if nonnegative and rng.random() < spec.p_count:
-        lo, hi = np.log(spec.count_mean)
-        shape_lo, shape_hi = np.log(_COUNT_SHAPE)
-        count = {
-            "mean": float(np.exp(rng.uniform(lo, hi))),
-            "shape": float(np.exp(rng.uniform(shape_lo, shape_hi)))
-            if rng.random() < 0.5
-            else None,
-            "seed": _seeds(rng, 1)[0],
-        }
+
+def _draw_count(
+    spec: RegressionSpec, rng: np.random.Generator
+) -> dict[str, Any] | None:
+    """The count observation of a group, with probability ``p_count``."""
+    if rng.random() >= spec.p_count:
+        return None
     return {
-        "terms": [*edges, *rules],
-        "driver_specs": driver_specs,
-        "roles": roles,
-        "modulators": modulators,
-        "issued": issued,
-        "target_forecast": target_forecast,
-        "count": count,
+        "mean": _log_uniform(rng, spec.count_mean),
+        "shape": _log_uniform(rng, _COUNT_SHAPE) if rng.random() < 0.5 else None,
+        "seed": _seeds(rng, 1)[0],
     }
+
+
+def _draw_observation(
+    spec: RegressionSpec, driver: DriverSpec, rng: np.random.Generator, stream: int
+) -> tuple[str, dict[str, Any] | None]:
+    """A covariate's role and its forecast, if it is one. Takes the same two
+    draws from ``rng`` whatever the settings, and the forecast's own from a
+    sub-stream, so that they leave the response in place."""
+    known, chosen = rng.random(), rng.random()
+    p_known = driver.p_known_future
+    if known >= (spec.p_known_future if p_known is None else p_known):
+        return "past", None
+    forecast = driver.forecast
+    if (
+        forecast is None
+        and driver.scale == "window"
+        and isinstance(spec.response_of(driver), Response)
+    ):
+        forecast = spec.forecast
+    if forecast is None or chosen >= forecast.p:
+        return "future", None
+    own = np.random.default_rng([stream, _FORECAST_STREAM])
+    return "future", _draw_issue(forecast, own)
+
+
+def _draw_edge(
+    response: Response,
+    driver: DriverSpec,
+    j: int,
+    role: str,
+    modulator_row: int,
+    rng: np.random.Generator,
+) -> tuple[list[_TermPlan], list[tuple[GeneratorSpec, int]]]:
+    """The terms of informative covariate ``j``, and the hidden series behind
+    its coefficient, if any, at row ``modulator_row``."""
+    kinds: Sequence[str] = response.edge_kinds
+    if driver.scale != "window":
+        kinds = [k for k in kinds if k in _REST_KINDS] or ["linear"]
+    kind = kinds[int(rng.integers(len(kinds)))]
+    param = None
+    if kind == "saturating":
+        param = _log_uniform(rng, _SOFTNESS_RANGE)
+    elif kind in ("threshold", "hinge", "vshape"):
+        param = float(rng.uniform(*_THRESHOLD_RANGE))
+    lag, coef = _draw_lag(response.max_lag, rng), _draw_coef(rng)
+    if driver.sign is not None:
+        coef = driver.sign * abs(coef)
+    adstock = _maybe(rng, response.p_adstock, response.adstock_decay)
+    term = _TermPlan(kind, j, lag=lag, coef=coef, param=param, adstock=adstock)
+    if role == "future" and rng.random() < response.p_lead:
+        lead = int(rng.integers(1, response.max_lead + 1))
+        term = term._replace(lag=0, lead=lead)
+    if adstock is not None and rng.random() < response.p_oscillation:
+        term = term._replace(period=_log_uniform(rng, response.oscillation_period))
+    modulators = []
+    if rng.random() < response.p_modulation:
+        depth = float(rng.uniform(*response.modulation_depth))
+        term = term._replace(modulator=modulator_row, depth=depth)
+        modulators.append((_pick(response.modulator_pool, rng), _seeds(rng, 1)[0]))
+    terms = [term]
+    if rng.random() < response.p_rebound:
+        terms.append(
+            term._replace(
+                coef=-float(rng.uniform(*response.rebound)) * term.coef,
+                lag=term.lag + 1,
+                lead=0,
+                adstock=float(rng.uniform(*_REBOUND_DECAY)),
+                period=None,
+            )
+        )
+    return terms, modulators
+
+
+def _draw_interaction(
+    spec: RegressionSpec, rng: np.random.Generator, drivers: dict[int, DriverSpec]
+) -> list[_TermPlan]:
+    """At most one interaction between two of the informative ``drivers``. A
+    driver with a sign takes no part: the product could turn it around."""
+    responses = {
+        j: response
+        for j, driver in drivers.items()
+        if driver.sign is None
+        and isinstance(response := spec.response_of(driver), Response)
+    }
+    if len(responses) < 2 or rng.random() >= spec.p_interaction:
+        return []
+    a, w = (int(j) for j in rng.choice(list(responses), size=2, replace=False))
+    kind = _INTERACTION_KINDS[int(rng.integers(len(_INTERACTION_KINDS)))]
+    first = responses[a]
+    return [
+        _TermPlan(
+            kind,
+            a,
+            w,
+            lag=_draw_lag(first.max_lag, rng),
+            partner_lag=_draw_lag(responses[w].max_lag, rng),
+            coef=_draw_coef(rng),
+            param=float(rng.uniform(*_THRESHOLD_RANGE)) if kind == "gate" else None,
+            adstock=_maybe(rng, first.p_adstock, first.adstock_decay),
+        )
+    ]
 
 
 def _pick(pool: Sequence[GeneratorSpec], rng: np.random.Generator) -> GeneratorSpec:
@@ -3608,14 +3739,10 @@ def _draw_forecast(
 def _draw_forecasts(
     spec: ForecastSpec | None,
     rng: np.random.Generator,
-    specs: Sequence[GeneratorSpec],
     known_future: Sequence[int],
 ) -> dict[int, dict[str, Any]]:
-    """The issued forecasts among the known-future covariates ``known_future``,
-    drawn from ``specs``."""
-    drawn = {
-        j: _draw_forecast(spec, rng) for j in known_future if specs[j].scale == "window"
-    }
+    """The issued forecasts among the covariates ``known_future``."""
+    drawn = {j: _draw_forecast(spec, rng) for j in known_future}
     return {j: config for j, config in drawn.items() if config is not None}
 
 
@@ -3735,7 +3862,7 @@ def _plan_fixed(
         "log_std": 0.0,
         "order": order,
         "issued": _draw_forecasts(
-            spec.forecast, rng, specs, range(n_drv) if spec.role == "future" else ()
+            spec.forecast, rng, range(n_drv) if spec.role == "future" else ()
         ),
         "request_channels": list(range(1, n_drv + 1))
         + ([0] if spec.target is not None else []),
@@ -3865,6 +3992,8 @@ def _finish_regression(
             "calibration_mean": float(comp["cal_mean"][j]),
             "calibration_std": float(comp["cal_std"][j]),
         }
+        if d["drivers"][j].scale != "window":
+            entry["scale"] = d["drivers"][j].scale
         if j == d["target_forecast"]:
             entry = {k: entry[k] for k in ("channel", "role", "informative")}
             entry["kind"] = "target_forecast"
@@ -4026,7 +4155,6 @@ def _plan_coupled(
         "issued": _draw_forecasts(
             spec.forecast,
             rng,
-            [base_spec] * n,
             [j for j, role in enumerate(roles) if role == "future"],
         ),
         "request_channels": list(range(n)),
