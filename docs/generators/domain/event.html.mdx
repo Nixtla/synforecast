@@ -62,7 +62,7 @@ window still has a sensible effect.
 ```python
 from synforecast import GeneratorSpec, GroupPrior, RegressionSpec
 
-spec = GeneratorSpec(generator=EventGenerator, positive=True, scale="unit")
+spec = GeneratorSpec(generator=EventGenerator, support="binary", scale="unit")
 prior = GroupPrior(
     mechanism=RegressionSpec(driver_pool=[spec], p_null=0.0, n_covariates=(1, 1)),
     length=(240, 240),

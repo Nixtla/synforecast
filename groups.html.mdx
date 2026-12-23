@@ -21,7 +21,7 @@ series come from the wrapped generators as whole paths.
 Effect strength (``RegressionSpec``): under additive composition the
 centered effect is scaled so that its variance on the calibration window
 is ``share / (1 - share)`` times the base variance there; under
-multiplicative composition (positive target specs only) its log-space std
+multiplicative composition (non-negative targets only) its log-space std
 on the calibration window is set directly. Both apply before target AR
 feedback. If the effect or the base is constant on the calibration window,
 the degenerate std is replaced by 1 and the recipe's ``calibration`` is
@@ -101,12 +101,12 @@ Name | Type | Description | Default
 `start_group` | <code>[int](#int)</code> | First group ID (default: 0). | <code>0</code>
 `n_jobs` | <code>[int](#int)</code> | Native worker threads; 1 is single-threaded, as data-loader and distributed workers need, and -1 uses all cores. Results do not depend on it (default: 1). | <code>1</code>
 `recipes` | <code>[bool](#bool)</code> | Build full recipes. With False, recipes hold only what :meth:`replay` needs, which is faster (default: True). | <code>True</code>
-`components` | <code>[bool](#bool)</code> | Attach the target's base and applied effect to regression groups. A non-negative target is their additive or multiplicative composition floored at zero, before any rule or count (default: False). | <code>False</code>
+`components` | <code>[bool](#bool)</code> | Attach the target's base and applied effect to regression groups. The target is their additive or multiplicative composition, before any rule or count, brought to its support (default: False). | <code>False</code>
 
 #### `GroupPrior.sample_onto`
 
 ```python
-sample_onto(series, seed, start_group=0, *, n_jobs=1, recipes=True, components=False)
+sample_onto(series, seed, start_group=0, *, support=None, n_jobs=1, recipes=True, components=False)
 ```
 
 Sample one group per given series, with the series as the target's
@@ -118,8 +118,14 @@ and depends only on ``(seed, start_group + i)`` and that series. The
 effect is sized on the first ``burn_in`` observed values of the series
 before the forecast origin, repeated if there are fewer, and leaving
 out a constant start (a product that is not sold yet). A series
-without two different values there is rejected. Non-negative series compose, close and
-saturate as positive targets; the target gets no AR feedback and no
+without two different values there is rejected.
+
+``support`` states the values the series can take (see
+:class:`GeneratorSpec`), which their targets then keep. By default it
+is read off the values of each series before the last ``horizon``
+steps (at most): non-negative if none is below zero, and whole numbers
+if all are. A later value outside it ends its hold on the target from
+that step on. The target gets no AR feedback and no
 count noise, which would change the series' own dynamics. Missing
 values are interpolated for the composition and are missing in the
 target.
@@ -219,7 +225,7 @@ Name | Type | Description | Default
 `p_target_ar` | <code>[float](#float)</code> | Probability of AR(1) feedback of the target (default: 0.1). | *required*
 `target_ar_phi` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | AR coefficient range of the target feedback (default: (0.1, 0.9)). | *required*
 `effect_share` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the additive effect's variance share ``Var(effect) / (Var(effect) + Var(base))`` on the calibration window, before target AR feedback (default: (0.1, 0.9)). | *required*
-`p_multiplicative` | <code>[float](#float)</code> | Probability of multiplicative composition ``base * exp(effect)`` for positive target specs (default: 0.3). | *required*
+`p_multiplicative` | <code>[float](#float)</code> | Probability of multiplicative composition ``base * exp(effect)`` for non-negative targets (default: 0.3). | *required*
 `log_effect_std` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the effect's standard deviation in log space under multiplicative composition, on the calibration window (default: (0.05, 0.7)). | *required*
 `p_lead` | <code>[float](#float)</code> | Per-edge probability that the target anticipates a known-future covariate, instead of lagging it (default: 0). | *required*
 `max_lead` | <code>[int](#int)</code> | Largest lead in steps; at least 1 with ``p_lead`` (default: 0). | *required*
@@ -1085,6 +1091,10 @@ configurations, seeds, factors and event indices; :meth:`GroupPrior.replay`
 rebuilds them exactly. Regression ``components`` describe the composition
 before overlays.
 
+Overlaid channels keep the support of their :class:`GeneratorSpec`: values
+go to the nearest one in it, so a recorded change below half a grid step
+leaves no trace.
+
 **Parameters:**
 
 Name | Type | Description | Default
@@ -1288,8 +1298,8 @@ with that period, damped by the same decay.
 
 Rules act on the target after the effect and any target AR feedback, in
 term order: ``switch`` closes the target while ``x > 0``, keeping the
-share ``coef`` of its distance to the rest level (0 for non-negative
-targets, else the calibration-window minimum), and ``capacity`` caps it at
+share ``coef`` of its distance to the rest level (the lower bound of its
+support, else the calibration-window minimum), and ``capacity`` caps it at
 ``coef * x``. Under :class:`RegressionSpec` both sides of a capacity are
 relative to their calibration-window means. The recipe's ``reference`` is
 the rest level, or the target units per driver unit, in the units of the
@@ -1425,7 +1435,7 @@ Name | Type | Description | Default
 ---- | ---- | ----------- | -------
 `generator` | <code>[type](#type)[[BaseGenerator](#synforecast.base.BaseGenerator)]</code> | Generator class. | *required*
 `params` | <code>[dict](#dict)[[str](#str), [Any](#typing.Any)]</code> | Constructor keyword arguments, JSON serializable, other than ``min_length``, ``max_length``, ``freq``, ``seed``, ``engine``, ``exogenous`` and ``overlays`` (default: none). | *required*
-`positive` | <code>[bool](#bool)</code> | The generator's output is non-negative, and so is every channel made from it: whatever an additive effect, noise, the error of an issued forecast or an overlay takes below zero becomes zero. Regression targets may then compose multiplicatively, and coupled channels are coupled in log space with their own zeros kept (default: False). | *required*
+`support` | <code>[Support](#synforecast.support.Support) \| [str](#str)</code> | The values the generator's series can take, as a :class:`~synforecast.Support` or a name: ``'real'``, ``'nonnegative'``, ``'fraction'``, ``'count'`` or ``'binary'``. Every channel made from it keeps them, whatever effects, noise and overlays do: values past a bound move to the bound, and values off the grid to the nearest grid value. A target is rounded up or down at random instead, so that its expectation stays the composed one. Issued forecasts keep the bounds but not the grid. With a non-negative support, regression targets may compose multiplicatively, and coupled channels are coupled in log space with their own zeros kept (default: 'real'). | *required*
 `scale` | <code>[str](#str)</code> | How a covariate of :class:`RegressionSpec` enters its terms. ``'window'`` standardizes it on the calibration window. Sparse covariates have no usable window statistics, so ``'unit'`` takes the values as they are (event flags) and ``'relative'`` takes relative deviations from the calibration-window mean, 20% being one unit (prices). One unit of these has the effect one standard deviation of a calibrated effect has; they get linear or saturating edges (default: 'window'). | *required*
 `sign` | <code>[int](#int) \| None</code> | Sign of the coefficient of a covariate of :class:`RegressionSpec`, 1 or -1, e.g. -1 for a price; None draws it. It fixes the covariate's own effect, not that of an interaction it takes part in, which can outweigh it: set ``p_interaction=0`` for a response that never changes direction (default: None). | *required*
 
@@ -1504,12 +1514,6 @@ Name of the generator class.
 params: dict[str, Any] = Field(default_factory=dict)
 ```
 
-#### `GeneratorSpec.positive`
-
-```python
-positive: bool = False
-```
-
 #### `GeneratorSpec.scale`
 
 ```python
@@ -1521,6 +1525,66 @@ scale: DriverScale = 'window'
 ```python
 sign: Literal[-1, 1] | None = None
 ```
+
+#### `GeneratorSpec.support`
+
+```python
+support: Support = REAL
+```
+
+
+### `Support`
+
+Bases: <code>[BaseModel](#pydantic.BaseModel)</code>
+
+The values a series can take: bounds, and the step of its grid.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`low` | <code>[float](#float) \| None</code> | Smallest value (default: None, unbounded). | *required*
+`high` | <code>[float](#float) \| None</code> | Largest value (default: None, unbounded). | *required*
+`step` | <code>[float](#float) \| None</code> | The values are multiples of it: 1 for whole numbers, 0.01 for a price in cents. The bounds must be multiples too (default: None, any value). | *required*
+
+Common supports have names, accepted wherever a support is:
+``'real'`` (no restriction), ``'nonnegative'`` (``low=0``), ``'fraction'``
+(0 to 1), ``'count'`` (whole numbers from 0) and ``'binary'`` (0 or 1).
+
+<details class="example" open markdown="1">
+<summary>Example</summary>
+
+>>> Support(low=0, high=10, step=1).project(np.array([-2.0, 3.4, 12.0]))
+array([ 0.,  3., 10.])
+
+</details>
+
+#### `Support.project`
+
+```python
+project(x)
+```
+
+The nearest values of the support. Keeps NaN, and leaves values that
+are in the support as they are.
+
+#### `Support.round_randomly`
+
+```python
+round_randomly(x, rng)
+```
+
+Values of the support whose expectation is ``x`` within the bounds:
+each goes to one of the two grid values around it, in proportion to its
+distance from the other. Values on the grid do not move.
+
+#### `Support.contains`
+
+```python
+contains(x)
+```
+
+Whether every value of ``x`` that is not NaN is in the support.
 
 
 ### `default_target_pool`
