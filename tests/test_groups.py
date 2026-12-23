@@ -19,6 +19,7 @@ from synforecast import (
     GroupPrior,
     ObservationSpec,
     RegressionSpec,
+    Support,
     Term,
     default_driver_pool,
     default_target_pool,
@@ -159,7 +160,9 @@ def _compose_one(base, drivers, terms, persistence=0.0, target_ar=0.0):
         np.array([0], dtype=np.int32),
         np.array([0.5]),
         np.array([0.1]),
-        np.zeros(1, dtype=np.uint8),
+        np.array([-np.inf]),
+        np.array([np.inf]),
+        np.array([t], dtype=np.int64),
         np.zeros(1, dtype=np.int64),
         8,
         False,
@@ -177,13 +180,13 @@ def _compose_one(base, drivers, terms, persistence=0.0, target_ar=0.0):
     "mechanism",
     [
         RegressionSpec(
-            target_pool=[GeneratorSpec(generator=_Bump, positive=True)],
+            target_pool=[GeneratorSpec(generator=_Bump, support="nonnegative")],
             driver_pool=[GeneratorSpec(generator=_Bump)],
             p_null=0.0,
             p_multiplicative=0.0,
         ),
         RegressionSpec(
-            target_pool=[GeneratorSpec(generator=_Bump, positive=True)],
+            target_pool=[GeneratorSpec(generator=_Bump, support="nonnegative")],
             driver_pool=[GeneratorSpec(generator=_Bump)],
             p_null=0.0,
             p_multiplicative=1.0,
@@ -313,11 +316,14 @@ def test_recipe_reconstructs_every_channel():
             base, effect = g.components["base"], g.components["effect"]
             multiplicative = r["composition"] == "multiplicative"
             expect = base * np.exp(effect) if multiplicative else base + effect
-            if next(c for c in r["channels"] if c["kind"] == "target")["spec"][
-                "positive"
-            ]:
-                expect = np.maximum(expect, 0.0)
-            np.testing.assert_allclose(g.values[g.target_index], expect, rtol=1e-12)
+            target = next(c for c in r["channels"] if c["kind"] == "target")["spec"]
+            support = Support(**target.get("support", {}))
+            y, expect = g.values[g.target_index], np.clip(expect, *support.bounds)
+            if support.step is None:
+                np.testing.assert_allclose(y, expect, rtol=1e-12)
+            else:
+                assert support.contains(y)
+                assert np.abs(y - expect).max() < support.step
     assert compositions == {"additive", "multiplicative"}
 
 
@@ -529,7 +535,7 @@ def test_roles_are_independent_of_informativeness():
 
 
 def test_multiplicative_preserves_zeros():
-    spec = GeneratorSpec(generator=IntermittentDemandGenerator, positive=True)
+    spec = GeneratorSpec(generator=IntermittentDemandGenerator, support="count")
     prior = GroupPrior(
         mechanism=RegressionSpec(
             target_pool=[spec], p_multiplicative=1.0, p_target_ar=0.0
@@ -541,11 +547,11 @@ def test_multiplicative_preserves_zeros():
         assert group.recipe["composition"] == "multiplicative"
         y = group.values[group.target_index]
         assert (y >= 0).all()
-        np.testing.assert_array_equal(y == 0, group.components["base"] == 0)
+        assert (y[group.components["base"] == 0] == 0).all()
 
 
 def test_multiplicative_falls_back_to_additive():
-    spec = GeneratorSpec(generator=EnergyLoadGenerator, positive=True)
+    spec = GeneratorSpec(generator=EnergyLoadGenerator, support="nonnegative")
     prior = GroupPrior(
         mechanism=RegressionSpec(
             target_pool=[spec],
@@ -574,7 +580,7 @@ def test_multiplier_collapse_falls_back_to_additive():
     """A multiplicative effect whose log multiplier leaves +-ln(1e8) on the emitted
     window falls back to additive, also when the target would stay finite and
     small (collapsing toward zero) rather than overflow."""
-    spec = GeneratorSpec(generator=EnergyLoadGenerator, positive=True)
+    spec = GeneratorSpec(generator=EnergyLoadGenerator, support="nonnegative")
     walk = GeneratorSpec(generator=RandomWalkGenerator)
     prior = GroupPrior(
         mechanism=RegressionSpec(
@@ -856,7 +862,7 @@ def test_to_wide_is_causal(monkeypatch):
     """A change in the latent series at step `cut` leaves every wide row before
     it untouched, and past-only covariates lagged by h until `cut + h`."""
     mechanism = RegressionSpec(
-        target_pool=[GeneratorSpec(generator=_Bump, positive=True)],
+        target_pool=[GeneratorSpec(generator=_Bump, support="nonnegative")],
         driver_pool=[GeneratorSpec(generator=_Bump)],
         p_null=0.0,
         p_multiplicative=0.0,

@@ -30,11 +30,17 @@
   - `GroupPrior.sample_onto(series, seed)`: known covariate effects on given
     series, sized on their first observed values before the forecast origin.
   - Presets `event_driver_pool()` and `retail_regression()`.
-- `GeneratorSpec(positive=True)` now holds for every channel of a `GroupPrior`
-  group made from that generator: additive effects, noise, errors of issued
-  forecasts and overlays are floored at zero. This changes additive targets with
-  a non-negative base and non-negative channels with overlays; recipes are now
-  version 3, and version 2 recipes are rejected by `replay()`.
+- `GeneratorSpec(support=...)` replaces `positive`: the values a generator's
+  series can take, as a `Support` (bounds and the step of a grid) or one of
+  `'nonnegative'`, `'fraction'`, `'count'` and `'binary'`. Every channel of a
+  `GroupPrior` group made from that generator keeps them after effects, noise
+  and overlays, so counts stay whole numbers and event flags stay 0 or 1.
+  Targets on a grid are rounded up or down at random, which keeps their
+  expectation; issued forecasts keep the bounds only. `sample_onto()` and
+  `CovariateEffects` read the support off each series or take it as `support`.
+  Replace `positive=True` with `support='nonnegative'` or a narrower one. This
+  changes draws of the preset pools; recipes are now version 4, and earlier
+  ones are rejected by `replay()`.
 - `EventGenerator`, `StepGenerator`, `PriceGenerator` and `ScheduleGenerator`:
   covariates that people set or schedule (promotions, setpoints, prices,
   staffing), native and usable in any pool.

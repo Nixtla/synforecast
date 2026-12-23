@@ -18,6 +18,7 @@ from synforecast import (
     GroupPrior,
     ObservationSpec,
     RegressionSpec,
+    Support,
     Term,
     default_driver_pool,
     event_driver_pool,
@@ -27,6 +28,7 @@ from synforecast import (
 from synforecast.generators import (
     EventGenerator,
     PoissonProcessGenerator,
+    PriceGenerator,
     SARIMAGenerator,
     StepGenerator,
 )
@@ -36,19 +38,23 @@ WHITE = GeneratorSpec(
     params={"p": 0, "d": 0, "q": 0, "P": 0, "D": 0, "Q": 0, "noise_std": 1.0},
 )
 COUNTS = GeneratorSpec(
-    generator=PoissonProcessGenerator, params={"lambda_rate": 20.0}, positive=True
+    generator=PoissonProcessGenerator, params={"lambda_rate": 20.0}, support="count"
 )
 FLAG = GeneratorSpec(
     generator=EventGenerator,
     params={"active_share": (0.1, 0.1), "duration": (5.0, 5.0)},
-    positive=True,
+    support="binary",
     scale="unit",
 )
 LEVELS = GeneratorSpec(
     generator=StepGenerator,
     params={"levels": "lognormal", "level_std": 0.3, "hold": (20.0, 20.0)},
-    positive=True,
+    support="nonnegative",
 )
+SHARE = GeneratorSpec(
+    generator=EventGenerator, params={"depth": (0.2, 1.0)}, support="fraction"
+)
+PRICE = GeneratorSpec(generator=PriceGenerator, support=Support(low=0, step=0.01))
 # One known-future linear covariate on a white base, nothing else
 PLAIN = {
     "target_pool": [WHITE],
@@ -90,6 +96,16 @@ def _plain(length=400, horizon=None, **overrides) -> GroupPrior:
 def _fixed(terms, drivers=(WHITE,), length=200, **kw) -> GroupPrior:
     mechanism = FixedRegressionSpec(drivers=drivers, terms=terms, **kw)
     return GroupPrior(mechanism=mechanism, length=(length, length), burn_in=64)
+
+
+def _assert_observes(y, expected, support) -> None:
+    """``y`` is the composed ``expected``, up to rounding on the grid of a
+    support."""
+    if support.step is None:
+        np.testing.assert_allclose(y, expected)
+    else:
+        assert support.contains(y)
+        assert np.abs(y - expected).max() < support.step
 
 
 def _xy(group):
@@ -248,7 +264,7 @@ def test_unit_drivers_have_the_requested_size_without_window_statistics() -> Non
     rare = GeneratorSpec(
         generator=EventGenerator,
         params={"active_share": (0.004, 0.004), "duration": (4.0, 4.0)},
-        positive=True,
+        support="binary",
         scale="unit",
     )
     prior = _plain(driver_pool=[rare], effect_share=(0.5, 0.5))
@@ -275,7 +291,7 @@ def test_non_window_drivers_only_get_edges_that_rest_at_zero() -> None:
 
 def test_sign_fixes_the_direction_of_an_effect() -> None:
     signed = GeneratorSpec(
-        generator=EventGenerator, positive=True, scale="unit", sign=-1
+        generator=EventGenerator, support="binary", scale="unit", sign=-1
     )
     terms = [
         g.recipe["terms"][0]
@@ -294,11 +310,11 @@ def test_closure_shuts_the_target_down(target) -> None:
         flag, y = _xy(group)
         rule = group.recipe["terms"][0]
         assert rule["kind"] == "switch" and group.recipe["calibration"] == "no_effect"
-        assert (rule["reference"] == 0.0) == target.positive
+        assert (rule["reference"] == 0.0) == target.support.nonnegative
         base = group.components["base"]
         rest, keep = rule["reference"], rule["coef"]
         expected = np.where(flag > 0, rest + keep * (base - rest), base)
-        np.testing.assert_allclose(y, expected)
+        _assert_observes(y, expected, target.support)
 
 
 def test_capacity_caps_the_target() -> None:
@@ -307,8 +323,9 @@ def test_capacity_caps_the_target() -> None:
     for group in prior.sample(10, seed=1, components=True):
         capacity, y = _xy(group)
         limit = group.recipe["terms"][0]["reference"] * capacity
-        np.testing.assert_allclose(y, np.minimum(group.components["base"], limit))
-        bound += (y >= limit - 1e-9).any()
+        capped = np.minimum(group.components["base"], limit)
+        _assert_observes(y, capped, COUNTS.support)
+        bound += (capped < group.components["base"]).any()
     assert bound > 5
 
 
@@ -738,25 +755,35 @@ def test_overlays_with_every_option(apply_to) -> None:
         np.testing.assert_array_equal(again.values, group.values)
 
 
-# -- non-negative processes ------------------------------------------------------------
+# -- supports ------------------------------------------------------------------------
 
 
-def _nonnegative_variables(recipe) -> set[int]:
-    """Channels whose recipe declares a non-negative process."""
+def _supports(recipe) -> dict[int, Support]:
+    """The support every channel must keep, from the recipe alone."""
+    channels = recipe["channels"]
     if recipe["mechanism"] == "coupled":
-        positive = recipe["spec"]["positive"]
-        return {e["channel"] for e in recipe["channels"] if positive}
+        support = Support(**recipe["spec"].get("support", {}))
+        return {e["channel"]: support for e in channels}
     if recipe["mechanism"] == "energy":
-        net = recipe["process"]["response"].get("embedded_solar_share", 0) > 0
-        signed = {"temperature", "price"} | ({"load"} if net else set())
-        return {e["channel"] for e in recipe["channels"] if e["variable"] not in signed}
-    (target,) = [e for e in recipe["channels"] if e["kind"] == "target"]
-    positive = target["spec"]["positive"]
-    return {
-        e["channel"]
-        for e in recipe["channels"]
-        if (positive if e["kind"] == "target_forecast" else e["spec"]["positive"])
-    }
+        process = recipe["process"]
+        known = {"cloud": Support(low=0, high=1)}
+        known |= {name: Support() for name in ("temperature", "price")}
+        for name in ("solar", "wind"):
+            known[name] = Support(low=0, high=process["scale"])
+        if process["response"].get("embedded_solar_share", 0) > 0:
+            known["load"] = Support()
+        return {
+            e["channel"]: known.get(e["variable"], Support(low=0)) for e in channels
+        }
+    (target,) = [e for e in channels if e["kind"] == "target"]
+    counted = "count" in recipe
+    own = {"low": 0, "step": 1} if counted else target["spec"].get("support", {})
+    out = {}
+    for e in channels:
+        is_target = e["kind"] in ("target", "target_forecast")
+        support = Support(**(own if is_target else e["spec"].get("support", {})))
+        out[e["channel"]] = support.continuous if "issued" in e else support
+    return out
 
 
 @pytest.mark.parametrize("overlays", [None, "emitted", "drivers"])
@@ -779,12 +806,18 @@ def _nonnegative_variables(recipe) -> set[int]:
             target=COUNTS,
             noise_std=5.0,
         ),
+        RegressionSpec(
+            target_pool=[FLAG, SHARE, COUNTS],
+            driver_pool=[*default_driver_pool(), *event_driver_pool()],
+            **EVERYTHING,
+        ),
+        CoupledSpec(base_pool=[FLAG, SHARE, PRICE]),
     ],
-    ids=lambda m: m.kind,
+    ids=["regression", "coupled", "energy", "fixed", "everything", "coupled/bounded"],
 )
-def test_non_negative_processes_stay_non_negative(mechanism, overlays) -> None:
-    """No effect, noise, forecast error or overlay takes them below zero, and
-    channels that may be negative are left alone."""
+def test_channels_keep_their_support(mechanism, overlays) -> None:
+    """No effect, noise, forecast error or overlay takes a channel out of its
+    support, and channels without one are left alone."""
     if overlays == "drivers" and mechanism.kind == "energy":
         pytest.skip("energy groups have no drawn series to overlay")
     spec = overlays and GroupOverlaySpec(
@@ -794,21 +827,21 @@ def test_non_negative_processes_stay_non_negative(mechanism, overlays) -> None:
         mechanism=mechanism, length=(150, 150), horizon=(20, 20), overlays=spec
     )
     batch = prior.sample(80, seed=0)
-    floored, negative = 0, 0
+    kept, negative, off_grid = 0, 0, 0
     for group in batch:
-        channels = _nonnegative_variables(group.recipe)
+        supports = _supports(group.recipe)
         for c, values in enumerate(group.values):
-            if c in channels:
-                assert np.nanmin(values) >= 0
-                floored += 1
-            else:
-                negative += np.nanmin(values) < 0
+            assert supports[c].contains(values), (supports[c], group.recipe)
+            kept += supports[c] != Support()
+            negative += np.nanmin(values) < 0
+            off_grid += np.nanmax(np.abs(values - np.round(values))) > 0
         np.testing.assert_array_equal(prior.replay(group.recipe).values, group.values)
-    assert floored > 20
-    assert negative > 20 or mechanism.kind == "fixed"
+    assert kept > 20
+    if WHITE in getattr(mechanism, "target_pool", getattr(mechanism, "base_pool", [])):
+        assert negative > 20 and off_grid > 20
 
 
-def test_flooring_does_not_hide_an_overflow() -> None:
+def test_bounds_do_not_hide_an_overflow() -> None:
     terms = [Term(kind="linear", driver=0, coef=c) for c in (1e308, -1e308)]
     prior = _fixed(terms, drivers=(COUNTS,), target=COUNTS)
     with pytest.raises(RuntimeError, match="not finite or too large"):
@@ -816,7 +849,10 @@ def test_flooring_does_not_hide_an_overflow() -> None:
 
 
 def test_additive_non_negative_targets_are_the_floored_composition() -> None:
-    prior = _plain(target_pool=[COUNTS], effect_share=(0.9, 0.9))
+    demand = GeneratorSpec(
+        generator=COUNTS.generator, params=COUNTS.params, support="nonnegative"
+    )
+    prior = _plain(target_pool=[demand], effect_share=(0.9, 0.9))
     below = 0
     for group in prior.sample(10, seed=0, components=True):
         total = group.components["base"] + group.components["effect"]
@@ -827,14 +863,97 @@ def test_additive_non_negative_targets_are_the_floored_composition() -> None:
     assert below > 0
 
 
-def test_given_non_negative_series_stay_non_negative() -> None:
+@pytest.mark.parametrize("target", [COUNTS, FLAG])
+def test_whole_number_targets_have_the_composed_expectation(target) -> None:
+    """Rounding moves a target by less than one step and adds no bias, so a
+    flag responds through its probability."""
+    prior = _plain(2000, target_pool=[target], effect_share=(0.3, 0.3))
+    low, high = target.support.bounds
+    gaps = []
+    for group in prior.sample(20, seed=0, components=True):
+        total = group.components["base"] + group.components["effect"]
+        gap = group.values[group.target_index] - np.clip(total, low, high)
+        assert np.abs(gap).max() < 1.0
+        gaps.append(gap)
+    gaps = np.concatenate(gaps)
+    assert gaps.std() > 0.2
+    assert abs(gaps.mean()) < 5 * gaps.std() / np.sqrt(gaps.size)
+
+
+def test_targets_without_an_effect_are_their_base() -> None:
+    prior = _plain(target_pool=[COUNTS, FLAG, PRICE], p_null=1.0)
+    for group in prior.sample(12, seed=0, components=True):
+        np.testing.assert_array_equal(
+            group.values[group.target_index], group.components["base"]
+        )
+
+
+def test_draws_are_brought_to_their_support() -> None:
+    """A support narrower than what the generator emits applies to the series
+    before anything reads it."""
+    whole = GeneratorSpec(
+        generator=WHITE.generator, params=WHITE.params, support=Support(low=-1, step=1)
+    )
+    prior = _plain(driver_pool=[whole])
+    group = prior.sample(1, seed=0, components=True)[0]
+    x, _ = _xy(group)
+    assert set(np.unique(x)) <= {-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0}
+    np.testing.assert_allclose(_linear_effect(group), group.components["effect"])
+    raw = prior.draw_channel(WHITE, 100, 3)
+    np.testing.assert_array_equal(
+        prior.draw_channel(whole, 100, 3), np.maximum(np.round(raw), -1.0)
+    )
+
+
+@pytest.mark.parametrize(
+    "pool",
+    [
+        default_driver_pool,
+        groups.default_target_pool,
+        event_driver_pool,
+        groups.default_closure_pool,
+        groups.default_capacity_pool,
+        lambda: retail_regression().target_pool,
+        lambda: retail_regression().driver_pool,
+    ],
+)
+def test_preset_supports_describe_their_generators(pool) -> None:
+    """The declared supports change no draw of the preset pools."""
+    for spec in pool():
+        for seed in range(20):
+            assert spec.support.contains(spec.draw(300, "h", seed)), spec
+
+
+def test_given_series_keep_the_support_they_show() -> None:
     prior = _plain(effect_share=(0.9, 0.9), p_target_forecast=0.5, n_covariates=(2, 2))
-    sales = np.random.default_rng(0).poisson(3, size=300).astype(float)
-    signed = sales - 3
-    for x, low in ((sales, 0.0), (signed, -np.inf)):
+    rng = np.random.default_rng(0)
+    sales = rng.poisson(3000, size=300) * rng.integers(0, 2, 300).astype(float)
+    sales[50:60] = np.nan
+    for x, support in (
+        (sales, Support(low=0, step=1)),
+        (sales - 1000, Support(step=1)),
+        (sales / 7, Support(low=0)),
+        (sales / 7 - 100, Support()),
+    ):
         batch = prior.sample_onto([x] * 20, seed=0)
-        lowest = min(g.values[g.target_index].min() for g in batch)
-        assert lowest == low if low == 0 else lowest < -3
+        y = np.concatenate([g.values[g.target_index] for g in batch])
+        assert support.contains(y)
+        # and no narrower one
+        assert (np.nanmin(y) < 0) == (support.low is None)
+        assert Support(step=1).contains(y) == (support.step is not None)
+
+
+def test_given_support_overrides_the_observed_one() -> None:
+    prior = _plain(effect_share=(0.9, 0.9))
+    rates = np.random.default_rng(0).integers(0, 101, 300).astype(float)
+    batch = prior.sample_onto([rates] * 10, 0, support=Support(low=0, high=100))
+    y = np.concatenate([g.values[g.target_index] for g in batch])
+    assert y.min() == 0 and y.max() == 100
+    assert not Support(step=1).contains(y)
+    with pytest.raises(ValueError, match="series 1 needs values in the given support"):
+        prior.sample_onto([rates, rates - 1], 0, support="nonnegative")
+    with pytest.raises(ValueError, match="support must be one of"):
+        prior.sample_onto([rates], 0, support="integers")
 
 
 # -- given series --------------------------------------------------------------------
@@ -846,7 +965,7 @@ def _series() -> list[np.ndarray]:
     sales = rng.poisson(20, size=500).astype(float)
     gaps = walk.copy()
     gaps[40:50] = np.nan
-    return [walk, sales, gaps, 1e9 + 1e8 * walk]
+    return [walk, sales, gaps, 1e10 + 1e8 * walk]
 
 
 def test_given_series_are_the_base() -> None:
@@ -861,7 +980,10 @@ def test_given_series_are_the_base() -> None:
         np.testing.assert_array_equal(np.isnan(y), missing)
         np.testing.assert_allclose(group.components["base"][~missing], x[~missing])
         total = group.components["base"] + group.components["effect"]
-        np.testing.assert_allclose(y[~missing], total[~missing])
+        whole = np.array_equal(x, np.round(x))
+        _assert_observes(
+            y[~missing], total[~missing], Support(step=1 if whole else None)
+        )
         with pytest.raises(ValueError, match="sample_onto"):
             prior.replay(group.recipe)
     alone = prior.sample_onto(series[1:2], seed=1, start_group=1, recipes=False)[0]
@@ -910,6 +1032,36 @@ def test_given_effect_ignores_values_after_the_origin() -> None:
         assert not np.allclose(before.values[i, 70:], after.values[i, 70:]) or any(
             t["kind"] in ("switch", "capacity") for t in before.recipe["terms"]
         )
+
+
+@pytest.mark.parametrize("apply_to", [None, "emitted", "drivers"])
+@pytest.mark.parametrize("later", [0.5, -40.0, -40.5])
+def test_given_support_is_that_of_the_history(later, apply_to) -> None:
+    """Horizon values outside the support the history shows change nothing
+    before them, and are kept."""
+    overlays = apply_to and GroupOverlaySpec(
+        shared_rate=1.0, local_rate=0.0, apply_to=apply_to
+    )
+    sales = np.random.default_rng(0).poisson(3, size=120).astype(float)
+    changed = sales.copy()
+    changed[100] += later
+    for p_null in (0.0, 1.0):
+        mechanism = RegressionSpec(
+            **{**EVERYTHING, "p_null": p_null, "p_target_forecast": 0.0}
+        )
+        prior = GroupPrior(mechanism=mechanism, horizon=(30, 30), overlays=overlays)
+        a = prior.sample_onto([sales] * 40, seed=1)
+        b = prior.sample_onto([changed] * 40, seed=1)
+        for before, after in zip(a, b, strict=True):
+            # Shared changes are sized on the whole emitted channel
+            if overlays is None:
+                np.testing.assert_array_equal(
+                    before.values[:, :90], after.values[:, :90]
+                )
+            y = after.values[after.target_index]
+            assert Support(low=0, step=1).contains(y[:100])
+            if overlays is None and p_null:
+                np.testing.assert_array_equal(y, changed)
 
 
 @pytest.mark.parametrize("last", [1e8, 1e12])

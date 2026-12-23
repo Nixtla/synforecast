@@ -82,8 +82,17 @@ from synforecast._numeric import (
     validate_covariance,
 )
 from synforecast.base import _GEN_TYPE_MAP, BaseGenerator
+from synforecast.support import (
+    BINARY,
+    COUNT,
+    FRACTION,
+    NONNEGATIVE,
+    REAL,
+    Support,
+    SupportName,
+)
 
-RECIPE_VERSION = 3
+RECIPE_VERSION = 4
 
 EdgeKind = Literal[
     "linear",
@@ -170,6 +179,8 @@ _DRAW_ERRORS = (ValueError, ArithmeticError, np.linalg.LinAlgError)
 # Stream tags: group overlays draw from (seed, group_id, attempt, _OVERLAY_STREAM, ...), observation plans from (seed, group_id, _OBSERVATION_STREAM)
 _OVERLAY_STREAM = 0x6F76
 _OBSERVATION_STREAM = 29
+# Rounding of composed targets, with the target's own seed
+_ROUNDING_STREAM = 0x726F
 # Sub-stream of an observation plan's future cuts, separate so other draws stay
 _CUT_STREAM = 1
 # Sub-streams of one channel's local overlays, as pretraining_pool's (overlay_seed, index[, stream])
@@ -244,12 +255,17 @@ class GeneratorSpec(_Spec):
             serializable, other than ``min_length``, ``max_length``, ``freq``,
             ``seed``, ``engine``, ``exogenous`` and ``overlays`` (default:
             none).
-        positive (bool): The generator's output is non-negative, and so is
-            every channel made from it: whatever an additive effect, noise,
-            the error of an issued forecast or an overlay takes below zero
-            becomes zero. Regression targets may then compose
+        support (Support | str): The values the generator's series can take,
+            as a :class:`~synforecast.Support` or a name: ``'real'``,
+            ``'nonnegative'``, ``'fraction'``, ``'count'`` or ``'binary'``.
+            Every channel made from it keeps them, whatever effects, noise and
+            overlays do: values past a bound move to the bound, and values off
+            the grid to the nearest grid value. A target is rounded up or down
+            at random instead, so that its expectation stays the composed one.
+            Issued forecasts keep the bounds but not the grid. With a
+            non-negative support, regression targets may compose
             multiplicatively, and coupled channels are coupled in log space
-            with their own zeros kept (default: False).
+            with their own zeros kept (default: 'real').
         scale (str): How a covariate of :class:`RegressionSpec` enters its
             terms. ``'window'`` standardizes it on the calibration window.
             Sparse covariates have no usable window statistics, so
@@ -275,16 +291,21 @@ class GeneratorSpec(_Spec):
 
     model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
 
-    _optional: ClassVar[frozenset[str]] = frozenset({"scale", "sign"})
+    _optional: ClassVar[frozenset[str]] = frozenset({"support", "scale", "sign"})
 
     generator: type[BaseGenerator]
     params: dict[str, Any] = Field(default_factory=dict)
-    positive: bool = False
+    support: Support = REAL
     scale: DriverScale = "window"
     sign: Literal[-1, 1] | None = None
 
     _params_json: str = PrivateAttr(default="{}")
     _key: str = PrivateAttr(default="")
+
+    @field_validator("support", mode="before")
+    @classmethod
+    def _named_support(cls, support: Any) -> Any:
+        return Support.named(support)
 
     @field_validator("params")
     @classmethod
@@ -309,7 +330,7 @@ class GeneratorSpec(_Spec):
             [
                 self._serialize_generator(self.generator),
                 json.loads(self._params_json),
-                self.positive,
+                self.support.model_dump(),
             ],
             sort_keys=True,
         )
@@ -369,8 +390,8 @@ class Term(_Spec):
 
     Rules act on the target after the effect and any target AR feedback, in
     term order: ``switch`` closes the target while ``x > 0``, keeping the
-    share ``coef`` of its distance to the rest level (0 for non-negative
-    targets, else the calibration-window minimum), and ``capacity`` caps it at
+    share ``coef`` of its distance to the rest level (the lower bound of its
+    support, else the calibration-window minimum), and ``capacity`` caps it at
     ``coef * x``. Under :class:`RegressionSpec` both sides of a capacity are
     relative to their calibration-window means. The recipe's ``reference`` is
     the rest level, or the target units per driver unit, in the units of the
@@ -450,6 +471,10 @@ class Term(_Spec):
         return (self.driver,) if self.partner is None else (self.driver, self.partner)
 
 
+# Prices in cents
+_CENTS = Support(low=0, step=0.01)
+
+
 def default_driver_pool() -> list[GeneratorSpec]:
     """Generator pool for covariates: smooth, persistent, seasonal, regime and
     count-like drivers. Informative covariates and distractors share it.
@@ -467,9 +492,9 @@ def default_driver_pool() -> list[GeneratorSpec]:
         GeneratorSpec(generator=g.GaussianProcessGenerator),
         GeneratorSpec(generator=g.RegimeSwitchingGenerator),
         GeneratorSpec(generator=g.TSIGenerator),
-        GeneratorSpec(generator=g.IntermittentDemandGenerator, positive=True),
-        GeneratorSpec(generator=g.PoissonProcessGenerator, positive=True),
-        GeneratorSpec(generator=g.EnergyLoadGenerator, positive=True),
+        GeneratorSpec(generator=g.IntermittentDemandGenerator, support=COUNT),
+        GeneratorSpec(generator=g.PoissonProcessGenerator, support=COUNT),
+        GeneratorSpec(generator=g.EnergyLoadGenerator, support=NONNEGATIVE),
     ]
 
 
@@ -485,10 +510,10 @@ def default_target_pool() -> list[GeneratorSpec]:
         GeneratorSpec(generator=g.RandomWalkGenerator),
         GeneratorSpec(generator=g.OrnsteinUhlenbeckGenerator),
         GeneratorSpec(generator=g.TSIGenerator),
-        GeneratorSpec(generator=g.IntermittentDemandGenerator, positive=True),
-        GeneratorSpec(generator=g.PoissonProcessGenerator, positive=True),
-        GeneratorSpec(generator=g.DailyActiveUsersGenerator, positive=True),
-        GeneratorSpec(generator=g.EnergyLoadGenerator, positive=True),
+        GeneratorSpec(generator=g.IntermittentDemandGenerator, support=COUNT),
+        GeneratorSpec(generator=g.PoissonProcessGenerator, support=COUNT),
+        GeneratorSpec(generator=g.DailyActiveUsersGenerator, support=NONNEGATIVE),
+        GeneratorSpec(generator=g.EnergyLoadGenerator, support=NONNEGATIVE),
     ]
 
 
@@ -506,15 +531,15 @@ def event_driver_pool(period: int = 24) -> list[GeneratorSpec]:
         raise ValueError("period must be at least 2")
     recurring = {"period": period, "duration": (1.0, max(1.0, period / 4))}
     return [
-        GeneratorSpec(generator=g.EventGenerator, positive=True, scale="unit"),
+        GeneratorSpec(generator=g.EventGenerator, support=BINARY, scale="unit"),
         GeneratorSpec(
             generator=g.EventGenerator,
             params={"depth": (0.2, 1.0)},
-            positive=True,
+            support=FRACTION,
             scale="unit",
         ),
         GeneratorSpec(
-            generator=g.EventGenerator, params=recurring, positive=True, scale="unit"
+            generator=g.EventGenerator, params=recurring, support=BINARY, scale="unit"
         ),
         # Levels have unit std by construction, whatever the window shows
         GeneratorSpec(generator=g.StepGenerator, scale="unit"),
@@ -524,14 +549,14 @@ def event_driver_pool(period: int = 24) -> list[GeneratorSpec]:
         GeneratorSpec(
             generator=g.StepGenerator,
             params={"levels": "binary", "hold": (2.0, 200.0)},
-            positive=True,
+            support=BINARY,
             scale="unit",
         ),
-        GeneratorSpec(generator=g.PriceGenerator, positive=True, scale="relative"),
+        GeneratorSpec(generator=g.PriceGenerator, support=_CENTS, scale="relative"),
         GeneratorSpec(
             generator=g.ScheduleGenerator,
             params={"period": period, "peak": (4, 12)},
-            positive=True,
+            support=COUNT,
         ),
     ]
 
@@ -556,32 +581,32 @@ def retail_regression(period: int = 7, **overrides: Any) -> RegressionSpec:
         raise ValueError("period must be at least 2")
     fields: dict[str, Any] = {
         "target_pool": [
-            GeneratorSpec(generator=g.IntermittentDemandGenerator, positive=True),
-            GeneratorSpec(generator=g.PoissonProcessGenerator, positive=True),
-            GeneratorSpec(generator=g.DailyActiveUsersGenerator, positive=True),
+            GeneratorSpec(generator=g.IntermittentDemandGenerator, support=COUNT),
+            GeneratorSpec(generator=g.PoissonProcessGenerator, support=COUNT),
+            GeneratorSpec(generator=g.DailyActiveUsersGenerator, support=NONNEGATIVE),
         ],
         "driver_pool": [
             GeneratorSpec(
-                generator=g.PriceGenerator, positive=True, scale="relative", sign=-1
+                generator=g.PriceGenerator, support=_CENTS, scale="relative", sign=-1
             ),
             GeneratorSpec(
                 generator=g.EventGenerator,
                 params={"active_share": (0.05, 0.3), "duration": (1.0, 7.0)},
-                positive=True,
+                support=BINARY,
                 scale="unit",
                 sign=1,
             ),
             GeneratorSpec(
                 generator=g.EventGenerator,
                 params={"active_share": (0.05, 0.3), "depth": (0.2, 1.0)},
-                positive=True,
+                support=FRACTION,
                 scale="unit",
                 sign=1,
             ),
             GeneratorSpec(
                 generator=g.EventGenerator,
                 params={"period": 4 * period, "duration": (1.0, 3.0)},
-                positive=True,
+                support=BINARY,
                 scale="unit",
             ),
         ],
@@ -608,7 +633,7 @@ def default_closure_pool() -> list[GeneratorSpec]:
     params = {"active_share": (0.01, 0.08), "duration": (1.0, 24.0)}
     return [
         GeneratorSpec(
-            generator=EventGenerator, params=params, positive=True, scale="unit"
+            generator=EventGenerator, params=params, support=BINARY, scale="unit"
         )
     ]
 
@@ -618,7 +643,7 @@ def default_capacity_pool() -> list[GeneratorSpec]:
     from synforecast.generators import StepGenerator
 
     params = {"levels": "lognormal", "level_std": 0.3, "hold": (24.0, 200.0)}
-    return [GeneratorSpec(generator=StepGenerator, params=params, positive=True)]
+    return [GeneratorSpec(generator=StepGenerator, params=params, support=NONNEGATIVE)]
 
 
 def default_modulator_pool() -> list[GeneratorSpec]:
@@ -713,7 +738,7 @@ class RegressionSpec(_Spec):
             calibration window, before target AR feedback (default:
             (0.1, 0.9)).
         p_multiplicative (float): Probability of multiplicative composition
-            ``base * exp(effect)`` for positive target specs (default: 0.3).
+            ``base * exp(effect)`` for non-negative targets (default: 0.3).
         log_effect_std (tuple[float, float]): Range of the effect's standard
             deviation in log space under multiplicative composition, on the
             calibration window (default: (0.05, 0.7)).
@@ -858,8 +883,8 @@ class RegressionSpec(_Spec):
         for name in ("modulator_pool", "closure_pool", "capacity_pool"):
             if not getattr(self, name):
                 raise ValueError(f"{name} must not be empty")
-        if not all(spec.positive for spec in self.capacity_pool):
-            raise ValueError("capacity_pool needs specs with positive=True")
+        if not all(spec.support.nonnegative for spec in self.capacity_pool):
+            raise ValueError("capacity_pool needs specs with a non-negative support")
         _check_range("oscillation_period", self.oscillation_period, 2.0, np.inf)
         _check_range("rebound", self.rebound, 0.0, 1.0)
         _check_range("modulation_depth", self.modulation_depth, 0.0, 1.0)
@@ -1302,6 +1327,10 @@ class GroupOverlaySpec(BaseModel):
     configurations, seeds, factors and event indices; :meth:`GroupPrior.replay`
     rebuilds them exactly. Regression ``components`` describe the composition
     before overlays.
+
+    Overlaid channels keep the support of their :class:`GeneratorSpec`: values
+    go to the nearest one in it, so a recorded change below half a grid step
+    leaves no trace.
 
     Args:
         sampler (str): Overlay distribution; 'pretraining' (default).
@@ -2252,7 +2281,7 @@ class GroupPrior(_Spec):
     Effect strength (``RegressionSpec``): under additive composition the
     centered effect is scaled so that its variance on the calibration window
     is ``share / (1 - share)`` times the base variance there; under
-    multiplicative composition (positive target specs only) its log-space std
+    multiplicative composition (non-negative targets only) its log-space std
     on the calibration window is set directly. Both apply before target AR
     feedback. If the effect or the base is constant on the calibration window,
     the degenerate std is replaced by 1 and the recipe's ``calibration`` is
@@ -2465,9 +2494,9 @@ class GroupPrior(_Spec):
             recipes (bool): Build full recipes. With False, recipes hold only
                 what :meth:`replay` needs, which is faster (default: True).
             components (bool): Attach the target's base and applied effect to
-                regression groups. A non-negative target is their additive
-                or multiplicative composition floored at zero, before any
-                rule or count (default: False).
+                regression groups. The target is their additive or
+                multiplicative composition, before any rule or count, brought
+                to its support (default: False).
         """
         if n_groups < 0:
             raise ValueError("n_groups must be >= 0")
@@ -2481,6 +2510,7 @@ class GroupPrior(_Spec):
         seed: int,
         start_group: int = 0,
         *,
+        support: Support | SupportName | None = None,
         n_jobs: int = 1,
         recipes: bool = True,
         components: bool = False,
@@ -2494,8 +2524,14 @@ class GroupPrior(_Spec):
         effect is sized on the first ``burn_in`` observed values of the series
         before the forecast origin, repeated if there are fewer, and leaving
         out a constant start (a product that is not sold yet). A series
-        without two different values there is rejected. Non-negative series compose, close and
-        saturate as positive targets; the target gets no AR feedback and no
+        without two different values there is rejected.
+
+        ``support`` states the values the series can take (see
+        :class:`GeneratorSpec`), which their targets then keep. By default it
+        is read off the values of each series before the last ``horizon``
+        steps (at most): non-negative if none is below zero, and whole numbers
+        if all are. A later value outside it ends its hold on the target from
+        that step on. The target gets no AR feedback and no
         count noise, which would change the series' own dynamics. Missing
         values are interpolated for the composition and are missing in the
         target.
@@ -2507,9 +2543,12 @@ class GroupPrior(_Spec):
         if self.mechanism.kind != "regression":
             raise ValueError("sample_onto needs a RegressionSpec mechanism")
         ids = list(range(start_group, start_group + len(series)))
+        support = (
+            None if support is None else Support.model_validate(Support.named(support))
+        )
         bases = {}
         for i, values in enumerate(series):
-            base = _given_base(values, self.horizon, self.burn_in)
+            base = _given_base(values, self.horizon, self.burn_in, support)
             if isinstance(base, str):
                 raise ValueError(f"series {i} needs {base}")
             bases[start_group + i] = base
@@ -2685,13 +2724,7 @@ class GroupPrior(_Spec):
                         fail(gid, attempt, overlaid)
                         continue
                     channels, overlay_record = overlaid
-                floored = _nonnegative_rows(mech, plan)
-                if floored.any():
-                    # In channel order; keeps missing values
-                    at = floored[np.asarray(plan.data["order"])]
-                    channels = np.where(
-                        at[:, None], np.maximum(channels, 0.0), channels
-                    )
+                channels = _keep_supports(mech, plan, channels, self.burn_in)
                 header = {
                     "version": RECIPE_VERSION,
                     "prior": self.fingerprint,
@@ -2828,6 +2861,7 @@ class GroupPrior(_Spec):
                 if self._source(spec).mode == "python" and not _ok(s):
                     errors[pi] = "latent series not finite or too large"
                     break
+                series[pi][ri] = spec.support.project(s)
         return series, flags, errors
 
     def _compose(
@@ -2869,7 +2903,10 @@ class GroupPrior(_Spec):
             cols["scale"].extend(d.get("scales") or [0] * drv.shape[0])
             for key in ("persistence", "target_ar", "share", "log_std", "composition"):
                 per_group[key].append(d[key])
-            per_group["positive"].append(d.get("positive", False))
+            low, high = d["support"].bounds
+            per_group["low"].append(low)
+            per_group["high"].append(high)
+            per_group["bounded"].append(d.get("bounded", plans[i].total))
         lens = [b.shape[0] for b in base]
         t_off = np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
         res = _rs_groups.compose_batch(
@@ -2896,7 +2933,9 @@ class GroupPrior(_Spec):
             np.asarray(per_group["composition"], dtype=np.int32),
             np.asarray(per_group["share"], dtype=np.float64),
             np.asarray(per_group["log_std"], dtype=np.float64),
-            np.asarray(per_group["positive"], dtype=np.uint8),
+            np.asarray(per_group["low"], dtype=np.float64),
+            np.asarray(per_group["high"], dtype=np.float64),
+            np.asarray(per_group["bounded"], dtype=np.int64),
             np.full(len(keep), self._tail, dtype=np.int64),
             self.burn_in,
             calibrate,
@@ -3046,12 +3085,11 @@ class GroupPrior(_Spec):
             return "overlaid latent series not finite or too large"
         for i in selected:
             # A given base replaces the draw its request describes
-            if (
-                plan.data["positive"]
-                if i in plan.given
-                else plan.requests[i][0].positive
-            ):
-                out[i] = np.maximum(out[i], 0.0)
+            if i in plan.given:
+                known = slice(plan.data["bounded"])
+                out[i][known] = plan.data["support"].project(out[i][known])
+            else:
+                out[i] = plan.requests[i][0].support.project(out[i])
         plan.data["shared_overlay"] = record
         return out
 
@@ -3167,6 +3205,8 @@ class _GivenBase:
     observed: np.ndarray
     unit: float
     start: int  # observed values before the last one of the constant start
+    support: Support  # in the same units
+    bounded: int  # steps before the first value outside the support
 
     def calibration_window(self, burn_in: int, origin: int | None) -> np.ndarray:
         """``burn_in`` observed values from before the origin, which only
@@ -3182,8 +3222,19 @@ def _power_of_two(x: float) -> float:
     return float(2.0 ** np.ceil(np.log2(x)))
 
 
+def _infer_support(observed: np.ndarray) -> Support:
+    """Non-negative and whole numbers if every value is."""
+    return Support(
+        low=0 if observed.min() >= 0 else None,
+        step=1 if (observed == np.round(observed)).all() else None,
+    )
+
+
 def _given_base(
-    values: Any, horizon: tuple[int, int] | None, burn_in: int
+    values: Any,
+    horizon: tuple[int, int] | None,
+    burn_in: int,
+    support: Support | None = None,
 ) -> _GivenBase | str:
     """Prepare a series for :meth:`GroupPrior.sample_onto`, or say what it
     lacks."""
@@ -3193,11 +3244,13 @@ def _given_base(
     shortest = max(2, longest + 1)
     if x.size < shortest or not observed.any():
         return f"at least {shortest} steps and one finite value"
+    if support is not None and not support.contains(x[observed]):
+        return "values in the given support"
     if not observed.all():
         steps = np.arange(x.size)
         x = np.interp(steps, steps[observed], x[observed])
-    # Whether and from where the history is usable, and the magnitude it is
-    # composed at, must not depend on values after the origin
+    # Whether and from where the history is usable, the magnitude it is composed
+    # at and its support must not depend on values after the origin
     known = slice(x.size - longest)
     history = x[known][observed[known]]
     level = float(np.abs(history).max(initial=0.0))
@@ -3208,7 +3261,17 @@ def _given_base(
         return "two different values before the forecast origin"
     # Only a peak near the magnitude limit asks for a larger unit
     unit = max(unit, _power_of_two(float(np.abs(x).max()) / (MAX_ABS / 100.0)))
-    return _GivenBase(x / unit, observed, unit, int(moved[0]) - 1)
+    if support is None:
+        support = _infer_support(history)
+    outside = np.flatnonzero(observed & ~support.fits(x))
+    return _GivenBase(
+        x / unit,
+        observed,
+        unit,
+        int(moved[0]) - 1,
+        support.scaled(1.0 / unit),
+        int(outside[0]) if outside.size else x.size,
+    )
 
 
 def _rescale_truth(recipe: dict[str, Any], unit: float, additive: bool) -> None:
@@ -3296,8 +3359,8 @@ def _plan_regression(
         if rng.random() < spec.p_target_ar
         else 0.0
     )
-    positive = target_spec.positive if given is None else bool(given.values.min() >= 0)
-    multiplicative = bool(positive and rng.random() < spec.p_multiplicative)
+    support = target_spec.support if given is None else given.support
+    multiplicative = bool(support.nonnegative and rng.random() < spec.p_multiplicative)
     share = float(rng.uniform(*spec.effect_share))
     log_std = float(rng.uniform(*spec.log_effect_std))
     order = rng.permutation(1 + n_cov)
@@ -3310,7 +3373,7 @@ def _plan_regression(
         driver_specs,
         roles,
         n_inf,
-        positive,
+        support.nonnegative,
     )
     driver_specs, roles = options["driver_specs"], options["roles"]
     if given is not None:
@@ -3333,7 +3396,11 @@ def _plan_regression(
         "share": share,
         "log_std": log_std,
         "order": order,
-        "positive": positive,
+        "support": support,
+        "rounding_seed": seeds[0],
+        "bounded": total
+        if given is None or given.bounded == length
+        else prior.burn_in + given.bounded,
         "scales": [_SCALE_CODES[driver_specs[j].scale] for j in range(n_cov)]
         + [0] * (n_rows - n_cov),
         "request_channels": list(range(1 + n_cov)),
@@ -3356,7 +3423,7 @@ def _draw_options(
     driver_specs: list[GeneratorSpec],
     roles: list[str],
     n_inf: int,
-    positive: bool,
+    nonnegative: bool,
 ) -> dict[str, Any]:
     """The opt-in relations of a regression group (see :class:`RegressionSpec`).
 
@@ -3372,7 +3439,7 @@ def _draw_options(
         driver_specs[left] = _pick(spec.closure_pool, rng)
         level = float(rng.uniform(*spec.closure_level))
         rules.append(_TermPlan("switch", left, coef=level))
-    if left and positive and rng.random() < spec.p_capacity:
+    if left and nonnegative and rng.random() < spec.p_capacity:
         left -= 1
         driver_specs[left] = _pick(spec.capacity_pool, rng)
         ratio = float(rng.uniform(*spec.capacity_ratio))
@@ -3428,7 +3495,7 @@ def _draw_options(
         if rng.random() < spec.p_issued:
             issued[j] = _draw_issue(spec.forecast_error, rng)
     count = None
-    if positive and rng.random() < spec.p_count:
+    if nonnegative and rng.random() < spec.p_count:
         lo, hi = np.log(spec.count_mean)
         shape_lo, shape_hi = np.log(_COUNT_SHAPE)
         count = {
@@ -3499,6 +3566,14 @@ def _window_stats(x: np.ndarray, burn_in: int) -> tuple[float, float]:
     return float(x[:burn_in].mean()), std if std >= MIN_STD else 1.0
 
 
+def _round_target(y: np.ndarray, support: Support, seed: int | None) -> np.ndarray:
+    """A composed target on the grid of its support, with expectation ``y``."""
+    if support.step is None:
+        return y
+    assert seed is not None
+    return support.round_randomly(y, np.random.default_rng([seed, _ROUNDING_STREAM]))
+
+
 def _counts(
     y: np.ndarray, burn_in: int, count: dict[str, Any], base: np.ndarray
 ) -> tuple[np.ndarray, float] | None:
@@ -3553,7 +3628,7 @@ def _plan_fixed(
         "persistence": 0.0,
         "target_ar": spec.target_ar,
         "composition": 0,
-        "positive": spec.target is not None and spec.target.positive,
+        "support": REAL if spec.target is None else spec.target.support,
         "share": 0.0,
         "log_std": 0.0,
         "order": order,
@@ -3647,6 +3722,9 @@ def _finish_regression(
         if parts is not None:
             parts["base"] *= factor
             parts["effect"] *= 1.0 if multiplicative else factor
+    else:
+        target = _round_target(expected, d["support"], d["rounding_seed"])
+        target = np.where(np.arange(plan.total) < d["bounded"], target, expected)
     latent = np.vstack([target[None], *[s[None] for s in series[1 : 1 + n_cov]]])
     for j, config in d["issued"].items():
         of_target = j == d["target_forecast"]
@@ -3737,7 +3815,8 @@ def _finish_fixed(
     d = plan.data
     b = prior.burn_in
     n_drv = len(d["specs"])
-    latent = np.vstack([comp["y"][None], *[s[None] for s in series[:n_drv]]])
+    target = _round_target(comp["y"], d["support"], d["base_seed"])
+    latent = np.vstack([target[None], *[s[None] for s in series[:n_drv]]])
     roles = ["target"] + [spec.role] * n_drv
     channels, out_roles, position = prior._emit(latent, roles, d["order"], plan.length)
     parts = _regression_parts(comp, b, plan.length, components)
@@ -3856,8 +3935,9 @@ def _finish_coupled(
     d = plan.data
     b = prior.burn_in
     raw = np.stack(series)
-    positive = d["base_spec"].positive
-    if positive:
+    support = d["base_spec"].support
+    logs_coupled = support.nonnegative
+    if logs_coupled:
         # Couple log sizes; zeros take the calibration-window mean log size
         occurs = raw > 0
         logs = np.log(np.where(occurs, raw, 1.0))
@@ -3894,11 +3974,15 @@ def _finish_coupled(
             pairs.append({k: v for k, v in pair.items() if k != "eps"})
         coupling["leadlag"] = pairs
     out = z * scale[:, None] + level[:, None]
-    if positive:
+    if logs_coupled:
         with np.errstate(over="ignore"):
             out = np.where(occurs, np.exp(out), 0.0)
     if not _ok(out[:, b:]):
         return "coupled channels not finite or too large"
+    out = support.project(out)
+    if logs_coupled and support.step is not None:
+        # Zeros are the channel's own
+        out = np.where(occurs, np.maximum(out, support.step), out)
     channels, out_roles, position = prior._emit(
         out, d["roles"], d["order"], plan.length
     )
@@ -3924,7 +4008,7 @@ def _finish_coupled(
         "burn_in": b,
         "null": None,
         "spec": d["base_spec"].describe(),
-        "space": "log" if positive else "level",
+        "space": "log" if logs_coupled else "level",
         "channels": entries,
         "coupling": coupling,
         "fallback": None,
@@ -4125,9 +4209,19 @@ _ENERGY_COVARIATES: dict[str, tuple[str, ...]] = {
     "price": ("load", "renewables", "wind_speed"),
 }
 _ENERGY_WEATHER = ("temperature", "irradiance", "cloud", "wind_speed")
-_ENERGY_NONNEGATIVE = frozenset(
-    {"load", "solar", "wind", "renewables", "irradiance", "cloud", "wind_speed"}
-)
+# Values the energy variables can take; solar and wind power are shares of the
+# target's scale
+_ENERGY_SUPPORTS: dict[str, Support] = {
+    "load": NONNEGATIVE,
+    "solar": FRACTION,
+    "wind": FRACTION,
+    "price": REAL,
+    "renewables": NONNEGATIVE,
+    "temperature": REAL,
+    "irradiance": NONNEGATIVE,
+    "cloud": FRACTION,
+    "wind_speed": NONNEGATIVE,
+}
 
 
 def _finish_energy(
@@ -4334,25 +4428,45 @@ def _request_kinds(mechanism: Mechanism, plan: _Plan) -> list[str]:
     raise ValueError(f"{kind} groups have no drawn latent series to overlay")
 
 
-def _nonnegative_rows(mechanism: Mechanism, plan: _Plan) -> np.ndarray:
-    """Which channels, in latent order (before the shuffle), are non-negative by
-    definition: they are never emitted below zero."""
+def _supports(mechanism: Mechanism, plan: _Plan) -> list[Support]:
+    """The support of every channel, in latent order (before the shuffle)."""
     d = plan.data
     if mechanism.kind == "coupled":
-        return np.full(len(d["roles"]), d["base_spec"].positive)
+        return [d["base_spec"].support] * len(d["roles"])
     if mechanism.kind == "energy":
-        names = [d["target"], *(name for name, _ in d["layout"])]
-        rows = np.array([name in _ENERGY_NONNEGATIVE for name in names])
+        target = _ENERGY_SUPPORTS[d["target"]].scaled(d["scale"])
         # Load net of the site's own solar generation can be negative
-        rows[0] &= not d.get("net_load", False)
-        return rows
+        return [
+            REAL if d.get("net_load", False) else target,
+            *(_ENERGY_SUPPORTS[name] for name, _ in d["layout"]),
+        ]
     if mechanism.kind in ("regression", "fixed"):
         specs = d["driver_specs"] if mechanism.kind == "regression" else d["specs"]
-        rows = np.array([d["positive"], *(spec.positive for spec in specs)])
-        if d.get("target_forecast") is not None:
-            rows[1 + d["target_forecast"]] = d["positive"]
-        return rows
-    return np.zeros(len(plan.data["order"]), dtype=bool)
+        target = COUNT if d.get("count") is not None else d["support"]
+        out = [target, *(spec.support for spec in specs)]
+        for j in d.get("issued", {}):
+            forecasts_target = j == d["target_forecast"]
+            out[1 + j] = (target if forecasts_target else out[1 + j]).continuous
+        return out
+    return [REAL] * len(d["order"])
+
+
+def _keep_supports(
+    mechanism: Mechanism, plan: _Plan, channels: np.ndarray, burn_in: int
+) -> np.ndarray:
+    """The emitted channels with every value in its channel's support. A given
+    series that leaves the support its history shows is free from there on."""
+    d = plan.data
+    supports = _supports(mechanism, plan)
+    of_target = {0}
+    if d.get("target_forecast") is not None:
+        of_target.add(1 + d["target_forecast"])
+    bounded = d.get("bounded", plan.total) - burn_in
+    out = np.array(channels)
+    for row, i in zip(out, d["order"], strict=True):
+        known = slice(bounded if i in of_target else None)
+        row[known] = supports[i].project(row[known])
+    return out
 
 
 def _channel_kinds(

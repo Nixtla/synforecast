@@ -1004,14 +1004,19 @@ wrapped generators still draw whole latent paths. Generators enter through
 `GeneratorSpec`; those whose native parameters do not depend on the seed are
 drawn from one cached template, and SARIMA, ETS, GARCH, INAR and StateSpace
 re-sample their constructor-randomized parameters natively per draw.
-`GeneratorSpec(positive=True)` declares a generator non-negative: no effect,
-noise, forecast error or overlay then takes a channel made from it below zero.
+`GeneratorSpec(support=...)` declares the values a generator's series can take:
+bounds and a grid (`Support(low=0, step=0.01)` for prices in cents) or a name
+(`"nonnegative"`, `"fraction"`, `"count"`, `"binary"`). Every channel made from
+it keeps them, whatever effects, noise and overlays do; forecasts of it keep the
+bounds but not the grid. A target on a grid is rounded up or down at random, so
+that its expectation stays the composed one: a flag responds through its
+probability.
 
 | Mechanism | Channels |
 |-----------|----------|
 | `RegressionSpec` | One target caused by sampled covariates (linear, saturating, quadratic, square-root, threshold and hinge edges at sampled lags; product and gate interactions; distributed lags; persistence; additive or multiplicative composition) plus distractors from the same pool; 15% null groups and a `p_known_future` role share by default |
 | `FixedRegressionSpec` | An explicit regression on raw driver values; `probe_suite()` builds covariate-extraction probes from it |
-| `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); positive generators are coupled in log space and keep their own zeros; all channels targets, one target plus covariates, or lead-lag roots as covariates (`targets='followers'`) |
+| `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); non-negative generators are coupled in log space and keep their own zeros; all channels targets, one target plus covariates, or lead-lag roots as covariates (`targets='followers'`) |
 | `VARXSpec` | A stable VAR panel of targets driven by shared, future-known and past-only AR(1) regressors with known effects; dense, sparse or cluster lag structures; `VARXTruth` gives the oracle forecast |
 | `EnergySpec` | Load, solar, wind power or price driven by the latent weather of one site, observed through weather forecasts (`future`) or measurements (`past`) that are consistent with each other; needs a sub-daily frequency |
 
@@ -1034,7 +1039,8 @@ driver. `event_driver_pool()` holds such covariates and
 `retail_regression()` combines the options for sales data. `GroupPrior(horizon=)`
 draws a forecast origin per group; errors of issued forecasts grow after it.
 `GroupPrior.sample_onto(series, seed)` puts sampled covariate effects on given
-series, and `CovariateEffects` does so for a DataFrame. The effect is sized on
+series, and `CovariateEffects` does so for a DataFrame; non-negative series and
+series of whole numbers stay so. The effect is sized on
 the first observed values before the forecast origin, after any constant start.
 
 Sampling is batched for pretraining throughput: one `sample()` call plans its

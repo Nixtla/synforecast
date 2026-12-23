@@ -34,6 +34,7 @@ from synforecast._fitting import fit_generator_params
 from synforecast._lib import augmentation as _rs_augmentation
 from synforecast.base import _categorize_ids
 from synforecast.groups import Group, GroupPrior, RegressionSpec, _given_base
+from synforecast.support import Support
 
 logger = logging.getLogger(__name__)
 
@@ -1038,6 +1039,10 @@ class CovariateEffects(BaseAugmenter):
             there on (default: None).
         burn_in (int): Observed values at the start of a series, after any
             constant start, that set the effect's size (default: 128).
+        support (Support | str | None): Values the series can take, such as
+            ``'count'``, which their copies keep; None reads it off each
+            series, as :meth:`~synforecast.GroupPrior.sample_onto` does
+            (default: None).
         n_jobs (int): Native worker threads; -1 uses all cores. Results do not
             depend on it (default: 1).
         seed (int | None): Default random seed for ``apply``.
@@ -1061,7 +1066,15 @@ class CovariateEffects(BaseAugmenter):
     burn_in: Int = Field(
         default=128, ge=16, description="Steps that set the effect's size"
     )
+    support: Support | None = Field(
+        default=None, description="Values the series can take"
+    )
     n_jobs: Int = Field(default=1, ge=-1, description="Native worker threads")
+
+    @field_validator("support", mode="before")
+    @classmethod
+    def _named_support(cls, value: Any) -> Any:
+        return Support.named(value)
 
     @field_validator("n_jobs")
     @classmethod
@@ -1086,6 +1099,10 @@ class CovariateEffects(BaseAugmenter):
         for series_id in unique_ids:
             values = run.partitions[series_id].select(target_col).to_numpy().flatten()
             values = values.astype(float)
+            if self.support is not None and not self.support.contains(
+                values[np.isfinite(values)]
+            ):
+                raise ValueError(f"series {series_id!r} has values outside its support")
             if isinstance(_given_base(values, prior.horizon, self.burn_in), str):
                 skipped.append(series_id)
                 continue
@@ -1101,7 +1118,12 @@ class CovariateEffects(BaseAugmenter):
         groups: list[Group] = []
         for start, stop in _chunks([len(b) for b in bases], _MAX_CHUNK_STEPS):
             groups += prior.sample_onto(
-                bases[start:stop], seed, start, n_jobs=self.n_jobs, recipes=False
+                bases[start:stop],
+                seed,
+                start,
+                support=self.support,
+                n_jobs=self.n_jobs,
+                recipes=False,
             )
         n_columns = max((len(g.covariate_indices) for g in groups), default=0)
         columns = [f"exog_{k}" for k in range(n_columns)]

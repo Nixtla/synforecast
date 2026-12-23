@@ -143,7 +143,7 @@ pub fn draw_series<'py>(
 #[pyo3(signature = (
     base, base_offsets, drivers, n_drivers, term_offsets, kind, driver, partner, lag,
     partner_lag, coef, param, adstock, lead, period, modulator, depth, driver_scale,
-    persistence, target_ar, composition, share, log_std, positive, tail, burn_in, calibrate,
+    persistence, target_ar, composition, share, log_std, low, high, bounded, tail, burn_in, calibrate,
     n_workers=0
 ))]
 pub fn compose_batch<'py>(
@@ -171,7 +171,9 @@ pub fn compose_batch<'py>(
     composition: PyReadonlyArray1<'py, i32>,
     share: PyReadonlyArray1<'py, f64>,
     log_std: PyReadonlyArray1<'py, f64>,
-    positive: PyReadonlyArray1<'py, u8>,
+    low: PyReadonlyArray1<'py, f64>,
+    high: PyReadonlyArray1<'py, f64>,
+    bounded: PyReadonlyArray1<'py, i64>,
     tail: PyReadonlyArray1<'py, i64>,
     burn_in: usize,
     calibrate: bool,
@@ -192,7 +194,9 @@ pub fn compose_batch<'py>(
         composition.len()?,
         share.len()?,
         log_std.len()?,
-        positive.len()?,
+        low.len()?,
+        high.len()?,
+        bounded.len()?,
         tail.len()?,
     ];
     if per_group.iter().any(|&n| n != g) {
@@ -320,7 +324,18 @@ pub fn compose_batch<'py>(
         share.as_slice()?,
         log_std.as_slice()?,
     );
-    let (positive, tail) = (positive.as_slice()?, tail.as_slice()?);
+    let (low, high, tail) = (low.as_slice()?, high.as_slice()?, tail.as_slice()?);
+    let bounded = bounded.as_slice()?;
+    if low
+        .iter()
+        .zip(high)
+        .any(|(l, h)| l.is_nan() || h.is_nan() || l > h)
+    {
+        return Err(PyValueError::new_err("bounds must satisfy low <= high"));
+    }
+    if bounded.iter().any(|&n| n < 0) {
+        return Err(PyValueError::new_err("bounded must be non-negative"));
+    }
     if tail.iter().any(|&n| n < 0) {
         return Err(PyValueError::new_err("tail must be non-negative"));
     }
@@ -336,7 +351,9 @@ pub fn compose_batch<'py>(
             share: share[gi],
             log_std: log_std[gi],
             driver_scale: &driver_scale[row_offsets[gi]..row_offsets[gi + 1]],
-            positive: positive[gi] != 0,
+            low: low[gi],
+            high: high[gi],
+            bounded: bounded[gi] as usize,
             tail: tail[gi] as usize,
         })
         .collect();

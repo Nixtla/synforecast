@@ -42,6 +42,13 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.GeneratorSpec
 
+::: synforecast.support.Support
+    options:
+      members:
+        - project
+        - round_randomly
+        - contains
+
 ::: synforecast.groups.default_target_pool
 
 ::: synforecast.groups.default_driver_pool

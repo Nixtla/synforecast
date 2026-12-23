@@ -76,6 +76,7 @@ from synforecast.presets import (
     seasonal_pool,
     step_cycle_overlays,
 )
+from synforecast.support import Support
 from synforecast.utils import generate_series
 
 __all__ = [
@@ -106,6 +107,7 @@ __all__ = [
     "ObservationSpec",
     "OverlayConfig",
     "RegressionSpec",
+    "Support",
     "SynAugment",
     "SynSet",
     "Term",
