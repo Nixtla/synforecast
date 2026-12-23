@@ -19,6 +19,10 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.LinkedDrivers
 
+::: synforecast.groups.SourceSpec
+
+::: synforecast.groups.FollowerSpec
+
 ::: synforecast.groups.Link
 
 ::: synforecast.groups.Response
@@ -71,6 +75,8 @@ description: Grouped targets and covariates with known structure: regression pri
 ::: synforecast.groups.event_driver_pool
 
 ::: synforecast.groups.constraint_driver_pool
+
+::: synforecast.groups.linked_driver_pool
 
 ::: synforecast.groups.retail_regression
 

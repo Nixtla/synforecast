@@ -33,7 +33,8 @@ from synforecast._dtw import nearest_dtw_neighbors
 from synforecast._fitting import fit_generator_params
 from synforecast._lib import augmentation as _rs_augmentation
 from synforecast.base import _categorize_ids
-from synforecast.groups import Group, GroupPrior, RegressionSpec, _given_base
+from synforecast.groups import Group, GroupPrior, RegressionSpec
+from synforecast.groups.given import _given_base
 from synforecast.support import Support
 
 logger = logging.getLogger(__name__)

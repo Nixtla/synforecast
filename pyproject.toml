@@ -193,6 +193,8 @@ ignore = [
 # Benchmark scripts import after warnings/env setup (E402) and time
 # immediately-invoked lambdas that close over loop variables (B023).
 "benchmarks/*" = ["E402", "B023"]
+# Mechanisms share one interface, of which not every one needs every argument.
+"synforecast/groups/*" = ["ARG002"]
 
 [tool.coverage.run]
 source = ["synforecast"]

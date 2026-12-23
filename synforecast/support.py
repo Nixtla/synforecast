@@ -1,5 +1,6 @@
 """The values a series can take, and how changed values return to them."""
 
+from functools import cached_property
 from typing import Any, Literal, get_args
 
 import numpy as np
@@ -86,7 +87,13 @@ class Support(BaseModel):
         """The support of a series multiplied by ``factor > 0``."""
         return Support(**{k: v * factor for k, v in self.model_dump().items()})
 
-    @property
+    @cached_property
+    def native(self) -> tuple[float, float, float]:
+        """The bounds and the step as native kernels take them: NaN without a
+        step."""
+        return (*self.bounds, np.nan if self.step is None else self.step)
+
+    @cached_property
     def continuous(self) -> "Support":
         """The same bounds without the grid: what a forecast of a series can be."""
         return Support(low=self.low, high=self.high)

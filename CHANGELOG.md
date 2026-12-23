@@ -30,19 +30,26 @@
     to a hidden series instead of to the covariates (`p_proxy`) or as well
     (`p_confounded`). Some drivers can stay hidden (`n_hidden`), and covariates
     without an effect can follow the target (`p_consequence`), as returns follow
-    sales. Covariates of other entries stay independent.
+    sales. Covariates of other entries stay independent. A `SourceSpec` describes
+    the hidden cause and a `FollowerSpec` a covariate with a `link` of its own.
+    Recipes label covariates that relate to the target in another way than
+    through their own effect: `indirect`, `proxy`, `confounded` and
+    `consequence`.
     `GroupPrior.draw_covariates()` draws the covariates and hidden series of a
     group again from its recipe.
   - `Closure` and `Capacity`: covariates that shut the target down or cap it.
     Demand above a capacity is lost, or waits for later steps
-    (`Capacity(p_backlog=...)`). `Term` has the matching `switch` and `capacity`
+    (`Capacity(p_backlog=...)`), also while the target is shut down. `Term` has the matching `switch` and `capacity`
     kinds, `lead`, `adstock`, `period` and `backlog`.
   - `RegressionSpec(p_count=...)`: non-negative targets observed as counts.
   - `ForecastSpec`: known-future covariates that are forecasts rather than the
     realized series, with the size, persistence, growth over the horizon and
     bias of their errors. Set as `forecast` of `RegressionSpec`, `DriverSpec`,
     `FixedRegressionSpec`, `CoupledSpec` and `EnergySpec`;
-    `RegressionSpec(target_forecast=...)` adds a forecast of the target.
+    `RegressionSpec(target_forecast=...)` adds a forecast of the target. Only
+    measured series have forecasts: what people set in advance, which
+    `BaseGenerator.nature` tells, is known as it is unless its `DriverSpec` has a
+    `forecast` of its own.
   - `GroupPrior(horizon=...)` draws a forecast origin per group
     (`Group.origin`, `horizon` in `to_padded()`). Errors of issued forecasts
     are fresh after it and grow with the lead time, and
@@ -57,14 +64,15 @@
     `linked_driver_pool()` and `retail_regression()`.
 - `GeneratorSpec(support=...)` replaces `positive`: the values a generator's
   series can take, as a `Support` (bounds and the step of a grid) or one of
-  `'nonnegative'`, `'fraction'`, `'count'` and `'binary'`. Every channel of a
+  `'nonnegative'`, `'fraction'`, `'count'` and `'binary'`. `CoupledSpec` takes
+  no binary series, which it cannot couple. Every channel of a
   `GroupPrior` group made from that generator keeps them after effects, noise
   and overlays, so counts stay whole numbers and event flags stay 0 or 1.
   Targets on a grid are rounded up or down at random, which keeps their
   expectation; issued forecasts keep the bounds only. `sample_onto()` and
   `CovariateEffects` read the support off each series or take it as `support`.
   Replace `positive=True` with `support='nonnegative'` or a narrower one. This
-  changes draws of the preset pools; recipes are now version 5, and earlier
+  changes draws of the preset pools; recipes are now version 6, and earlier
   ones are rejected by `replay()`.
 - `EventGenerator`, `StepGenerator`, `PriceGenerator` and `ScheduleGenerator`:
   covariates that people set or schedule (promotions, setpoints, prices,

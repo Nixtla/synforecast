@@ -16,13 +16,16 @@ from synforecast import (
     DBA,
     CovariateEffects,
     FitAndSimulate,
+    ForecastSpec,
     GroupPrior,
     Mixup,
     MovingBlockBootstrap,
     RegressionSpec,
     SynAugment,
     augment,
+    constraint_driver_pool,
     generate_series,
+    linked_driver_pool,
 )
 from synforecast.generators import RandomWalkGenerator
 from tests.helpers import to_pandas
@@ -826,6 +829,34 @@ def test_covariate_effects_match_sample_onto():
             np.testing.assert_array_equal(rows[f"exog_{k}"], group.values[channel])
         unused = [c for c in rows if c.startswith("exog_")][k + 1 :]
         assert rows[unused].isna().all().all()
+
+
+@pytest.mark.parametrize(
+    "mechanism",
+    [
+        RegressionSpec(driver_pool=linked_driver_pool()),
+        RegressionSpec(driver_pool=constraint_driver_pool()),
+        RegressionSpec(forecast=ForecastSpec(), target_forecast=ForecastSpec()),
+    ],
+    ids=["linked", "constraints", "forecasts"],
+)
+def test_covariate_effects_take_every_kind_of_covariate(mechanism):
+    mechanism = mechanism.model_copy(update={"p_null": 0.0})
+    level = to_pandas(src).astype({"unique_id": str})
+    level["y"] += 1.0 - level["y"].min()
+    spec = CovariateEffects(seed=2, n_augment=5, horizon=12, mechanism=mechanism)
+    out = to_pandas(spec.apply(level, include_original=False))
+    exog = [c for c in out if c.startswith("exog_")]
+    assert len(out) == 5 * len(level) and exog
+    assert np.isfinite(out["y"]).all() and (out["y"] >= 0).all()
+    assert not np.isinf(out[exog].to_numpy(dtype=float)).any()
+    # The covariates change the series they are added to
+    own = dict(iter(level.groupby("unique_id")["y"]))
+    changed = [
+        not np.allclose(y, own[uid.rsplit("_cov_", 1)[0]])
+        for uid, y in out.groupby(out["unique_id"].astype(str))["y"]
+    ]
+    assert np.mean(changed) > 0.5
 
 
 def test_covariate_effects_null_copies_equal_their_source():

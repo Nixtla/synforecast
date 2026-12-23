@@ -35,9 +35,9 @@
   model. Train with and without them and compare on real tasks with covariates,
   such as those in fev-bench. Do this before adding mechanisms.
 - **Probes for linked covariates** — `probe_suite()` has no case that shows
-  whether a model tells a cause from a proxy, a confounded covariate or a
-  consequence of the target.
-  The comparison above needs one.
+  whether a model tells a cause from an indirect cause, a proxy, a confounded
+  covariate or a consequence of the target. The recipes label them. The
+  comparison above needs one.
 - **Recommended prior** — every new mechanism is off by default, and a
   `GroupPrior` has one mechanism. Add a covariate counterpart of
   `pretraining_pool()` that mixes them, with weights that the comparison above
@@ -77,15 +77,13 @@
 
 ## Performance
 
-- **`GroupPrior` planning** — the default prior takes about 30% more CPU time
-  per group of 1,024 steps than before the covariate mechanisms, and groups of
-  `linked_driver_pool()` a bit under twice the time of the same covariates
-  unlinked. Most of what is left is Python planning and a random generator per
-  covariate. Draw one table of random numbers per group with a row per covariate,
-  which keeps covariates independent of each other's settings but changes every
-  draw, so do it before 0.3.0. Then plan in Rust, which also lets threads help.
-- **`EnergySpec` and group overlays** — energy groups are drawn at a bit over a
-  third of the speed of the default prior, and overlays halve it.
+- **`GroupPrior` planning** — the default prior takes about 0.2 ms of CPU time
+  per group of 1,024 steps, as before the covariate mechanisms, and groups of
+  `linked_driver_pool()` about twice the time of the same covariates unlinked.
+  Most of what is left is Python planning, which threads do not help. Planning
+  in Rust would.
+- **`EnergySpec` and group overlays** — energy groups are drawn at about 40% of
+  the speed of the default prior, and overlays halve it.
 - **Group benchmarks** — `benchmark_groups.py` leaves out energy, linked
   covariates, overlays and `to_padded()`. Cover them, store the results and
   check for regressions.
@@ -114,8 +112,8 @@
 - **Covariate guide** — which mechanism and spec to use when, with a section on
   `ObservationSpec`, which only the API page covers now. Split the one groups
   notebook along the way.
-- **Split `groups.py`** — specs, sampling and mechanisms share one module of over
-  5,000 lines.
+- ~~**Split `groups.py`**~~ — done: `synforecast.groups` is a package, and a
+  mechanism implements one interface (`groups/mechanism.py`).
 - **Generator selection guide** — a decision path to a generator or pool, instead
   of reading all 36 pages.
 

@@ -219,12 +219,18 @@ from synforecast import Anomalies, Calendar, CalendarCycle, Missing, OverlayConf
 from synforecast.generators import RandomWalkGenerator
 
 gen = RandomWalkGenerator(
-    min_length=24 * 28, max_length=24 * 28, freq="h", seed=1,
+    min_length=24 * 28,
+    max_length=24 * 28,
+    freq="h",
+    seed=1,
     overlays=OverlayConfig(
-        calendar=Calendar(cycles=[
-            CalendarCycle(phase="day", harmonics=3),
-            CalendarCycle(phase="week", profile="levels", weight=0.5),
-        ], amplitude=3.0),
+        calendar=Calendar(
+            cycles=[
+                CalendarCycle(phase="day", harmonics=3),
+                CalendarCycle(phase="week", profile="levels", weight=0.5),
+            ],
+            amplitude=3.0,
+        ),
         anomalies=Anomalies(types=["spike"], fraction=0.01, scale="relative"),
         missing=Missing(rate=0.05),
     ),
@@ -1030,7 +1036,7 @@ driver with every default, and `response`, `p_known_future` and `forecast` of th
 | `response=Response(...)` | Edge kinds, lags and distributed lags; opt-in anticipation (`p_lead`, `max_lead`), damped oscillation (`p_oscillation`), rebound (`p_rebound`), a coefficient that a hidden series moves (`p_modulation`) and effects that differ from event to event (`event_effect_std`) |
 | `response=Closure(...)`, `Capacity(...)` | A flag that shuts the target down, a capacity that caps a non-negative target, where demand above it is lost or waits (`p_backlog`); `constraint_driver_pool()` has both |
 | `scale`, `sign` | Units and direction of the effect. `"unit"` and `"relative"` size the effect of flags and prices without calibration-window statistics: one active event, or a 20% price change, has the effect of one standard deviation of a calibrated driver. A driver with a sign takes no part in interactions |
-| `p_known_future`, `forecast` | Whether it is known in the future, and as a forecast (`ForecastSpec`) |
+| `p_known_future`, `forecast` | Whether it is known in the future, and as a forecast (`ForecastSpec`). Events, prices, setpoints and schedules are set in advance and get a forecast only from a `forecast` of their own |
 | `weight` | How often it is drawn from the pool |
 
 Options of the whole group are `target_forecast`, a known-future forecast of the
@@ -1084,7 +1090,15 @@ which then predict it without an effect of their own, or as well
 (`p_confounded`), so that a covariate seems to do more or less than it does. With
 `n_hidden` some of the drivers stay hidden between the source and the covariates.
 With `p_consequence` a covariate follows the target instead, as returns follow
-sales: it moves with the target without an effect on it.
+sales: it moves with the target without an effect on it. Use a `FollowerSpec`
+for a covariate with a `link` of its own, and a `SourceSpec` to set how the
+target responds to the source.
+
+The recipe tells these covariates apart. `informative` ones have an effect of
+their own, and are `confounded` if a hidden cause also reaches the target past
+them. Any covariate that causes another series the target responds to is
+`indirect`. Of those without any effect, a `proxy` shares a hidden cause with the
+target, and a `consequence` is caused by it.
 
 `event_driver_pool()` holds events, setpoints, prices and schedules,
 `linked_driver_pool()` covariates that move together, and `retail_regression()`
@@ -1099,7 +1113,9 @@ the first observed values before the forecast origin, after any constant start.
 
 Sampling is batched for pretraining throughput: one `sample()` call plans its
 groups in Python, draws every channel of every group in one parallel native
-call, and composes every regression target in a second one. Results depend only
+call, and composes every regression target in another. Linked covariates are
+matched to their causes in between, one step of the chain at a time for all
+groups together, and consequences of the target after it. Results depend only
 on `(seed, group_id)`, never on the batch size or `n_jobs`. Use `n_jobs=1`
 inside data-loader worker processes, `recipes=False` to keep only replayable
 provenance, and `to_padded()` for dense training arrays with target and
