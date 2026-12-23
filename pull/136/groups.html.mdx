@@ -433,7 +433,7 @@ p_known_future: float | None = Field(default=None, ge=0.0, le=1.0)
 #### `DriverSpec.response`
 
 ```python
-response: Annotated[Response | Closure | Capacity | None, Field(discriminator='kind')] = None
+response: Response | Closure | Capacity | None = None
 ```
 
 #### `DriverSpec.scale`
