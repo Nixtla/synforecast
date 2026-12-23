@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, Any, ClassVar, Literal, get_args
+from typing import Any, ClassVar, Literal, get_args
 
 import numpy as np
 from pydantic import Field, field_validator, model_validator
@@ -216,9 +216,8 @@ class _Driver(_Spec):
     _optional: ClassVar[frozenset[str]] = frozenset({"response", "scale", "sign"})
 
     series: GeneratorSpec
-    response: Annotated[
-        Response | Closure | Capacity | None, Field(discriminator="kind")
-    ] = None
+    # No discriminator: pydantic 2.0 cannot nest a model with a discriminated field
+    response: Response | Closure | Capacity | None = None
     scale: DriverScale = "window"
     sign: Literal[-1, 1] | None = None
 
