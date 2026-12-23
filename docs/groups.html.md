@@ -37,6 +37,10 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.VARXSpec
 
+::: synforecast.groups.SimulationSpec
+
+::: synforecast.groups.EnergySimulator
+
 ::: synforecast.groups.ForecastSpec
 
 ::: synforecast.groups.GroupOverlaySpec

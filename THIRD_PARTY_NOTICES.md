@@ -57,8 +57,7 @@ docstrings.
 
 ## Covariate mechanisms
 
-The range of covariate mechanisms in `synforecast/groups/` and
-`synforecast/_energy.py` was informed by the
+The range of covariate mechanisms in `synforecast/groups/` was informed by the
 [Simons TSFM recipe](https://github.com/Abel-ai-lab/Simons), distributed under
 Apache-2.0. The mechanisms are implemented on SynForecast's own abstractions
 and do not reproduce its outputs; no Simons source file is included.

@@ -1,134 +1,330 @@
+"""The energy domain: weather, and the load, power and prices that follow.
+
+One site's cloud cover, temperature and wind are latent AR processes on a
+calendar. Load, solar, wind power and price are deterministic responses to
+weather, so the same response evaluated on *forecast* weather gives a
+physically consistent forecast of the target's drivers.
+
+References: clear-sky irradiance after Haurwitz (1945) and its attenuation by
+cloud cover after Kasten and Czeplak (1980).
+"""
+
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
+from dataclasses import dataclass
+from typing import ClassVar, Literal, get_args
 
 import numpy as np
-import pandas as pd
-from pydantic import Field, model_validator
 
-from synforecast._energy import (
-    LoadResponse,
-    PriceResponse,
-    SiteCalendar,
-    SolarResponse,
-    Weather,
-    WindResponse,
-    draw_site,
-)
-from synforecast._energy import unit_ar1 as _unit_ar1
-from synforecast.groups.base import _check_range, _jsonable, _ok, _Stream, _window_stats
-from synforecast.groups.compose import Composed
-from synforecast.groups.forecasts import (
-    ForecastSpec,
-    _draw_forecast,
-    _issue,
-)
-from synforecast.groups.mechanism import Finished, MechanismSpec, Plan
+from synforecast._lib import groups as _rs_groups
+from synforecast.groups.base import _Stream, _unit_ar1
+from synforecast.groups.simulation import Calendar, Response, Simulator, System
 from synforecast.support import FRACTION, NONNEGATIVE, REAL, Support
-
-if TYPE_CHECKING:
-    from synforecast.groups.prior import GroupPrior
 
 EnergyTarget = Literal["load", "solar", "wind", "price"]
 
-# Covariates of each energy target; the first always enters its response
-_ENERGY_COVARIATES: dict[str, tuple[str, ...]] = {
-    "load": ("temperature", "irradiance", "cloud", "wind_speed"),
-    "solar": ("irradiance", "cloud", "temperature"),
-    "wind": ("wind_speed", "temperature"),
-    "price": ("load", "renewables", "wind_speed"),
-}
-# Those that enter it always
-_ENERGY_RELEVANT: dict[str, set[str]] = {
-    "load": {"temperature"},
-    "solar": {"irradiance", "cloud", "temperature"},
-    "wind": {"wind_speed"},
-    "price": {"load", "renewables", "wind_speed"},
-}
-_ENERGY_WEATHER = ("temperature", "irradiance", "cloud", "wind_speed")
-# Values the energy variables can take; solar and wind power are shares of the
-# target's scale
-_ENERGY_SUPPORTS: dict[str, Support] = {
-    "load": NONNEGATIVE,
-    "solar": FRACTION,
-    "wind": FRACTION,
-    "price": REAL,
-    "renewables": NONNEGATIVE,
-    "temperature": REAL,
-    "irradiance": NONNEGATIVE,
-    "cloud": FRACTION,
-    "wind_speed": NONNEGATIVE,
-}
+# Kasten-Czeplak attenuation of clear-sky irradiance by cloud cover
+_CLOUD_LOSS, _CLOUD_POWER = 0.75, 3.4
+_TAU = 2.0 * np.pi
+
+
+def _logistic(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -50.0, 50.0)))
 
 
 @dataclass(frozen=True)
-class _NetLoad:
-    """Load, net of the site's own solar generation."""
+class Weather(System):
+    """Weather of one site: the Gaussian latents and what they imply."""
 
-    load: LoadResponse
-    solar: SolarResponse
-    solar_share: float
-
-    @property
-    def record(self) -> dict[str, Any]:
-        out = {**self.load.record, "embedded_solar_share": self.solar_share}
-        return {**out, "solar": self.solar.record} if self.solar_share else out
-
-    def __call__(self, weather: Weather) -> np.ndarray:
-        load = self.load(weather)
-        if not self.solar_share:
-            return load
-        return load - self.solar_share * self.solar(weather)
-
-
-@dataclass(kw_only=True)
-class _EnergyPlan(Plan):
-    target: EnergyTarget
-    # Variable of every covariate, and whether it is of the unrelated site
-    layout: list[tuple[str, bool]]
-    roles: list[str]
-    # The group's forecast system, if it has one
-    issue: dict[str, Any] | None
-    noise_level: float
-    noise: np.ndarray
-    scale: float
-    utc_offset: int
-    season_shift: int
-    weather: Weather
-    site: dict[str, Any]
-    far_weather: Weather | None
-    far_site: dict[str, Any] | None
-    response: _NetLoad | SolarResponse | WindResponse | PriceResponse
+    states: ClassVar[tuple[str, ...]] = ("cloud_z", "temperature", "wind_z")
+    cloud_z: np.ndarray
+    temperature: np.ndarray
+    wind_z: np.ndarray
+    site: Site
 
     @property
-    def net_load(self) -> bool:
-        """Whether the target is net of solar generation, so can be negative."""
-        return isinstance(self.response, _NetLoad) and self.response.solar_share > 0
+    def cloud(self) -> np.ndarray:
+        """Cloud cover in [0, 1]."""
+        return _logistic(self.site.cloud_gain * self.cloud_z + self.site.cloud_mean)
 
     @property
-    def informative(self) -> set[int]:
-        """The covariates that enter the target's response."""
-        relevant = _ENERGY_RELEVANT[self.target]
-        if self.net_load:
-            relevant = relevant | {"irradiance", "cloud"}
-        return {
-            j
-            for j, (name, unrelated) in enumerate(self.layout)
-            if not unrelated and name in relevant
+    def irradiance(self) -> np.ndarray:
+        """Global horizontal irradiance in W/m^2."""
+        return self.site.clear_sky * (1.0 - _CLOUD_LOSS * self.cloud**_CLOUD_POWER)
+
+    @property
+    def wind_speed(self) -> np.ndarray:
+        """Weibull-distributed wind speed in m/s."""
+        # Normal quantile to Weibull through a logistic approximation of the
+        # normal CDF, which keeps the map monotone and cheap.
+        survival = np.clip(_logistic(-1.702 * self.wind_z), 1e-9, 1.0)
+        return self.site.wind_scale * (-np.log(survival)) ** (
+            1.0 / self.site.wind_shape
+        )
+
+
+@dataclass(frozen=True)
+class Site:
+    """Fixed properties of a site."""
+
+    clear_sky: np.ndarray
+    cloud_gain: float
+    cloud_mean: float
+    wind_scale: float
+    wind_shape: float
+    latitude: float
+
+
+def draw_weather(rng: np.random.Generator, calendar: Calendar) -> Weather:
+    """Weather of a random site."""
+    n = calendar.hour.shape[0]
+    north = rng.random() < 0.75
+    latitude = float(rng.uniform(25.0, 60.0) if north else rng.uniform(-45.0, -10.0))
+    declination = np.deg2rad(23.45) * np.sin(
+        _TAU * (284.0 + calendar.day_of_year) / 365.0
+    )
+    angle = np.deg2rad(15.0 * (calendar.hour - 12.0))
+    lat = np.deg2rad(latitude)
+    elevation = np.clip(
+        np.sin(lat) * np.sin(declination)
+        + np.cos(lat) * np.cos(declination) * np.cos(angle),
+        0.0,
+        None,
+    )
+    safe = np.maximum(elevation, 0.01)
+    clear_sky = np.where(elevation > 0.01, 1098.0 * safe * np.exp(-0.057 / safe), 0.0)
+
+    warmest = 200.0 if north else 20.0
+    season = np.cos(
+        _TAU * (calendar.day_of_year + calendar.hour / 24.0 - warmest) / 365.0
+    )
+    phi = {
+        "cloud": float(rng.uniform(0.85, 0.97)),
+        "temperature": float(rng.uniform(0.95, 0.99)),
+        "wind": float(rng.uniform(0.85, 0.97)),
+    }
+    cloud_z = _unit_ar1(rng.standard_normal(n), calendar.per_step(phi["cloud"]))
+    site = Site(
+        clear_sky=clear_sky,
+        cloud_gain=float(rng.uniform(1.5, 3.0)),
+        cloud_mean=float(rng.normal(0.4, 1.0)),
+        wind_scale=float(rng.uniform(5.0, 10.0)),
+        wind_shape=float(rng.uniform(1.6, 2.6)),
+        latitude=latitude,
+    )
+    mean = float(rng.uniform(-5.0, 25.0))
+    yearly, daily, synoptic = (
+        float(rng.uniform(*r)) for r in ((3.0, 13.0), (2.0, 8.0), (2.0, 6.0))
+    )
+    warmest_hour = float(rng.uniform(13.0, 16.0))
+    cloud = _logistic(site.cloud_gain * cloud_z + site.cloud_mean)
+    # Clouds damp the daily temperature cycle
+    diurnal = np.cos(_TAU * (calendar.hour - warmest_hour) / 24.0) * (1 - 0.45 * cloud)
+    temperature = (
+        mean
+        + yearly * season
+        + daily * diurnal
+        + synoptic
+        * _unit_ar1(rng.standard_normal(n), calendar.per_step(phi["temperature"]))
+    )
+    wind_z = _unit_ar1(rng.standard_normal(n), calendar.per_step(phi["wind"]))
+    record = {
+        "latitude": latitude,
+        "cloud_gain": site.cloud_gain,
+        "cloud_mean": site.cloud_mean,
+        "wind_scale": site.wind_scale,
+        "wind_shape": site.wind_shape,
+        "temperature_mean": mean,
+        "temperature_yearly": yearly,
+        "temperature_daily": daily,
+        "temperature_synoptic": synoptic,
+        "hourly_phi": phi,
+    }
+    return Weather(record, cloud_z, temperature, wind_z, site)
+
+
+def _daily_profile(rng: np.random.Generator, hour: np.ndarray) -> np.ndarray:
+    """A smooth daily profile with a night trough, standardized over a day."""
+    grid = np.arange(96) * 0.25
+    out, ref = np.zeros_like(hour), np.zeros_like(grid)
+    trough = float(rng.uniform(2.0, 5.0))
+    waves = [(1, -float(rng.uniform(0.5, 1.5)), trough)]
+    for k in range(1, int(rng.integers(2, 5)) + 1):
+        waves.append((k, float(rng.normal(0.0, 0.7 / k)), float(rng.uniform(0, 24))))
+    for k, size, phase in waves:
+        out += size * np.cos(_TAU * k * (hour - phase) / 24.0)
+        ref += size * np.cos(_TAU * k * (grid - phase) / 24.0)
+    return (out - ref.mean()) / max(float(ref.std()), 1e-9)
+
+
+class LoadResponse(Response):
+    """Demand: a day-type profile raised by heating and cooling degrees."""
+
+    informative = frozenset({"temperature"})
+    support = NONNEGATIVE
+
+    def __init__(self, rng: np.random.Generator, calendar: Calendar) -> None:
+        workday = _daily_profile(rng, calendar.hour)
+        weekend = 0.5 * workday + 0.5 * _daily_profile(rng, calendar.hour)
+        amplitude = float(rng.uniform(0.1, 0.35))
+        saturday, sunday = float(rng.uniform(0.8, 0.97)), float(rng.uniform(0.7, 0.93))
+        level = np.select(
+            [calendar.weekday == 5, calendar.weekday == 6], [saturday, sunday], 1.0
+        )
+        profile = np.where(calendar.weekday >= 5, weekend, workday)
+        self._base = level * np.maximum(1.0 + amplitude * profile, 0.05)
+        half_life = float(np.exp(rng.uniform(0.0, np.log(24.0))))
+        self._inertia = 0.5 ** (24.0 / calendar.steps_per_day / half_life)
+        heating_below = float(rng.uniform(12.0, 18.0))
+        cooling_above = heating_below + float(rng.uniform(0.0, 6.0))
+        # Every site reacts to heat, cold or both
+        reacts = rng.random()
+        heating = float(rng.uniform(0.01, 0.05)) if reacts < 0.85 else 0.0
+        cooling = float(rng.uniform(0.01, 0.07)) if reacts > 0.15 else 0.0
+        self.record = {
+            "profile_amplitude": amplitude,
+            "saturday": saturday,
+            "sunday": sunday,
+            "thermal_half_life_hours": half_life,
+            "heating_below": heating_below,
+            "cooling_above": cooling_above,
+            "heating_per_degree": heating,
+            "cooling_per_degree": cooling,
         }
 
+    def __call__(self, weather: Weather) -> np.ndarray:
+        """Load relative to its workday mean."""
+        r = self.record
+        smoothed = (1.0 - self._inertia) * weather.temperature
+        smoothed = _rs_groups.ar_columns(
+            smoothed, 1, self._inertia, weather.temperature[:1].copy()
+        )
+        response = r["heating_per_degree"] * np.maximum(
+            r["heating_below"] - smoothed, 0.0
+        ) + r["cooling_per_degree"] * np.maximum(smoothed - r["cooling_above"], 0.0)
+        return self._base * (1.0 + response)
 
-class EnergySimulation(MechanismSpec):
-    """Load, solar, wind power or price driven by simulated weather: the
-    mechanism behind :func:`energy_prior`.
 
-    A regression adds the effects of separate covariates to a base series.
-    Here the target and its covariates are computed from one simulated site
-    instead, which gives them the shapes that physics and markets impose.
+class SolarResponse(Response):
+    """Photovoltaic output as a share of inverter capacity."""
 
-    Per group, one site's cloud cover, temperature and wind are drawn as
-    latent processes on the prior's calendar, and one target responds to them:
+    informative = frozenset({"irradiance", "cloud", "temperature"})
+    support = FRACTION
+
+    def __init__(self, rng: np.random.Generator) -> None:
+        self.record = {
+            "loss_per_degree": float(rng.uniform(0.003, 0.0045)),
+            "heating_by_sun": float(rng.uniform(0.02, 0.035)),
+            "oversizing": float(rng.uniform(1.0, 1.4)),
+        }
+
+    def __call__(self, weather: Weather) -> np.ndarray:
+        r = self.record
+        sun = weather.irradiance
+        cell = weather.temperature + r["heating_by_sun"] * sun
+        power = r["oversizing"] * sun / 1000.0
+        power *= 1.0 - r["loss_per_degree"] * (cell - 25.0)
+        return np.clip(power, 0.0, 1.0)
+
+
+class WindResponse(Response):
+    """Wind output as a share of capacity: a smooth curve with a cut-out."""
+
+    informative = frozenset({"wind_speed"})
+    support = FRACTION
+
+    def __init__(self, rng: np.random.Generator) -> None:
+        self.record = {
+            "cut_in": float(rng.uniform(2.5, 4.0)),
+            "rated": float(rng.uniform(10.0, 14.0)),
+            "cut_out": float(rng.uniform(20.0, 25.0)),
+        }
+
+    def __call__(self, weather: Weather) -> np.ndarray:
+        r = self.record
+        speed = weather.wind_speed
+        ramp = np.clip((speed - r["cut_in"]) / (r["rated"] - r["cut_in"]), 0.0, 1.0)
+        # Smooth step; the farm shuts down gradually around the cut-out speed
+        power = ramp**2 * (3.0 - 2.0 * ramp)
+        return power * _logistic((r["cut_out"] - speed) / 0.5)
+
+
+class NetLoadResponse(Response):
+    """Load net of the site's own solar generation, which can be negative."""
+
+    informative = LoadResponse.informative | {"irradiance", "cloud"}
+    support = REAL
+
+    def __init__(self, load: LoadResponse, solar: SolarResponse, share: float) -> None:
+        self._load, self._solar, self._share = load, solar, share
+        self.record = {
+            **load.record,
+            "embedded_solar_share": share,
+            "solar": solar.record,
+        }
+
+    def __call__(self, weather: Weather) -> np.ndarray:
+        return self._load(weather) - self._share * self._solar(weather)
+
+
+class PriceResponse(Response):
+    """Price: a convex supply curve on load net of wind and solar."""
+
+    informative = frozenset({"load", "renewables", "wind_speed"})
+    support = REAL
+    relative = False
+
+    def __init__(
+        self,
+        rng: np.random.Generator,
+        calendar: Calendar,
+        weather: Weather,
+        burn_in: int,
+    ) -> None:
+        self._load = LoadResponse(rng, calendar)
+        self._solar = SolarResponse(rng)
+        self._wind = WindResponse(rng)
+        self._shares = float(rng.uniform(0.1, 0.6)), float(rng.uniform(0.0, 0.4))
+        residual = self._load(weather) - self.renewables(weather)
+        window = residual[:burn_in]
+        self.record = {
+            "load": self._load.record,
+            "solar": self._solar.record,
+            "wind": self._wind.record,
+            "wind_share": self._shares[0],
+            "solar_share": self._shares[1],
+            "residual_mean": float(window.mean()),
+            "residual_std": max(float(window.std()), 1e-6),
+            "floor": float(rng.uniform(-20.0, 40.0)),
+            "slope": float(rng.uniform(10.0, 40.0)),
+            "convexity": float(rng.uniform(0.2, 0.8)),
+        }
+
+    def read(self, variable: str, system: Weather) -> np.ndarray:
+        if variable == "load":
+            return self._load(system)
+        if variable == "renewables":
+            return self.renewables(system)
+        return super().read(variable, system)
+
+    def renewables(self, weather: Weather) -> np.ndarray:
+        """Wind and solar output, in units of the mean workday load."""
+        wind, solar = self._shares
+        return wind * self._wind(weather) + solar * self._solar(weather)
+
+    def __call__(self, weather: Weather) -> np.ndarray:
+        r = self.record
+        residual = self._load(weather) - self.renewables(weather)
+        z = np.clip((residual - r["residual_mean"]) / r["residual_std"], -5.0, 5.0)
+        return r["floor"] + r["slope"] * np.exp(r["convexity"] * z)
+
+
+class EnergySimulator(Simulator):
+    """The weather of a site, and the load, solar power, wind power or price that
+    follows from it: what :func:`energy_prior` simulates.
+
+    One site's cloud cover, temperature and wind are drawn as latent processes on
+    the calendar, and one target responds to them:
 
     - ``"load"``: a workday/weekend demand profile raised by heating and
       cooling degrees with thermal inertia, sometimes net of embedded solar;
@@ -136,244 +332,58 @@ class EnergySimulation(MechanismSpec):
     - ``"wind"``: a power curve with cut-in, rated and cut-out speeds;
     - ``"price"``: a convex supply curve on load net of wind and solar.
 
-    A covariate known in the future is a *forecast*; one that is not
-    (probability ``1 - p_known_future``) is the past-only measurement. One
-    forecast system (:class:`ForecastSpec`) covers the group: errors enter the
-    latent weather, and derived covariates (irradiance, wind speed, the load and
-    renewables forecasts of a price group) follow from the forecast weather, so
-    they are consistent with each other. With a ``horizon`` on the prior, errors after
-    the origin are fresh and grow with the lead time. Distractors are weather
-    of an unrelated site.
-
-    Hours and weekdays follow the prior's timestamps, read as UTC and moved to
-    the site's own whole-hour offset. The position in the year is drawn per
-    group, since every group starts at the prior's ``start_datetime``. The
-    prior needs a fixed sub-daily frequency that divides a day.
+    The covariates are the weather, and the load and renewable generation for a
+    price. Needs a fixed sub-daily frequency that divides a day.
 
     Args:
         targets (list[str]): Target kinds, equally likely (default: all).
-        n_covariates (tuple[int, int]): Inclusive range of the covariates of
-            the target's own site, capped at the kinds a target has (load
-            four, solar and price three, wind two); the first one always
-            enters the target's response (default: (1, 3)).
-        n_distractors (tuple[int, int]): Inclusive range of the covariates of
-            an unrelated site (default: (0, 1)).
-        p_known_future (float): Probability that a covariate is known in the
-            future (default: 0.9).
-        forecast (ForecastSpec | None): The group's forecast system. Its ``p``
-            is per group; without forecasts, known-future covariates are the
-            realized weather (default: ``ForecastSpec(error=(0.05, 0.6))``).
-        noise (tuple[float, float]): Range of the target noise relative to its
-            level (load, solar, wind) or std (price) (default: (0.005, 0.05)).
-        log10_scale (tuple[float, float]): Range of the log10 unit of load,
-            solar and wind targets (default: (0, 4)).
     """
 
-    _draws_series: ClassVar[bool] = False
+    covariates: ClassVar[dict[str, tuple[str, ...]]] = {
+        "load": ("temperature", "irradiance", "cloud", "wind_speed"),
+        "solar": ("irradiance", "cloud", "temperature"),
+        "wind": ("wind_speed", "temperature"),
+        "price": ("load", "renewables", "wind_speed"),
+    }
+    surroundings: ClassVar[tuple[str, ...]] = (
+        "temperature",
+        "irradiance",
+        "cloud",
+        "wind_speed",
+    )
+    supports: ClassVar[dict[str, Support]] = {
+        "load": NONNEGATIVE,
+        "renewables": NONNEGATIVE,
+        "temperature": REAL,
+        "irradiance": NONNEGATIVE,
+        "cloud": FRACTION,
+        "wind_speed": NONNEGATIVE,
+    }
 
     kind: Literal["energy"] = "energy"
     targets: tuple[EnergyTarget, ...] = get_args(EnergyTarget)
-    n_covariates: tuple[int, int] = (1, 3)
-    n_distractors: tuple[int, int] = (0, 1)
-    p_known_future: float = Field(default=0.9, ge=0.0, le=1.0)
-    forecast: ForecastSpec | None = ForecastSpec(error=(0.05, 0.6))
-    noise: tuple[float, float] = (0.005, 0.05)
-    log10_scale: tuple[float, float] = (0.0, 4.0)
 
-    @model_validator(mode="after")
-    def _check(self) -> EnergySimulation:
-        if not self.targets:
-            raise ValueError("targets must not be empty")
-        if not 1 <= self.n_covariates[0] <= self.n_covariates[1]:
-            raise ValueError("n_covariates must satisfy 1 <= low <= high")
-        if not 0 <= self.n_distractors[0] <= self.n_distractors[1]:
-            raise ValueError("n_distractors must satisfy 0 <= low <= high")
-        _check_range("noise", self.noise, 0.0, 1.0)
-        _check_range("log10_scale", self.log10_scale, -6.0, 7.0)
-        return self
+    def draw_system(self, paths: np.random.Generator, calendar: Calendar) -> Weather:
+        return draw_weather(paths, calendar)
 
-    def _check_prior(self, prior: GroupPrior) -> None:
-        from synforecast.presets import _steps_per_day
-
-        if _steps_per_day(prior.freq) is None:
-            raise ValueError(
-                "energy groups need a fixed sub-daily freq that divides a day "
-                f"('h', '30min', '15min', ...), got {prior.freq!r}"
-            )
-
-    def _plan(
-        self, prior: GroupPrior, key: list[int], given: Any = None
-    ) -> _EnergyPlan:
-        from synforecast.presets import _steps_per_day
-
-        rng = _Stream(*key)
-        frame = prior._frame(key, rng)
-        b, total = prior.burn_in, frame["total"]
-        target = self.targets[rng.integers(len(self.targets))]
-        kinds = _ENERGY_COVARIATES[target]
-        lo, hi = self.n_covariates
-        n_cov = min(rng.integers(lo, hi + 1), len(kinds))
-        chosen = [kinds[0], *(kinds[1 + i] for i in rng.permutation(len(kinds) - 1))]
-        lo, hi = self.n_distractors
-        n_far = rng.integers(lo, hi + 1)
-        far = [
-            _ENERGY_WEATHER[rng.integers(len(_ENERGY_WEATHER))] for _ in range(n_far)
-        ]
-        layout = [(kind, False) for kind in chosen[:n_cov]] + [(k, True) for k in far]
-        roles = [
-            "future" if rng.random() < self.p_known_future else "past" for _ in layout
-        ]
-        issue = _draw_forecast(self.forecast, _Stream(rng.seed()))
-        noise_level = rng.uniform(*self.noise)
-        scale = float(10.0 ** rng.uniform(*self.log10_scale))
-        utc_offset, season_shift = rng.integers(-11, 13), rng.integers(365)
-        order = rng.permutation(1 + len(layout))
-
-        # The weather and the response draw whole paths
-        paths = np.random.default_rng(rng.seed())
-        steps_per_day = _steps_per_day(prior.freq)
-        assert steps_per_day is not None
-        start = pd.Timestamp(prior._timestamps(1)[0])
-        calendar = SiteCalendar.build(
-            start.hour + start.minute / 60.0 + start.second / 3600.0 + utc_offset,
-            start.day_of_week,
-            start.day_of_year + season_shift,
-            steps_per_day,
-            -b,
-            total,
-        )
-        weather, site = draw_site(paths, calendar)
-        response: _NetLoad | SolarResponse | WindResponse | PriceResponse
-        if target == "load":
-            load, solar = LoadResponse(paths, calendar), SolarResponse(paths)
-            net = rng.random() < 0.3
-            response = _NetLoad(load, solar, rng.uniform(0.05, 0.4) if net else 0.0)
-        elif target == "solar":
-            response = SolarResponse(paths)
-        elif target == "wind":
-            response = WindResponse(paths)
-        else:
-            response = PriceResponse(paths, calendar, weather, b)
-        phi = calendar.per_step(rng.uniform(0.3, 0.9))
-        noise = noise_level * _unit_ar1(paths.standard_normal(total), phi)
-        far_weather, far_site = draw_site(paths, calendar) if far else (None, None)
-        return _EnergyPlan(
-            **frame,
-            order=order,
-            target=target,
-            layout=layout,
-            roles=roles,
-            issue=issue,
-            noise_level=noise_level,
-            noise=noise,
-            scale=1.0 if target == "price" else scale,
-            utc_offset=utc_offset,
-            season_shift=season_shift,
-            weather=weather,
-            site=site,
-            far_weather=far_weather,
-            far_site=far_site,
-            response=response,
-        )
-
-    def _finish(
+    def draw_response(
         self,
-        prior: GroupPrior,
-        plan: _EnergyPlan,
-        series: list[np.ndarray],
-        comp: Composed | None,
-        recipes: bool,
-        components: bool,
-    ) -> Finished | str:
-        b, response = prior.burn_in, plan.response
-
-        def issued(truth: Weather | None, stream: int) -> Weather | None:
-            """The group's forecast system applied to a site's latent weather."""
-            if plan.issue is None or truth is None:
-                return truth
-            fields = {}
-            for k, name in enumerate(("cloud_z", "temperature", "wind_z")):
-                x = getattr(truth, name)
-                emitted = _issue(x, b, plan, b, plan.issue, stream + k)
-                fields[name] = np.concatenate([x[:b], emitted])
-            return replace(truth, **fields)
-
-        # By role: what is known in the future is the forecast weather
-        site = {"past": plan.weather, "future": issued(plan.weather, 0)}
-        far = {"past": plan.far_weather, "future": issued(plan.far_weather, 3)}
-        signal = response(plan.weather)
-        if plan.target == "price":
-            y = signal + plan.noise * _window_stats(signal, b)[1]
-        else:
-            y = signal * (1.0 + plan.noise) * plan.scale
-        latent = [y]
-        for (name, unrelated), role in zip(plan.layout, plan.roles, strict=True):
-            source = (far if unrelated else site)[role]
-            assert source is not None
-            if isinstance(response, PriceResponse) and name in ("load", "renewables"):
-                latent.append(getattr(response, name)(source))
-            else:
-                latent.append(getattr(source, name))
-        values = np.stack(latent)
-        if not _ok(values[:, b:]):
-            return "energy channels not finite or too large"
-        channels, out_roles, position = prior._emit(
-            values, ["target", *plan.roles], plan.order, plan.length
-        )
-        if not recipes:
-            return Finished(channels, out_roles, {})
-        informative = plan.informative
-        entries: list[dict[str, Any]] = [
-            {
-                "channel": position[0],
-                "role": "target",
-                "kind": "target",
-                "variable": plan.target,
-            }
-        ]
-        for j, ((name, unrelated), role) in enumerate(
-            zip(plan.layout, plan.roles, strict=True)
-        ):
-            forecast = role == "future" and plan.issue is not None
-            entries.append(
-                {
-                    "channel": position[1 + j],
-                    "role": role,
-                    "kind": "covariate",
-                    "variable": name,
-                    "informative": j in informative,
-                    "site": "unrelated" if unrelated else "target",
-                    "observed_as": "forecast" if forecast else "measurement",
-                }
-            )
-        process = {
-            "site": plan.site,
-            "response": response.record,
-            "noise": plan.noise_level,
-            "scale": plan.scale,
-            "utc_offset": plan.utc_offset,
-            "season_shift": plan.season_shift,
-            "issued": plan.issue,
-        }
-        if plan.far_site is not None:
-            process["unrelated_site"] = plan.far_site
-        recipe = {
-            "length": plan.length,
-            "burn_in": b,
-            "null": False,
-            "channels": entries,
-            "process": _jsonable(process),
-            "fallback": None,
-        }
-        return Finished(channels, out_roles, recipe)
-
-    def _supports(self, plan: _EnergyPlan) -> list[Support]:
-        # Load net of the site's own solar generation can be negative
-        target = _ENERGY_SUPPORTS[plan.target].scaled(plan.scale)
-        return [
-            REAL if plan.net_load else target,
-            *(_ENERGY_SUPPORTS[name] for name, _ in plan.layout),
-        ]
-
-    def _informative(self, plan: _EnergyPlan) -> set[int]:
-        return plan.informative
+        target: str,
+        system: Weather,
+        calendar: Calendar,
+        burn_in: int,
+        rng: _Stream,
+        paths: np.random.Generator,
+    ) -> Response:
+        if target == "solar":
+            return SolarResponse(paths)
+        if target == "wind":
+            return WindResponse(paths)
+        if target == "price":
+            return PriceResponse(paths, calendar, system, burn_in)
+        load, solar = LoadResponse(paths, calendar), SolarResponse(paths)
+        if rng.random() < 0.3:
+            return NetLoadResponse(load, solar, rng.uniform(0.05, 0.4))
+        # Recipes tell a plain load from a net one
+        load.record["embedded_solar_share"] = 0.0
+        return load

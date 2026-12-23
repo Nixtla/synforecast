@@ -1024,6 +1024,7 @@ probability.
 | `FixedRegressionSpec` | An explicit regression on raw driver values; `probe_suite()` builds covariate-extraction probes from it |
 | `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); non-negative generators are coupled in log space and keep their own zeros; all channels targets, one target plus covariates, or lead-lag roots as covariates (`targets='followers'`) |
 | `VARXSpec` | A stable VAR panel of targets driven by shared, future-known and past-only AR(1) regressors with known effects; dense, sparse or cluster lag structures; `VARXTruth` gives the oracle forecast |
+| `SimulationSpec` | A target and covariates read off one simulated system, so that they, and the forecasts of the covariates, agree with each other; distractors come from an unrelated system. The `simulator` supplies the domain: `EnergySimulator` has the weather of a site and the load, solar power, wind power or price that follows from it |
 
 The pool of a `RegressionSpec` holds one `DriverSpec` per covariate: its series,
 the target's response to it, and how it is observed. A bare `GeneratorSpec` is a
@@ -1102,7 +1103,7 @@ target, and a `consequence` is caused by it.
 `event_driver_pool()` holds events, setpoints, prices and schedules,
 and `linked_driver_pool()` covariates that move together. `GroupPrior(horizon=)`
 draws a forecast origin per group; errors of forecasts grow after it.
-`FixedRegressionSpec`, `CoupledSpec` and `energy_prior()` take a `forecast` too;
+`FixedRegressionSpec`, `CoupledSpec` and `SimulationSpec` take a `forecast` too;
 `VARXSpec` does not, because its oracle needs the realized regressors.
 `GroupPrior.sample_onto(series, seed)` puts sampled covariate effects on given
 series, and `CovariateEffects` does so for a DataFrame; non-negative series and
@@ -1117,7 +1118,7 @@ arguments replace its fields, as in `retail_prior(horizon=(14, 14))`.
 | Preset | Groups |
 |--------|--------|
 | `retail_prior(period=7)` | Daily sales, mostly counts, that respond to prices, promotions, recurring events and closures |
-| `energy_prior(freq="h", targets=...)` | Electricity load, solar power, wind power or prices that follow from the simulated weather of one site. The covariates, and their forecasts, agree with each other. It has a mechanism of its own, because adding effects to a base series cannot give nights without sun, power curves or price spikes |
+| `energy_prior(freq="h", targets=...)` | Electricity load, solar power, wind power or prices that follow from the simulated weather of one site. The covariates, and their forecasts, agree with each other. The mechanism is `SimulationSpec(simulator=EnergySimulator())`, because adding effects to a base series cannot give nights without sun, power curves or price spikes |
 
 Sampling is batched for pretraining throughput: one `sample()` call plans its
 groups in Python, draws every channel of every group in one parallel native

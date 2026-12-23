@@ -2,8 +2,8 @@
 
 A mechanism is a method, and responses, links and forecasts are properties of
 covariates. A domain is neither: it is a choice of both, and of the frequency,
-lengths and horizon that go with them. A domain that no general method describes
-well can bring its own mechanism, as the energy simulation does.
+lengths and horizon that go with them. A domain with shapes that no regression
+has brings a simulator for :class:`SimulationSpec`.
 """
 
 from __future__ import annotations
@@ -18,12 +18,13 @@ from synforecast.groups.drivers import (
     LinkedDrivers,
     Response,
 )
-from synforecast.groups.energy import EnergySimulation, EnergyTarget
+from synforecast.groups.energy import EnergySimulator, EnergyTarget
 from synforecast.groups.forecasts import ForecastSpec
 from synforecast.groups.pools import constraint_driver_pool
 from synforecast.groups.prior import GroupPrior
 from synforecast.groups.regression import RegressionSpec
 from synforecast.groups.series import GeneratorSpec
+from synforecast.groups.simulation import SimulationSpec
 from synforecast.support import BINARY, COUNT, FRACTION, NONNEGATIVE, Support
 
 # Prices in cents
@@ -125,7 +126,8 @@ def energy_prior(
     that wind and solar leave. The covariates are the weather, or the load and
     renewable generation for a price. Known in the future they are forecasts of
     one forecast system, so that they agree with each other; otherwise they are
-    measurements. See :class:`~synforecast.groups.energy.EnergySimulation`.
+    measurements. The mechanism is a :class:`SimulationSpec` of an
+    :class:`EnergySimulator`.
 
     Groups are two to six weeks long, with a horizon of one or two days and a
     burn-in of a week (two weeks at '12h').
@@ -146,17 +148,11 @@ def energy_prior(
         >>> batch[0].roles.count("target")
         1
     """
-    from synforecast.presets import _steps_per_day
-
-    day = _steps_per_day(freq)
-    if day is None:
-        raise ValueError(
-            "energy_prior needs a fixed sub-daily freq that divides a day "
-            f"('h', '30min', '15min', ...), got {freq!r}"
-        )
+    simulator = EnergySimulator(targets=tuple(targets))
+    day = simulator.steps_per_day(freq)
     fields: dict[str, Any] = {
-        "mechanism": EnergySimulation(
-            targets=tuple(targets), p_known_future=p_known_future, forecast=forecast
+        "mechanism": SimulationSpec(
+            simulator=simulator, p_known_future=p_known_future, forecast=forecast
         ),
         "length": (14 * day, 42 * day),
         "horizon": (day, 2 * day),

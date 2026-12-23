@@ -19,9 +19,6 @@ from synforecast.groups.base import (
 )
 from synforecast.groups.containers import Group, GroupBatch, ObservationSpec
 from synforecast.groups.coupled import CoupledSpec
-from synforecast.groups.energy import (
-    EnergySimulation,
-)
 from synforecast.groups.fixed import FixedRegressionSpec
 from synforecast.groups.given import _given_base, _GivenBase, _rescale_truth
 from synforecast.groups.mechanism import Plan
@@ -38,11 +35,12 @@ from synforecast.groups.series import (
     _resolve,
     _Source,
 )
+from synforecast.groups.simulation import SimulationSpec
 from synforecast.groups.varx import VARXSpec
 from synforecast.support import Support, SupportName
 
 Mechanism = (
-    RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec | EnergySimulation
+    RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec | SimulationSpec
 )
 
 
@@ -105,9 +103,9 @@ class GroupPrior(_Spec):
     replayed individually with :meth:`replay`.
 
     Args:
-        mechanism (RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec):
-            How the channels are generated and related. :func:`energy_prior`
-            uses a simulation of its own (default: ``RegressionSpec()``).
+        mechanism (RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec
+            | SimulationSpec): How the channels are generated and related
+            (default: ``RegressionSpec()``).
         length (tuple[int, int]): Inclusive range of emitted lengths
             (default: (256, 1024)).
         freq (str | int): Pandas offset alias or positive integer time step
@@ -172,8 +170,8 @@ class GroupPrior(_Spec):
         ):
             raise ValueError(
                 "apply_to='drivers' needs drawn latent series (regression, fixed "
-                "or coupled); VARX regressors are internal shocks and energy "
-                "groups draw weather"
+                "or coupled); VARX regressors are internal shocks and a "
+                "simulation draws its own system"
             )
         if self.horizon is not None and not (
             1 <= self.horizon[0] <= self.horizon[1] < lo

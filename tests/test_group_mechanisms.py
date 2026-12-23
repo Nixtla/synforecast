@@ -3,6 +3,8 @@ shapes, rules, issued forecasts, forecast origins, followers, domain presets
 and composition onto given series."""
 
 import json
+from dataclasses import dataclass
+from typing import ClassVar, Literal
 
 import numpy as np
 import pytest
@@ -13,6 +15,7 @@ from synforecast import (
     Closure,
     CoupledSpec,
     DriverSpec,
+    EnergySimulator,
     FixedRegressionSpec,
     FollowerSpec,
     ForecastSpec,
@@ -25,6 +28,7 @@ from synforecast import (
     ObservationSpec,
     RegressionSpec,
     Response,
+    SimulationSpec,
     SourceSpec,
     Support,
     Term,
@@ -45,7 +49,8 @@ from synforecast.generators import (
     StepGenerator,
 )
 from synforecast.groups import forecasts, regression
-from synforecast.groups.energy import EnergySimulation
+from synforecast.groups.simulation import Response as SystemResponse
+from synforecast.groups.simulation import Simulator, System
 
 WHITE = GeneratorSpec(
     generator=SARIMAGenerator,
@@ -164,6 +169,10 @@ def _xy(group):
     )
 
 
+def _simulation(targets=("load", "solar", "wind", "price"), **kw) -> SimulationSpec:
+    return SimulationSpec(simulator=EnergySimulator(targets=targets), **kw)
+
+
 PRIORS = {
     "everything": GroupPrior(
         mechanism=_regression(**EVERYTHING),
@@ -175,7 +184,7 @@ PRIORS = {
         mechanism=CoupledSpec(targets="followers"), length=(100, 200), horizon=(8, 8)
     ),
     "energy": GroupPrior(
-        mechanism=EnergySimulation(n_distractors=(0, 2)),
+        mechanism=_simulation(n_distractors=(0, 2)),
         length=(100, 200),
         horizon=(24, 48),
     ),
@@ -1922,7 +1931,7 @@ def test_lasting_retail_prices_always_lower_sales() -> None:
 
 @pytest.mark.parametrize(
     "mechanism",
-    [RegressionSpec(), CoupledSpec(), EnergySimulation()],
+    [RegressionSpec(), CoupledSpec(), _simulation()],
     ids=lambda m: m.kind,
 )
 def test_every_mechanism_gets_an_origin(mechanism) -> None:
@@ -2360,7 +2369,7 @@ def test_energy_targets_can_be_chosen(target) -> None:
 
 def _energy(target, **kw) -> GroupPrior:
     return GroupPrior(
-        mechanism=EnergySimulation(targets=(target,), n_distractors=(0, 0), **kw),
+        mechanism=_simulation((target,), n_distractors=(0, 0), **kw),
         length=(480, 480),
         horizon=(48, 48),
     )
@@ -2464,16 +2473,107 @@ def test_energy_follows_the_calendar_and_the_frequency() -> None:
     peak = np.average(np.arange(24), weights=np.roll(sun, offset))
     assert 10 < peak < 14
     for freq in ("30min", "15min"):
-        GroupPrior(mechanism=EnergySimulation(), freq=freq, length=(96, 96)).sample(
-            3, 0
-        )
+        GroupPrior(mechanism=_simulation(), freq=freq, length=(96, 96)).sample(3, 0)
     for freq in ("D", "7min", 1):
         with pytest.raises(ValidationError, match="sub-daily"):
-            GroupPrior(mechanism=EnergySimulation(), freq=freq)
+            GroupPrior(mechanism=_simulation(), freq=freq)
     with pytest.raises(ValidationError, match="apply_to"):
         GroupPrior(
-            mechanism=EnergySimulation(), overlays=GroupOverlaySpec(apply_to="drivers")
+            mechanism=_simulation(), overlays=GroupOverlaySpec(apply_to="drivers")
         )
+
+
+# -- simulators -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Tank(System):
+    states: ClassVar[tuple[str, ...]] = ("inflow",)
+    inflow: np.ndarray
+
+    @property
+    def doubled(self) -> np.ndarray:
+        return 2.0 * self.inflow
+
+
+class _Level(SystemResponse):
+    informative = frozenset({"inflow"})
+    support = Support()
+    relative = False
+    record: ClassVar[dict] = {"gain": 3.0}
+
+    def __call__(self, system) -> np.ndarray:
+        return 3.0 * system.inflow
+
+
+class _TankSimulator(Simulator):
+    kind: Literal["tank"] = "tank"
+    targets: tuple[str, ...] = ("level",)
+    covariates: ClassVar[dict] = {"level": ("inflow", "doubled")}
+    surroundings: ClassVar[tuple] = ("inflow",)
+    supports: ClassVar[dict] = {"inflow": Support(), "doubled": Support()}
+
+    def draw_system(self, paths, calendar) -> _Tank:
+        return _Tank({}, paths.standard_normal(len(calendar.hour)))
+
+    def draw_response(self, *_) -> _Level:
+        return _Level()
+
+
+class _OffshoreSimulator(EnergySimulator):
+    kind: Literal["offshore"] = "offshore"
+
+
+def test_a_domain_only_supplies_a_simulator() -> None:
+    spec = SimulationSpec(
+        simulator=_TankSimulator(),
+        n_covariates=(2, 2),
+        n_distractors=(1, 1),
+        noise=(0.0, 0.0),
+        p_known_future=1.0,
+    )
+    prior = GroupPrior(mechanism=spec, length=(100, 100), horizon=(24, 24))
+    for group in prior.sample(10, seed=0):
+        target, inflow, doubled, far = sorted(
+            group.recipe["channels"],
+            key=lambda e: (
+                e["role"] != "target",
+                e.get("system") == "unrelated",
+                e["variable"] == "doubled",
+            ),
+        )
+        x = {
+            k: group.values[e["channel"]]
+            for k, e in enumerate((target, inflow, doubled, far))
+        }
+        # One forecast system: what is derived from a state follows its forecast
+        np.testing.assert_allclose(x[2], 2.0 * x[1])
+        assert not np.allclose(x[0], 3.0 * x[1])
+        assert [e["informative"] for e in (inflow, doubled, far)] == [
+            True,
+            False,
+            False,
+        ]
+        again = prior.replay(group.recipe)
+        np.testing.assert_array_equal(again.values, group.values)
+
+
+@pytest.mark.parametrize(
+    "simulator",
+    [_TankSimulator(), EnergySimulator(targets=["wind"]), _OffshoreSimulator()],
+)
+def test_a_simulation_survives_json(simulator) -> None:
+    prior = GroupPrior(mechanism=SimulationSpec(simulator=simulator))
+    again = GroupPrior.model_validate_json(prior.model_dump_json())
+    assert again == prior and type(again.mechanism.simulator) is type(simulator)
+    assert again.fingerprint == prior.fingerprint
+
+
+def test_simulators_are_validated() -> None:
+    with pytest.raises(ValidationError, match="unknown simulator 'gas'"):
+        SimulationSpec(simulator={"kind": "gas"})
+    with pytest.raises(ValidationError, match="targets must not be empty"):
+        EnergySimulator(targets=[])
 
 
 # -- overlays with leads and hidden series --------------------------------------------
@@ -2504,7 +2604,7 @@ def _supports(recipe) -> dict[int, Support]:
             e["channel"]: support.continuous if "issued" in e else support
             for e in channels
         }
-    if recipe["mechanism"] == "energy":
+    if recipe["mechanism"] == "simulation":
         process = recipe["process"]
         known = {"cloud": Support(low=0, high=1)}
         known |= {name: Support() for name in ("temperature", "price")}
@@ -2539,7 +2639,7 @@ def _supports(recipe) -> dict[int, Support]:
             p_count=0.2,
         ),
         CoupledSpec(base_pool=[COUNTS, WHITE]),
-        EnergySimulation(noise=(1.0, 1.0)),
+        _simulation(noise=(1.0, 1.0)),
         FixedRegressionSpec(
             drivers=(COUNTS,),
             terms=(Term(kind="linear", driver=0, coef=-1.0),),
@@ -2569,7 +2669,7 @@ def _supports(recipe) -> dict[int, Support]:
 def test_channels_keep_their_support(mechanism, overlays) -> None:
     """No effect, noise, forecast error or overlay takes a channel out of its
     support, and channels without one are left alone."""
-    if overlays == "drivers" and mechanism.kind == "energy":
+    if overlays == "drivers" and mechanism.kind == "simulation":
         pytest.skip("energy groups have no drawn series to overlay")
     spec = overlays and GroupOverlaySpec(
         shared_rate=1.0, local_rate=0.5, apply_to=overlays

@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 import numpy as np
 from pydantic import ConfigDict, Field, model_validator
 
-from synforecast._energy import unit_ar1 as _unit_ar1
 from synforecast._lib import groups as _rs_groups
 from synforecast._numeric import (
     VAR_STABILITY,
@@ -14,7 +13,7 @@ from synforecast._numeric import (
     stabilize,
     validate_covariance,
 )
-from synforecast.groups.base import RECIPE_VERSION, _jsonable, _ok
+from synforecast.groups.base import RECIPE_VERSION, _jsonable, _ok, _unit_ar1
 from synforecast.groups.containers import Group
 from synforecast.groups.mechanism import Finished, MechanismSpec, Plan
 from synforecast.groups.series import GeneratorSpec

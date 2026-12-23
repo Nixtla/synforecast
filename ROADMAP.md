@@ -44,6 +44,30 @@
   supports. The default pool draws its covariates independently.
 - **Fidelity to real covariates** — compare how covariates relate to the target
   and to each other in sampled groups and in real panels.
+- **More domains** — a domain is a preset that returns a `GroupPrior`:
+  `retail_prior()` is a regression and `energy_prior()` a simulation. Add a
+  simulator, as `EnergySimulator` is, only where a regression cannot give the
+  shapes. Candidates, in this order, each once the comparison above shows that
+  the existing presets help:
+  1. *Health and epidemics* (simulator) — infections lead to hospital
+     admissions, then to intensive care, each with a delay; vaccinations and
+     measures change the spread. Mostly past-only covariates, which the other
+     two domains have few of. fev-bench: `uk_covid_nation`.
+  2. *Air quality* (simulator) — pollutants from traffic and heating build up
+     in calm, cold weather. The simulated weather of the energy domain can be
+     reused. fev-bench: `uci_air_quality`.
+  3. *Traffic and mobility* (simulator) — flow and speed collapse once demand
+     passes capacity; weather, holidays and events move the demand. Real panels
+     are common, but few have covariates.
+  4. *IT operations* (simulator) — requests drive processor use, and latency
+     rises steeply near saturation; deployments and incidents shift the level.
+  5. *Travel and hospitality* (preset) — bookings made so far lead arrivals, with
+     holidays, events and prices.
+
+  Within retail, add availability: sales stop when stock runs out, and the
+  number of customers is known only up to the origin. fev-bench: `rohlik`,
+  `rossmann`. Macroeconomic panels need cointegration (below) rather than a
+  domain.
 - **Categorical covariates** — only flags and numbers are generated.
 - **Real series as covariates** — `sample_onto()` puts effects on real targets;
   also draw the covariates from given series.

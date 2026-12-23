@@ -12,11 +12,13 @@ mechanism decides how the channels relate:
   mixing and lead-lag;
 - :class:`VARXSpec`: a linear VAR panel of targets driven by regressors, with
   an oracle forecast (:class:`VARXTruth`);
+- :class:`SimulationSpec`: a target and covariates read off one simulated system,
+  which a simulator such as :class:`EnergySimulator` supplies.
 
 A mechanism is a method: how channels are generated. How one covariate behaves
 is a property of its driver: its response, links and forecasts. A domain is a
-choice of both, so it is a preset that returns a prior: :func:`retail_prior`, and
-:func:`energy_prior`, which brings a simulation of its own.
+choice of both, so it is a preset that returns a prior: :func:`retail_prior` is a
+regression and :func:`energy_prior` a simulation.
 
 A prior with a ``horizon`` gives every group a forecast origin, which
 covariates that are themselves forecasts and future cuts are relative to.
@@ -37,8 +39,9 @@ The modules, from the specs up:
 - ``drivers``: covariates, their responses and links; ``pools``: presets;
 - ``mechanism``: the interface of a mechanism, which turns a random stream into
   a plan and a drawn plan into channels and a recipe; ``regression``,
-  ``fixed``, ``coupled``, ``varx`` and ``energy`` implement it, with ``links``
-  and ``compose`` for the first two;
+  ``fixed``, ``coupled``, ``varx`` and ``simulation`` implement it, with
+  ``links`` and ``compose`` for the first two;
+- ``energy``: the simulator of a domain;
 - ``sampling``: batched draws of many plans; ``overlays``: patterns on top;
 - ``containers``: the groups that come out; ``prior``: the public entry
   point; ``presets``: priors for a domain.
@@ -70,6 +73,7 @@ from synforecast.groups.drivers import (
     Response,
     SourceSpec,
 )
+from synforecast.groups.energy import EnergySimulator
 from synforecast.groups.fixed import FixedRegressionSpec
 from synforecast.groups.forecasts import ForecastSpec
 from synforecast.groups.overlays import GroupOverlaySpec
@@ -87,6 +91,7 @@ from synforecast.groups.series import (
     default_driver_pool,
     default_target_pool,
 )
+from synforecast.groups.simulation import SimulationSpec
 from synforecast.groups.terms import Term
 from synforecast.groups.varx import VARXSpec, VARXTruth
 
@@ -95,6 +100,7 @@ __all__ = [
     "Closure",
     "CoupledSpec",
     "DriverSpec",
+    "EnergySimulator",
     "FixedRegressionSpec",
     "FollowerSpec",
     "ForecastSpec",
@@ -109,6 +115,7 @@ __all__ = [
     "RECIPE_VERSION",
     "RegressionSpec",
     "Response",
+    "SimulationSpec",
     "SourceSpec",
     "Term",
     "VARXSpec",

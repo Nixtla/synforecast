@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, model_serializer
 
+from synforecast._lib import groups as _rs_groups
 from synforecast._numeric import MAX_ABS, MIN_STD
 
 RECIPE_VERSION = 6
@@ -87,6 +88,19 @@ def _calibrated(
 
 def _ok(values: np.ndarray) -> bool:
     return bool(np.isfinite(values).all() and np.abs(values).max(initial=0.0) < MAX_ABS)
+
+
+def _unit_ar1(shocks: np.ndarray, phi: float) -> np.ndarray:
+    """Unit-variance AR(1) along axis 0 of ``shocks``, started from its
+    stationary law."""
+    if shocks.size == 0:
+        return shocks
+    shape = shocks.shape
+    m = int(np.prod(shape[1:]))
+    x = np.sqrt(1.0 - phi**2) * shocks.reshape(shape[0], m)
+    x[0] = shocks.reshape(shape[0], m)[0]
+    out = _rs_groups.ar_columns(x.ravel(), m, float(phi), np.zeros(m))
+    return out.reshape(shape)
 
 
 class _Stream:
