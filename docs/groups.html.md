@@ -14,6 +14,14 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.RegressionSpec
 
+::: synforecast.groups.DriverSpec
+
+::: synforecast.groups.Response
+
+::: synforecast.groups.Closure
+
+::: synforecast.groups.Capacity
+
 ::: synforecast.groups.FixedRegressionSpec
 
 ::: synforecast.groups.CoupledSpec
@@ -21,6 +29,8 @@ description: Grouped targets and covariates with known structure: regression pri
 ::: synforecast.groups.VARXSpec
 
 ::: synforecast.groups.EnergySpec
+
+::: synforecast.groups.ForecastSpec
 
 ::: synforecast.groups.GroupOverlaySpec
 
@@ -54,6 +64,8 @@ description: Grouped targets and covariates with known structure: regression pri
 ::: synforecast.groups.default_driver_pool
 
 ::: synforecast.groups.event_driver_pool
+
+::: synforecast.groups.constraint_driver_pool
 
 ::: synforecast.groups.retail_regression
 

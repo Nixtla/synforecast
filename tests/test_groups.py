@@ -19,6 +19,7 @@ from synforecast import (
     GroupPrior,
     ObservationSpec,
     RegressionSpec,
+    Response,
     Support,
     Term,
     default_driver_pool,
@@ -97,6 +98,12 @@ class _Wave(BaseGenerator):
         return np.sin(np.arange(length) * 0.37)
 
 
+def regression(**fields) -> RegressionSpec:
+    """A RegressionSpec; fields of :class:`Response` go to its ``response``."""
+    shape = {k: fields.pop(k) for k in list(fields) if k in Response.model_fields}
+    return RegressionSpec(**fields, response=Response(**shape))
+
+
 def _linear_prior(burn_in: int = 256, **overrides) -> GroupPrior:
     """Stationary pools, linear edges only, no filters: identifiable OLS."""
     spec = {
@@ -116,7 +123,7 @@ def _linear_prior(burn_in: int = 256, **overrides) -> GroupPrior:
     }
     spec.update(overrides)
     return GroupPrior(
-        mechanism=RegressionSpec(**spec), length=(4000, 4000), freq="D", burn_in=burn_in
+        mechanism=regression(**spec), length=(4000, 4000), freq="D", burn_in=burn_in
     )
 
 
@@ -553,7 +560,7 @@ def test_multiplicative_preserves_zeros():
 def test_multiplicative_falls_back_to_additive():
     spec = GeneratorSpec(generator=EnergyLoadGenerator, support="nonnegative")
     prior = GroupPrior(
-        mechanism=RegressionSpec(
+        mechanism=regression(
             target_pool=[spec],
             driver_pool=[WHITE_SPEC],
             p_null=0.0,
@@ -583,7 +590,7 @@ def test_multiplier_collapse_falls_back_to_additive():
     spec = GeneratorSpec(generator=EnergyLoadGenerator, support="nonnegative")
     walk = GeneratorSpec(generator=RandomWalkGenerator)
     prior = GroupPrior(
-        mechanism=RegressionSpec(
+        mechanism=regression(
             target_pool=[spec],
             driver_pool=[walk],
             p_null=0.0,
@@ -680,7 +687,7 @@ def test_constant_target_gives_a_nominal_base():
 
 def test_every_sampler_branch_is_reachable():
     prior = GroupPrior(
-        mechanism=RegressionSpec(
+        mechanism=regression(
             n_covariates=(3, 4),
             n_informative=(2, 3),
             p_null=0.0,
@@ -704,7 +711,11 @@ def test_every_sampler_branch_is_reachable():
         else:
             assert t["param"] is None
         for term in r["terms"]:
-            assert spec.adstock_decay[0] <= term["adstock"] <= spec.adstock_decay[1]
+            assert (
+                spec.response.adstock_decay[0]
+                <= term["adstock"]
+                <= spec.response.adstock_decay[1]
+            )
         assert spec.persistence_phi[0] <= r["persistence"] <= spec.persistence_phi[1]
         assert spec.target_ar_phi[0] <= r["target_ar"] <= spec.target_ar_phi[1]
 
@@ -723,7 +734,7 @@ def test_every_sampler_branch_is_reachable():
 )
 def test_each_edge_kind_samples_and_replays(kind):
     prior = GroupPrior(
-        mechanism=RegressionSpec(edge_kinds=[kind], p_null=0.0), length=(48, 48)
+        mechanism=regression(edge_kinds=[kind], p_null=0.0), length=(48, 48)
     )
     for g in prior.sample(3, seed=1):
         assert {t["kind"] for t in g.recipe["terms"] if t["partner"] is None} == {kind}
@@ -757,7 +768,7 @@ def test_generator_noise_fallback_is_recorded_or_redrawn():
 
 def test_validation():
     with pytest.raises(ValidationError, match="burn_in"):
-        GroupPrior(mechanism=RegressionSpec(max_lag=100), burn_in=64)
+        GroupPrior(mechanism=regression(max_lag=100), burn_in=64)
     with pytest.raises(ValidationError, match="partner"):
         Term(kind="product", driver=0, coef=1.0)
     with pytest.raises(ValidationError, match="takes no param"):
@@ -1045,7 +1056,7 @@ def test_ar_probe_follows_recursion():
 
 def test_random_walk_drivers_stay_finite_over_long_windows():
     prior = GroupPrior(
-        mechanism=RegressionSpec(
+        mechanism=regression(
             driver_pool=[GeneratorSpec(generator=RandomWalkGenerator)],
             edge_kinds=["quadratic"],
         ),

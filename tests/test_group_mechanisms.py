@@ -9,17 +9,23 @@ import pytest
 from pydantic import ValidationError
 
 from synforecast import (
+    Capacity,
+    Closure,
     CoupledSpec,
+    DriverSpec,
     EnergySpec,
     FixedRegressionSpec,
+    ForecastSpec,
     GeneratorSpec,
     GroupBatch,
     GroupOverlaySpec,
     GroupPrior,
     ObservationSpec,
     RegressionSpec,
+    Response,
     Support,
     Term,
+    constraint_driver_pool,
     default_driver_pool,
     event_driver_pool,
     groups,
@@ -44,7 +50,6 @@ FLAG = GeneratorSpec(
     generator=EventGenerator,
     params={"active_share": (0.1, 0.1), "duration": (5.0, 5.0)},
     support="binary",
-    scale="unit",
 )
 LEVELS = GeneratorSpec(
     generator=StepGenerator,
@@ -55,6 +60,9 @@ SHARE = GeneratorSpec(
     generator=EventGenerator, params={"depth": (0.2, 1.0)}, support="fraction"
 )
 PRICE = GeneratorSpec(generator=PriceGenerator, support=Support(low=0, step=0.01))
+PROMOTION = DriverSpec(series=FLAG, scale="unit")
+CLOSED = DriverSpec(series=FLAG, response=Closure())
+CAPPED = DriverSpec(series=LEVELS, response=Capacity())
 # One known-future linear covariate on a white base, nothing else
 PLAIN = {
     "target_pool": [WHITE],
@@ -77,17 +85,26 @@ EVERYTHING = {
     "p_oscillation": 0.5,
     "p_rebound": 0.3,
     "p_modulation": 0.3,
-    "p_closure": 0.3,
-    "p_capacity": 0.3,
-    "p_target_forecast": 0.3,
-    "p_issued": 0.4,
+    "driver_pool": [
+        *default_driver_pool(),
+        *event_driver_pool(),
+        *constraint_driver_pool(weight=3.0),
+    ],
+    "target_forecast": ForecastSpec(p=0.3),
+    "forecast": ForecastSpec(p=0.4),
     "p_count": 0.3,
 }
 
 
+def _regression(**fields) -> RegressionSpec:
+    """A RegressionSpec; fields of :class:`Response` go to its ``response``."""
+    shape = {k: fields.pop(k) for k in list(fields) if k in Response.model_fields}
+    return RegressionSpec(**fields, response=Response(**shape))
+
+
 def _plain(length=400, horizon=None, **overrides) -> GroupPrior:
     return GroupPrior(
-        mechanism=RegressionSpec(**{**PLAIN, **overrides}),
+        mechanism=_regression(**{**PLAIN, **overrides}),
         length=(length, length),
         horizon=horizon,
     )
@@ -117,9 +134,7 @@ def _xy(group):
 
 PRIORS = {
     "everything": GroupPrior(
-        mechanism=RegressionSpec(
-            driver_pool=[*default_driver_pool(), *event_driver_pool()], **EVERYTHING
-        ),
+        mechanism=_regression(**EVERYTHING),
         length=(100, 300),
         horizon=(8, 48),
     ),
@@ -161,12 +176,12 @@ def test_groups_do_not_depend_on_batching_and_replay(name) -> None:
 def test_unused_options_change_nothing() -> None:
     plain = GroupPrior(length=(64, 128))
     spelled = GroupPrior(
-        mechanism=RegressionSpec(p_lead=0.0, p_closure=0.0, rebound=(0.1, 0.5)),
+        mechanism=_regression(p_lead=0.0, p_count=0.0, rebound=(0.1, 0.5)),
         length=(64, 128),
         horizon=None,
     )
     assert plain.fingerprint == spelled.fingerprint
-    used = GroupPrior(mechanism=RegressionSpec(p_closure=0.1), length=(64, 128))
+    used = GroupPrior(mechanism=_regression(p_lead=0.1, max_lead=1), length=(64, 128))
     assert used.fingerprint != plain.fingerprint
 
 
@@ -224,7 +239,7 @@ def test_oscillation_matches_its_recursion() -> None:
 
 
 def test_rebound_follows_the_effect_with_the_opposite_sign() -> None:
-    prior = _plain(driver_pool=[FLAG], p_rebound=1.0, rebound=(0.5, 0.5))
+    prior = _plain(driver_pool=[PROMOTION], p_rebound=1.0, rebound=(0.5, 0.5))
     for group in prior.sample(10, seed=2, components=True):
         main, back = group.recipe["terms"]
         assert back["coef"] == pytest.approx(-0.5 * main["coef"])
@@ -242,7 +257,9 @@ def test_modulation_moves_the_coefficient_with_a_hidden_series() -> None:
     term = group.recipe["terms"][0]
     hidden = term["modulator"]
     spec = next(
-        s for s in prior.mechanism.modulator_pool if s.describe() == hidden["spec"]
+        s
+        for s in prior.mechanism.response.modulator_pool
+        if s.describe() == hidden["spec"]
     )
     b = prior.burn_in
     path = prior.draw_channel(spec, b + group.length, hidden["seed"])[b:]
@@ -265,8 +282,8 @@ def test_unit_drivers_have_the_requested_size_without_window_statistics() -> Non
         generator=EventGenerator,
         params={"active_share": (0.004, 0.004), "duration": (4.0, 4.0)},
         support="binary",
-        scale="unit",
     )
+    rare = DriverSpec(series=rare, scale="unit")
     prior = _plain(driver_pool=[rare], effect_share=(0.5, 0.5))
     seen = 0
     for group in prior.sample(40, seed=6, components=True):
@@ -284,15 +301,18 @@ def test_unit_drivers_have_the_requested_size_without_window_statistics() -> Non
 
 
 def test_non_window_drivers_only_get_edges_that_rest_at_zero() -> None:
-    prior = _plain(driver_pool=[FLAG], edge_kinds=["quadratic", "threshold"])
-    kinds = {t["kind"] for g in prior.sample(20, seed=0) for t in g.recipe["terms"]}
-    assert kinds == {"linear"}
+    for allowed, expected in (
+        (["quadratic", "threshold"], {"linear"}),
+        (["quadratic", "saturating"], {"saturating"}),
+        (["linear", "saturating", "hinge"], {"linear", "saturating"}),
+    ):
+        prior = _plain(driver_pool=[PROMOTION], edge_kinds=allowed)
+        batch = prior.sample(20, seed=0)
+        assert {t["kind"] for g in batch for t in g.recipe["terms"]} == expected
 
 
 def test_sign_fixes_the_direction_of_an_effect() -> None:
-    signed = GeneratorSpec(
-        generator=EventGenerator, support="binary", scale="unit", sign=-1
-    )
+    signed = DriverSpec(series=FLAG, scale="unit", sign=-1)
     terms = [
         g.recipe["terms"][0]
         for g in _plain(driver_pool=[signed]).sample(30, seed=0, recipes=True)
@@ -300,12 +320,185 @@ def test_sign_fixes_the_direction_of_an_effect() -> None:
     assert all(t["coef"] < 0 for t in terms)
 
 
+# -- drivers -----------------------------------------------------------------------
+
+
+def _drivers(group) -> list[dict]:
+    return group.recipe["channels"][1:]
+
+
+def test_a_bare_series_is_a_driver_with_every_default() -> None:
+    bare = RegressionSpec(driver_pool=[WHITE, FLAG])
+    wrapped = RegressionSpec(
+        driver_pool=[DriverSpec(series=WHITE), DriverSpec(series=FLAG)]
+    )
+    assert bare == wrapped
+    assert GroupPrior(mechanism=bare).fingerprint == (
+        GroupPrior(mechanism=wrapped).fingerprint
+    )
+
+
+def test_drivers_keep_their_own_response() -> None:
+    """Prices rebound, temperature does not."""
+    price = DriverSpec(
+        series=PRICE,
+        scale="relative",
+        sign=-1,
+        response=Response(edge_kinds=["linear"], max_lag=0, p_rebound=1.0),
+        p_known_future=1.0,
+    )
+    warm = DriverSpec(
+        series=WHITE,
+        response=Response(edge_kinds=["vshape"], max_lag=0),
+        p_known_future=0.0,
+    )
+    prior = _plain(
+        driver_pool=[price, warm, LEVELS],
+        n_covariates=(4, 4),
+        n_informative=(4, 4),
+        p_interaction=1.0,
+        edge_kinds=["quadratic"],
+        p_known_future=0.5,
+    )
+    seen = {"price": 0, "warm": 0, "other": set()}
+    for group in prior.sample(40, seed=0):
+        by_channel = {}
+        for term in group.recipe["terms"]:
+            if term["partner"] is None:
+                by_channel.setdefault(term["driver_channel"], []).append(term)
+        for entry in _drivers(group):
+            terms = by_channel[entry["channel"]]
+            if entry["spec"] == PRICE.describe():
+                assert [t["kind"] for t in terms] == ["linear"] * 2
+                assert terms[0]["coef"] < 0 < terms[1]["coef"]
+                assert entry["role"] == "future" and entry["scale"] == "relative"
+                seen["price"] += 1
+            elif entry["spec"] == WHITE.describe():
+                assert [t["kind"] for t in terms] == ["vshape"]
+                assert entry["role"] == "past" and "scale" not in entry
+                seen["warm"] += 1
+            else:
+                assert [t["kind"] for t in terms] == ["quadratic"]
+                seen["other"].add(entry["role"])
+    assert seen["price"] > 20 and seen["warm"] > 20
+    assert seen["other"] == {"future", "past"}
+
+
+def test_changing_one_driver_leaves_the_others_in_place() -> None:
+    kw = {"n_covariates": (4, 4), "n_informative": (4, 4), "p_interaction": 0.0}
+    other = DriverSpec(series=FLAG, scale="unit")
+    plain = DriverSpec(series=WHITE)
+    changed = DriverSpec(
+        series=WHITE,
+        response=Response(
+            edge_kinds=["hinge", "saturating"], p_rebound=1.0, p_modulation=1.0
+        ),
+        p_known_future=0.0,
+    )
+    a, b = (
+        _plain(driver_pool=[driver, other], **kw).sample(20, seed=0)
+        for driver in (plain, changed)
+    )
+    fields = ("kind", "lag", "coef", "param", "adstock")
+    checked = 0
+    for x, y in zip(a, b, strict=True):
+        cov = x.covariate_indices
+        np.testing.assert_array_equal(x.values[cov], y.values[y.covariate_indices])
+        for before, after in zip(_drivers(x), _drivers(y), strict=True):
+            if before["spec"] != FLAG.describe():
+                continue
+            assert before == after
+            terms = [
+                [
+                    [t[f] for f in fields]
+                    for t in g.recipe["terms"]
+                    if t["driver_channel"] == before["channel"]
+                ]
+                for g in (x, y)
+            ]
+            assert terms[0] == terms[1] and len(terms[0]) == 1
+            checked += 1
+    assert checked > 20
+
+
+def test_weights_set_how_often_a_driver_is_drawn() -> None:
+    pool = [DriverSpec(series=WHITE, weight=3.0), FLAG]
+    prior = _plain(100, driver_pool=pool, n_covariates=(5, 5))
+    drawn = [e["spec"] for g in prior.sample(200, seed=0) for e in _drivers(g)]
+    share = np.mean([spec == WHITE.describe() for spec in drawn])
+    assert abs(share - 0.75) < 5 * np.sqrt(0.75 * 0.25 / len(drawn))
+
+
+def test_signed_drivers_take_no_part_in_interactions() -> None:
+    signed = DriverSpec(series=PRICE, scale="relative", sign=-1)
+    kw = {
+        "n_covariates": (3, 3),
+        "n_informative": (3, 3),
+        "p_interaction": 1.0,
+        "edge_kinds": ["linear"],
+    }
+    alone = _plain(driver_pool=[signed], **kw).sample(20, seed=0)
+    assert all(t["partner"] is None for g in alone for t in g.recipe["terms"])
+    mixed = _plain(driver_pool=[signed, WHITE, CLOSED], **kw).sample(60, seed=0)
+    interactions = 0
+    for group in mixed:
+        free = {e["channel"] for e in _drivers(group) if e["spec"] == WHITE.describe()}
+        for term in group.recipe["terms"]:
+            if term["partner"] is not None:
+                assert {term["driver_channel"], term["partner_channel"]} <= free
+                interactions += 1
+        assert (len(free) >= 2) == any(
+            t["partner"] is not None for t in group.recipe["terms"]
+        )
+    assert interactions > 5
+
+
+def test_rules_can_be_distractors() -> None:
+    prior = _plain(driver_pool=[CLOSED], p_null=1.0)
+    for group in prior.sample(5, seed=0, components=True):
+        flag, y = _xy(group)
+        assert flag.any() and group.recipe["terms"] == []
+        assert not _drivers(group)[0]["informative"]
+        np.testing.assert_array_equal(y, group.components["base"])
+
+
+def test_capacities_only_meet_non_negative_targets() -> None:
+    prior = _plain(target_pool=[WHITE, COUNTS], driver_pool=[CAPPED, WHITE])
+    capped = {True: 0, False: 0}
+    for group in prior.sample(60, seed=0):
+        nonnegative = "support" in group.recipe["channels"][0]["spec"]
+        capped[nonnegative] += _drivers(group)[0]["spec"] == LEVELS.describe()
+    assert capped[False] == 0 and capped[True] > 5
+    with pytest.raises(RuntimeError, match="only has capacities"):
+        _plain(target_pool=[WHITE], driver_pool=[CAPPED]).sample(1, seed=0)
+
+
+def test_several_rules_act_together() -> None:
+    kw = {"n_covariates": (2, 2), "n_informative": (2, 2)}
+    shut = DriverSpec(series=FLAG, response=Closure(level=(0.0, 0.0)))
+    prior = _plain(target_pool=[COUNTS], driver_pool=[shut, CAPPED], **kw)
+    both = 0
+    for group in prior.sample(20, seed=0, components=True):
+        expected = group.components["base"].copy()
+        kinds = [t["kind"] for t in group.recipe["terms"]]
+        assert kinds == sorted(kinds)  # capacities, then switches
+        for term in group.recipe["terms"]:
+            x = group.values[term["driver_channel"]]
+            if term["kind"] == "capacity" and term["reference"] is not None:
+                expected = np.minimum(expected, term["reference"] * x)
+            elif term["kind"] == "switch":
+                expected[x > 0] = 0.0
+        _assert_observes(group.values[group.target_index], expected, COUNTS.support)
+        both += len(set(kinds)) == 2
+    assert both > 3
+
+
 # -- rules -------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("target", [WHITE, COUNTS])
 def test_closure_shuts_the_target_down(target) -> None:
-    prior = _plain(target_pool=[target], p_closure=1.0, closure_pool=[FLAG])
+    prior = _plain(target_pool=[target], driver_pool=[CLOSED])
     for group in prior.sample(10, seed=1, components=True):
         flag, y = _xy(group)
         rule = group.recipe["terms"][0]
@@ -318,7 +511,7 @@ def test_closure_shuts_the_target_down(target) -> None:
 
 
 def test_capacity_caps_the_target() -> None:
-    prior = _plain(target_pool=[COUNTS], p_capacity=1.0, capacity_pool=[LEVELS])
+    prior = _plain(target_pool=[COUNTS], driver_pool=[CAPPED])
     bound = 0
     for group in prior.sample(10, seed=1, components=True):
         capacity, y = _xy(group)
@@ -377,14 +570,18 @@ def test_count_rules_are_recorded_in_counts() -> None:
         target_pool=[COUNTS],
         n_covariates=(2, 2),
         n_informative=(2, 2),
-        p_capacity=1.0,
-        capacity_ratio=(0.8, 0.8),
+        driver_pool=[
+            WHITE,
+            DriverSpec(series=LEVELS, response=Capacity(ratio=(0.8, 0.8))),
+        ],
         p_count=1.0,
         length=2000,
     )
     checked = 0
-    for group in prior.sample(12, seed=0, components=True):
-        (rule,) = [t for t in group.recipe["terms"] if t["kind"] == "capacity"]
+    for group in prior.sample(24, seed=0, components=True):
+        if sorted(t["kind"] for t in group.recipe["terms"]) != ["capacity", "linear"]:
+            continue
+        rule = group.recipe["terms"][1]
         if rule["reference"] is None:
             continue
         cap = rule["reference"] * group.values[rule["driver_channel"]]
@@ -496,7 +693,7 @@ def test_target_statistics_exclude_steps_a_lead_fills(monkeypatch) -> None:
         p_lead=1.0,
         max_lead=6,
         p_count=1.0,
-        p_target_forecast=1.0,
+        target_forecast=ForecastSpec(),
     )
     windows = {"_counts": [], "_window_stats": []}
     for name, seen in windows.items():
@@ -517,7 +714,7 @@ def test_target_statistics_exclude_steps_a_lead_fills(monkeypatch) -> None:
 def test_issued_covariates_are_forecasts_of_the_driver() -> None:
     horizon = (100, 100)
     truth = _plain(1000, horizon).sample(80, seed=3)
-    issued = _plain(1000, horizon, p_issued=1.0, forecast_error=(0.3, 0.3)).sample(
+    issued = _plain(1000, horizon, forecast=ForecastSpec(error=(0.3, 0.3))).sample(
         80, seed=3
     )
     errors = []
@@ -537,7 +734,7 @@ def test_issued_covariates_are_forecasts_of_the_driver() -> None:
 
 def test_forecast_errors_after_the_origin_are_fresh() -> None:
     """The archive before the origin says nothing about the run issued at it."""
-    prior = _plain(400, (50, 50), p_issued=1.0)
+    prior = _plain(400, (50, 50), forecast=ForecastSpec())
     truth = _plain(400, (50, 50)).sample(300, seed=9)
     pairs = []
     for a, b in zip(truth, prior.sample(300, seed=9), strict=True):
@@ -549,12 +746,110 @@ def test_forecast_errors_after_the_origin_are_fresh() -> None:
     assert abs(r) < 5 / np.sqrt(len(pairs))
 
 
+@pytest.mark.parametrize(
+    "mechanism",
+    [
+        CoupledSpec(base_pool=[WHITE], targets="one", n_channels=(4, 4)),
+        CoupledSpec(base_pool=[WHITE], targets="followers", n_channels=(4, 4)),
+        FixedRegressionSpec(
+            drivers=(WHITE, WHITE),
+            terms=(Term(kind="linear", driver=0, coef=1.0),),
+            noise_std=0.1,
+            n_distractors=1,
+        ),
+    ],
+    ids=["one", "followers", "fixed"],
+)
+def test_every_mechanism_can_forecast_its_covariates(mechanism) -> None:
+    """Only known-future covariates change; targets and past-only covariates
+    keep responding to the realized series."""
+    spec = ForecastSpec(p=0.6, error=(0.3, 0.3), p_bias=0.0)
+    forecast = type(mechanism)(**{**dict(mechanism), "forecast": spec})
+    plain, issued = (
+        GroupPrior(mechanism=m, length=(400, 400), horizon=(40, 40), burn_in=256)
+        for m in (mechanism, forecast)
+    )
+    n_future = n_issued = 0
+    for a, b in zip(plain.sample(60, seed=1), issued.sample(60, seed=1), strict=True):
+        assert a.roles == b.roles
+        for entry in b.recipe["channels"]:
+            c = entry["channel"]
+            n_future += b.roles[c] == "future"
+            if "issued" not in entry:
+                np.testing.assert_array_equal(a.values[c], b.values[c])
+                continue
+            n_issued += 1
+            assert b.roles[c] == "future" and entry["issued"]["gain"] == 1.0
+            error = (b.values[c] - a.values[c])[:360]
+            assert 0.05 < error.std() / a.values[c].std() < 0.8
+        again = issued.replay(b.recipe)
+        np.testing.assert_array_equal(again.values, b.values)
+    assert 0.4 < n_issued / n_future < 0.8
+
+
+def test_forecast_settings_are_drawn_from_their_ranges() -> None:
+    spec = ForecastSpec(
+        error=(0.2, 0.4),
+        persistence=(0.5, 0.6),
+        growth=(1.0, 2.0),
+        p_bias=1.0,
+        gain=(0.5, 0.7),
+        offset=0.0,
+    )
+    for group in _plain(100, (10, 10), forecast=spec).sample(30, seed=0):
+        config = group.recipe["channels"][1]["issued"]
+        assert 0.2 <= config["error"] <= 0.4 and 0.5 <= config["phi"] <= 0.6
+        assert 1.0 <= config["growth"] <= 2.0 and 0.5 <= config["gain"] <= 0.7
+        assert config["offset"] == 0.0
+
+
+def test_only_window_drivers_take_the_shared_forecast() -> None:
+    """Events and rules are set in advance: only a forecast of their own
+    applies to them."""
+    noisy = ForecastSpec(error=(0.5, 0.5))
+    for driver in (PROMOTION, CLOSED, CAPPED):
+        own = driver.model_copy(update={"forecast": noisy})
+        for pool, issued in (([driver], False), ([own], True)):
+            prior = _plain(target_pool=[COUNTS], driver_pool=pool, forecast=noisy)
+            for group in prior.sample(3, seed=0):
+                assert ("issued" in group.recipe["channels"][1]) == issued
+    certain = DriverSpec(series=WHITE, forecast=ForecastSpec(p=0.0))
+    prior = _plain(driver_pool=[certain], forecast=noisy)
+    assert "issued" not in prior.sample(1, seed=0)[0].recipe["channels"][1]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"p": 1.5},
+        {"error": (0.0, 1.0)},
+        {"error": (0.5, 0.2)},
+        {"persistence": (0.0, 1.0)},
+        {"growth": (-1.0, 1.0)},
+        {"gain": (0.0, 1.0)},
+        {"offset": -0.1},
+        {"p_bias": 2.0},
+    ],
+)
+def test_forecast_validation(bad) -> None:
+    with pytest.raises(ValidationError):
+        ForecastSpec(**bad)
+
+
+def test_forecasts_need_known_future_covariates() -> None:
+    with pytest.raises(ValidationError, match="targets='one'"):
+        CoupledSpec(forecast=ForecastSpec())
+    with pytest.raises(ValidationError, match="role='future'"):
+        FixedRegressionSpec(
+            drivers=(WHITE,), terms=(), role="past", forecast=ForecastSpec()
+        )
+
+
 def test_target_forecast_tracks_the_target() -> None:
     prior = _plain(
         400,
         (40, 40),
-        p_target_forecast=1.0,
-        forecast_error=(0.1, 0.1),
+        target_forecast=ForecastSpec(error=(0.1, 0.1)),
         p_known_future=0,
     )
     for group in prior.sample(20, seed=2):
@@ -568,7 +863,7 @@ def test_target_forecast_tracks_the_target() -> None:
 
 def test_null_groups_have_no_target_forecast_or_rule() -> None:
     prior = GroupPrior(
-        mechanism=RegressionSpec(**{**EVERYTHING, "p_null": 1.0}), length=(64, 64)
+        mechanism=_regression(**{**EVERYTHING, "p_null": 1.0}), length=(64, 64)
     )
     for group in prior.sample(30, seed=0):
         assert group.recipe["null"] and group.recipe["terms"] == []
@@ -706,7 +1001,11 @@ def test_load_responds_to_the_temperature() -> None:
 
 
 def test_energy_forecasts_differ_from_measurements_consistently() -> None:
-    kw = {"n_covariates": (3, 3), "noise": (0.0, 0.0), "forecast_error": (0.2, 0.2)}
+    kw = {
+        "n_covariates": (3, 3),
+        "noise": (0.0, 0.0),
+        "forecast": ForecastSpec(error=(0.2, 0.2)),
+    }
     actual = _energy("solar", p_known_future=0.0, **kw).sample(8, seed=5)
     known = _energy("solar", p_known_future=1.0, **kw).sample(8, seed=5)
     for a, f in zip(actual, known, strict=True):
@@ -720,6 +1019,24 @@ def test_energy_forecasts_differ_from_measurements_consistently() -> None:
         clear_a = va["irradiance"][day] / (1 - 0.75 * va["cloud"][day] ** 3.4)
         clear_f = vf["irradiance"][day] / (1 - 0.75 * vf["cloud"][day] ** 3.4)
         np.testing.assert_allclose(clear_a, clear_f)
+
+
+def test_energy_groups_without_forecasts_show_the_weather() -> None:
+    actual = _energy("solar", p_known_future=0.0).sample(20, seed=5)
+    known, never, some = (
+        _energy("solar", p_known_future=1.0, forecast=f).sample(20, seed=5)
+        for f in (None, ForecastSpec(p=0.0), ForecastSpec(p=0.5))
+    )
+    exact = []
+    for a, k, n, s in zip(actual, known, never, some, strict=True):
+        np.testing.assert_array_equal(a.values, k.values)
+        np.testing.assert_array_equal(a.values, n.values)
+        assert set(k.roles) == {"target", "future"}
+        exact.append(np.array_equal(a.values, s.values))
+        assert exact[-1] == (s.recipe["process"]["issued"] is None)
+        observed = {e["observed_as"] for e in s.recipe["channels"][1:]}
+        assert observed == {"measurement" if exact[-1] else "forecast"}
+    assert 4 <= sum(exact) <= 16
 
 
 def test_energy_follows_the_calendar_and_the_frequency() -> None:
@@ -745,7 +1062,7 @@ def test_energy_follows_the_calendar_and_the_frequency() -> None:
 @pytest.mark.parametrize("apply_to", ["emitted", "drivers"])
 def test_overlays_with_every_option(apply_to) -> None:
     prior = GroupPrior(
-        mechanism=RegressionSpec(**EVERYTHING),
+        mechanism=_regression(**EVERYTHING),
         length=(100, 160),
         horizon=(8, 24),
         overlays=GroupOverlaySpec(shared_rate=1.0, apply_to=apply_to),
@@ -763,7 +1080,10 @@ def _supports(recipe) -> dict[int, Support]:
     channels = recipe["channels"]
     if recipe["mechanism"] == "coupled":
         support = Support(**recipe["spec"].get("support", {}))
-        return {e["channel"]: support for e in channels}
+        return {
+            e["channel"]: support.continuous if "issued" in e else support
+            for e in channels
+        }
     if recipe["mechanism"] == "energy":
         process = recipe["process"]
         known = {"cloud": Support(low=0, high=1)}
@@ -794,8 +1114,8 @@ def _supports(recipe) -> dict[int, Support]:
             target_pool=[COUNTS, WHITE],
             effect_share=(0.8, 0.9),
             p_multiplicative=0.3,
-            p_issued=0.7,
-            p_target_forecast=0.5,
+            forecast=ForecastSpec(p=0.7),
+            target_forecast=ForecastSpec(p=0.5),
             p_count=0.2,
         ),
         CoupledSpec(base_pool=[COUNTS, WHITE]),
@@ -806,14 +1126,25 @@ def _supports(recipe) -> dict[int, Support]:
             target=COUNTS,
             noise_std=5.0,
         ),
-        RegressionSpec(
-            target_pool=[FLAG, SHARE, COUNTS],
-            driver_pool=[*default_driver_pool(), *event_driver_pool()],
-            **EVERYTHING,
-        ),
+        _regression(target_pool=[FLAG, SHARE, COUNTS], **EVERYTHING),
         CoupledSpec(base_pool=[FLAG, SHARE, PRICE]),
+        CoupledSpec(
+            base_pool=[COUNTS, SHARE, WHITE], targets="one", forecast=ForecastSpec()
+        ),
+        FixedRegressionSpec(
+            drivers=(COUNTS, SHARE), terms=(), target=COUNTS, forecast=ForecastSpec()
+        ),
     ],
-    ids=["regression", "coupled", "energy", "fixed", "everything", "coupled/bounded"],
+    ids=[
+        "regression",
+        "coupled",
+        "energy",
+        "fixed",
+        "everything",
+        "coupled/bounded",
+        "coupled/forecast",
+        "fixed/forecast",
+    ],
 )
 def test_channels_keep_their_support(mechanism, overlays) -> None:
     """No effect, noise, forecast error or overlay takes a channel out of its
@@ -911,8 +1242,7 @@ def test_draws_are_brought_to_their_support() -> None:
         default_driver_pool,
         groups.default_target_pool,
         event_driver_pool,
-        groups.default_closure_pool,
-        groups.default_capacity_pool,
+        constraint_driver_pool,
         lambda: retail_regression().target_pool,
         lambda: retail_regression().driver_pool,
     ],
@@ -920,12 +1250,17 @@ def test_draws_are_brought_to_their_support() -> None:
 def test_preset_supports_describe_their_generators(pool) -> None:
     """The declared supports change no draw of the preset pools."""
     for spec in pool():
+        spec = spec.series if isinstance(spec, DriverSpec) else spec
         for seed in range(20):
             assert spec.support.contains(spec.draw(300, "h", seed)), spec
 
 
 def test_given_series_keep_the_support_they_show() -> None:
-    prior = _plain(effect_share=(0.9, 0.9), p_target_forecast=0.5, n_covariates=(2, 2))
+    prior = _plain(
+        effect_share=(0.9, 0.9),
+        target_forecast=ForecastSpec(p=0.5),
+        n_covariates=(2, 2),
+    )
     rng = np.random.default_rng(0)
     sales = rng.poisson(3000, size=300) * rng.integers(0, 2, 300).astype(float)
     sales[50:60] = np.nan
@@ -1017,7 +1352,7 @@ def test_given_effect_has_the_size_of_the_series(level, start) -> None:
 
 def test_given_effect_ignores_values_after_the_origin() -> None:
     prior = GroupPrior(
-        mechanism=RegressionSpec(**{**EVERYTHING, "p_target_forecast": 0.0}),
+        mechanism=_regression(**{**EVERYTHING, "target_forecast": None}),
         horizon=(30, 30),
     )
     x = 10 + np.random.default_rng(0).normal(size=100)
@@ -1046,8 +1381,8 @@ def test_given_support_is_that_of_the_history(later, apply_to) -> None:
     changed = sales.copy()
     changed[100] += later
     for p_null in (0.0, 1.0):
-        mechanism = RegressionSpec(
-            **{**EVERYTHING, "p_null": p_null, "p_target_forecast": 0.0}
+        mechanism = _regression(
+            **{**EVERYTHING, "p_null": p_null, "target_forecast": None}
         )
         prior = GroupPrior(mechanism=mechanism, horizon=(30, 30), overlays=overlays)
         a = prior.sample_onto([sales] * 40, seed=1)
@@ -1083,20 +1418,32 @@ def test_given_recipes_record_rules_in_target_units(level) -> None:
     rng = np.random.default_rng(0)
     x = level * (10 + np.sin(np.arange(400) / 9) + 0.2 * rng.normal(size=400))
     kw = {"n_covariates": (2, 2), "n_informative": (2, 2)}
-    capped = _plain(p_capacity=1.0, capacity_ratio=(0.9, 0.9), **kw)
-    for group in capped.sample_onto([x] * 8, seed=0, components=True):
-        (rule,) = [t for t in group.recipe["terms"] if t["kind"] == "capacity"]
+    ratio = Capacity(ratio=(0.9, 0.9))
+    capped = _plain(
+        driver_pool=[WHITE, DriverSpec(series=LEVELS, response=ratio)], **kw
+    )
+    checked = 0
+    for group in capped.sample_onto([x] * 24, seed=0, components=True):
+        if sorted(t["kind"] for t in group.recipe["terms"]) != ["capacity", "linear"]:
+            continue
+        rule = group.recipe["terms"][1]
         cap = rule["reference"] * group.values[rule["driver_channel"]]
         total = group.components["base"] + group.components["effect"]
         assert (cap < total).any()
         np.testing.assert_allclose(
             group.values[group.target_index], np.minimum(total, cap)
         )
-    closed = _plain(p_closure=1.0, closure_level=(0.0, 0.0), **kw)
+        checked += 1
+    assert checked > 5
+    shut = DriverSpec(series=FLAG, response=Closure(level=(0.0, 0.0)))
+    closed = _plain(driver_pool=[WHITE, shut], **kw)
     seen = 0
     # A series with negative values rests at its lowest calibration value
-    for group in closed.sample_onto([x - 10 * level] * 8, seed=0, components=True):
-        (rule,) = [t for t in group.recipe["terms"] if t["kind"] == "switch"]
+    for group in closed.sample_onto([x - 10 * level] * 16, seed=0, components=True):
+        rules = [t for t in group.recipe["terms"] if t["kind"] == "switch"]
+        if len(rules) != 1:
+            continue
+        (rule,) = rules
         off = group.values[rule["driver_channel"]] > 0
         y = group.values[group.target_index]
         assert rule["reference"] < 0
@@ -1108,7 +1455,7 @@ def test_given_recipes_record_rules_in_target_units(level) -> None:
 
 
 def test_given_target_forecasts_are_in_target_units() -> None:
-    prior = _plain(400, (40, 40), p_target_forecast=1.0, forecast_error=(0.05, 0.05))
+    prior = _plain(400, (40, 40), target_forecast=ForecastSpec(error=(0.05, 0.05)))
     x = 1e6 * (10 + np.random.default_rng(0).normal(size=400))
     for group in prior.sample_onto([x] * 6, seed=0):
         f, y = _xy(group)
@@ -1139,16 +1486,48 @@ def test_given_series_rejects_what_it_cannot_use() -> None:
     [
         {"p_lead": 0.5},
         {"rebound": (0.5, 1.5)},
-        {"closure_level": (0.4, 0.2)},
         {"oscillation_period": (1.0, 5.0)},
-        {"forecast_error": (0.0, 1.0)},
-        {"capacity_pool": [WHITE]},
+        {"edge_kinds": []},
+        {"forecast": {"error": (0.0, 1.0)}},
+        {"p_issued": 0.5},
+        {"driver_pool": []},
+        {"p_closure": 0.1},
         {"modulator_pool": []},
     ],
 )
 def test_regression_option_validation(bad) -> None:
     with pytest.raises(ValidationError):
-        RegressionSpec(**bad)
+        _regression(**bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"response": Capacity()},
+        {"response": Closure(), "sign": -1},
+        {"response": Closure(), "scale": "unit"},
+        {"sign": 0},
+        {"weight": 0.0},
+        {"p_known_future": 1.5},
+    ],
+)
+def test_driver_validation(bad) -> None:
+    with pytest.raises(ValidationError):
+        DriverSpec(series=WHITE, **bad)
+
+
+@pytest.mark.parametrize(
+    ("rule", "bad"),
+    [
+        (Closure, {"level": (0.4, 0.2)}),
+        (Closure, {"level": (0.0, 1.5)}),
+        (Capacity, {"ratio": (0.0, 1.0)}),
+        (Capacity, {"ratio": (2.0, 1.0)}),
+    ],
+)
+def test_rule_validation(rule, bad) -> None:
+    with pytest.raises(ValidationError):
+        rule(**bad)
 
 
 @pytest.mark.parametrize(
@@ -1171,4 +1550,4 @@ def test_prior_validation() -> None:
     with pytest.raises(ValidationError, match="horizon"):
         GroupPrior(length=(50, 100), horizon=(10, 50))
     with pytest.raises(ValidationError, match="lead"):
-        GroupPrior(mechanism=RegressionSpec(p_lead=0.1, max_lead=100), burn_in=110)
+        GroupPrior(mechanism=_regression(p_lead=0.1, max_lead=100), burn_in=110)
