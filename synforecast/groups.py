@@ -46,7 +46,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Annotated, Any, ClassVar, Literal, NamedTuple, get_args
+from typing import Any, ClassVar, Literal, NamedTuple, get_args
 
 import narwhals.stable.v2 as nw
 import numpy as np
@@ -876,9 +876,8 @@ class DriverSpec(_Spec):
     )
 
     series: GeneratorSpec
-    response: Annotated[
-        Response | Closure | Capacity | None, Field(discriminator="kind")
-    ] = None
+    # No discriminator: pydantic 2.0 cannot nest a model with a discriminated field
+    response: Response | Closure | Capacity | None = None
     scale: DriverScale = "window"
     sign: Literal[-1, 1] | None = None
     p_known_future: float | None = Field(default=None, ge=0.0, le=1.0)
