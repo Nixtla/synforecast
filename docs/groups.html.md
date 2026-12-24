@@ -1,6 +1,6 @@
 ---
 title: Covariate Groups
-description: Grouped targets and covariates with known structure: regression priors, coupled channels, VARX panels, energy and covariate-extraction probes
+description: Grouped targets and covariates with known structure: regression priors, coupled channels, VARX panels, domain priors and covariate-extraction probes
 ---
 
 ::: synforecast.groups.GroupPrior
@@ -10,11 +10,20 @@ description: Grouped targets and covariates with known structure: regression pri
         - sample_onto
         - replay
         - draw_channel
+        - draw_covariates
         - fingerprint
 
 ::: synforecast.groups.RegressionSpec
 
 ::: synforecast.groups.DriverSpec
+
+::: synforecast.groups.LinkedDrivers
+
+::: synforecast.groups.SourceSpec
+
+::: synforecast.groups.FollowerSpec
+
+::: synforecast.groups.Link
 
 ::: synforecast.groups.Response
 
@@ -28,7 +37,9 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.VARXSpec
 
-::: synforecast.groups.EnergySpec
+::: synforecast.groups.SimulationSpec
+
+::: synforecast.groups.EnergySimulator
 
 ::: synforecast.groups.ForecastSpec
 
@@ -67,7 +78,11 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.constraint_driver_pool
 
-::: synforecast.groups.retail_regression
+::: synforecast.groups.linked_driver_pool
+
+::: synforecast.groups.retail_prior
+
+::: synforecast.groups.energy_prior
 
 ::: synforecast.groups.GroupBatch
     options:

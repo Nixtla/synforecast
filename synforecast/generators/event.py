@@ -1,12 +1,12 @@
 """Event generator: promotions, closures, holidays and other on/off covariates."""
 
-from typing import Self
+from typing import ClassVar, Self
 
 import numpy as np
 from pydantic import Field, field_validator, model_validator
 
 from synforecast._lib import covariates as _rs_cov
-from synforecast.base import BaseGenerator
+from synforecast.base import BaseGenerator, Nature
 
 
 class EventGenerator(BaseGenerator):
@@ -35,6 +35,8 @@ class EventGenerator(BaseGenerator):
         period (int | None): Recurrence period in steps (default: None).
         seed (int | None): Random seed for reproducibility (default: None).
     """
+
+    nature: ClassVar[Nature] = "events"
 
     active_share: tuple[float, float] = Field(
         default=(0.02, 0.15), description="Range of the share of active steps"

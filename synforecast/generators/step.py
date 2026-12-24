@@ -1,12 +1,12 @@
 """Step generator: piecewise-constant levels such as setpoints and capacities."""
 
-from typing import Literal
+from typing import ClassVar, Literal
 
 import numpy as np
 from pydantic import Field, field_validator
 
 from synforecast._lib import covariates as _rs_cov
-from synforecast.base import BaseGenerator
+from synforecast.base import BaseGenerator, Nature
 
 _LEVELS = {"normal": 0, "binary": 1, "walk": 2, "lognormal": 3}
 
@@ -38,6 +38,8 @@ class StepGenerator(BaseGenerator):
             jumps (default: (1, 1)).
         seed (int | None): Random seed for reproducibility (default: None).
     """
+
+    nature: ClassVar[Nature] = "planned"
 
     hold: tuple[float, float] = Field(
         default=(20.0, 200.0), description="Range of the mean hold time"

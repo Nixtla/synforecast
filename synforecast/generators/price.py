@@ -1,10 +1,12 @@
 """Price generator: a regular price with rare changes and promotions."""
 
+from typing import ClassVar
+
 import numpy as np
 from pydantic import Field, field_validator
 
 from synforecast._lib import covariates as _rs_cov
-from synforecast.base import BaseGenerator
+from synforecast.base import BaseGenerator, Nature
 
 
 class PriceGenerator(BaseGenerator):
@@ -35,6 +37,8 @@ class PriceGenerator(BaseGenerator):
             rounds to zero; None keeps it unrounded (default: 2).
         seed (int | None): Random seed for reproducibility (default: None).
     """
+
+    nature: ClassVar[Nature] = "price"
 
     price: tuple[float, float] = Field(
         default=(1.0, 100.0), description="Range of the first regular price"

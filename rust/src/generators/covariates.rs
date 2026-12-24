@@ -120,22 +120,63 @@ fn alternate(
     }
 }
 
+/// Events that several series share, instead of each drawing its own.
+#[derive(Clone, Copy)]
+pub struct SharedEvents<'a> {
+    /// An event lasts as long as this series stays above zero; as long as the
+    /// series drawn from it.
+    pub active: &'a [f64],
+    /// Probability that a series takes part in an event.
+    pub share: f64,
+}
+
+impl SharedEvents<'_> {
+    /// Call `on(start, stop)` for every event the series takes part in. Takes
+    /// one draw per event, so `share` leaves the draws of `on` in place.
+    fn join(&self, rng: &mut SfRng, mut on: impl FnMut(&mut SfRng, usize, usize, bool)) {
+        let n = self.active.len();
+        let mut t = 0;
+        while t < n {
+            if self.active[t] > 0.0 {
+                let start = t;
+                while t < n && self.active[t] > 0.0 {
+                    t += 1;
+                }
+                let joins = rng.uniform01() < self.share;
+                on(rng, start, t, joins);
+            } else {
+                t += 1;
+            }
+        }
+    }
+}
+
 /// Events: 0 at rest, the event's depth while active.
 ///
 /// `share` and `duration` are ranges; `depth` is drawn per event. With
 /// `period > 0` events recur every `period` steps at a random phase and
 /// `share` is not used; durations are then drawn below `period`, so every
-/// period has a step at rest.
+/// period has a step at rest. With `shared` events, only `depth` is used.
 pub fn event(
     out: &mut [f64],
     share: (f64, f64),
     duration: (f64, f64),
     depth: (f64, f64),
     period: usize,
+    shared: Option<SharedEvents>,
     seed: u64,
 ) {
     let mut rng = SfRng::new(seed);
     out.fill(0.0);
+    if let Some(shared) = shared {
+        shared.join(&mut rng, |rng, start, stop, joins| {
+            let size = uniform(rng, depth.0, depth.1);
+            if joins {
+                out[start..stop].fill(size);
+            }
+        });
+        return;
+    }
     let n = out.len();
     let share = uniform(&mut rng, share.0, share.1);
     let longest = if period > 0 {
@@ -224,8 +265,10 @@ pub struct PriceRanges {
     pub decimals: i32,
 }
 
-/// A regular price with rare log-normal changes and temporary discounts.
-pub fn price(out: &mut [f64], ranges: &PriceRanges, seed: u64) {
+/// A regular price with rare log-normal changes and temporary discounts. With
+/// `shared` events, those are the promotions, and the share and duration of
+/// the ranges are not used.
+pub fn price(out: &mut [f64], ranges: &PriceRanges, shared: Option<SharedEvents>, seed: u64) {
     let mut rng = SfRng::new(seed);
     let n = out.len();
     let level = log_uniform(&mut rng, ranges.price.0, ranges.price.1);
@@ -239,10 +282,18 @@ pub fn price(out: &mut [f64], ranges: &PriceRanges, seed: u64) {
         }
         *v = log_price.exp();
     }
-    alternate(&mut rng, n, share, duration, |rng, start, stop| {
+    let mut discount = |rng: &mut SfRng, start: usize, stop: usize, joins: bool| {
         let cut = uniform(rng, ranges.discount.0, ranges.discount.1);
-        out[start..stop].iter_mut().for_each(|v| *v *= 1.0 - cut);
-    });
+        if joins {
+            out[start..stop].iter_mut().for_each(|v| *v *= 1.0 - cut);
+        }
+    };
+    match shared {
+        Some(shared) => shared.join(&mut rng, discount),
+        None => alternate(&mut rng, n, share, duration, |rng, start, stop| {
+            discount(rng, start, stop, true);
+        }),
+    }
     if ranges.decimals >= 0 {
         let unit = 10f64.powi(ranges.decimals);
         // A listed price never rounds to zero.
@@ -310,7 +361,7 @@ mod tests {
     #[test]
     fn event_share_and_duration_match() {
         let mut out = vec![0.0; 400_000];
-        event(&mut out, (0.1, 0.1), (8.0, 8.0), (1.0, 1.0), 0, 3);
+        event(&mut out, (0.1, 0.1), (8.0, 8.0), (1.0, 1.0), 0, None, 3);
         assert!(out.iter().all(|v| *v == 0.0 || *v == 1.0));
         let on: f64 = out.iter().sum();
         let runs = out
@@ -324,7 +375,7 @@ mod tests {
     #[test]
     fn periodic_events_repeat() {
         let mut out = vec![0.0; 96];
-        event(&mut out, (0.1, 0.1), (3.0, 3.0), (1.0, 1.0), 24, 5);
+        event(&mut out, (0.1, 0.1), (3.0, 3.0), (1.0, 1.0), 24, None, 5);
         assert_eq!(out[..72], out[24..]);
         assert_eq!(out[..24].iter().sum::<f64>(), 3.0);
     }
@@ -336,7 +387,15 @@ mod tests {
             let mut on = [0.0; 4];
             for seed in 0..20_000 {
                 let mut out = [0.0; 4];
-                event(&mut out, (share, share), (1.0, 1.0), (1.0, 1.0), 0, seed);
+                event(
+                    &mut out,
+                    (share, share),
+                    (1.0, 1.0),
+                    (1.0, 1.0),
+                    0,
+                    None,
+                    seed,
+                );
                 on.iter_mut().zip(out).for_each(|(a, v)| *a += v / 20_000.0);
             }
             assert!(
@@ -350,7 +409,7 @@ mod tests {
     fn periodic_events_always_rest() {
         for seed in 0..200 {
             let mut out = vec![0.0; 70];
-            event(&mut out, (0.1, 0.1), (1.0, 24.0), (1.0, 1.0), 7, seed);
+            event(&mut out, (0.1, 0.1), (1.0, 24.0), (1.0, 1.0), 7, None, seed);
             let on: f64 = out[..7].iter().sum();
             assert!((1.0..=6.0).contains(&on), "seed {seed}: {on}");
         }
@@ -405,7 +464,7 @@ mod tests {
     #[test]
     fn zero_share_has_no_events() {
         let mut out = vec![1.0; 100];
-        event(&mut out, (0.0, 0.0), (1.0, 4.0), (1.0, 1.0), 0, 1);
+        event(&mut out, (0.0, 0.0), (1.0, 4.0), (1.0, 1.0), 0, None, 1);
         assert!(out.iter().all(|v| *v == 0.0));
     }
 
@@ -435,9 +494,75 @@ mod tests {
             decimals: 2,
         };
         let mut out = vec![0.0; 2000];
-        price(&mut out, &ranges, 11);
+        price(&mut out, &ranges, None, 11);
         assert!(out.iter().all(|v| *v == 10.0 || *v == 7.5));
         assert!(out.contains(&7.5) && out.contains(&10.0));
+    }
+
+    #[test]
+    fn shared_events_line_up() {
+        let mut active = vec![0.0; 5000];
+        event(&mut active, (0.2, 0.2), (4.0, 4.0), (1.0, 1.0), 0, None, 1);
+        let shared = |share| {
+            Some(SharedEvents {
+                active: &active,
+                share,
+            })
+        };
+        let ranges = PriceRanges {
+            price: (10.0, 10.0),
+            change_rate: (0.0, 0.0),
+            change_std: 0.0,
+            promo_share: (0.0, 0.0),
+            promo_duration: (1.0, 1.0),
+            discount: (0.25, 0.25),
+            decimals: 2,
+        };
+        let mut flag = vec![0.0; 5000];
+        let mut listed = vec![0.0; 5000];
+        event(
+            &mut flag,
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (1.0, 1.0),
+            7,
+            shared(1.0),
+            2,
+        );
+        price(&mut listed, &ranges, shared(1.0), 3);
+        assert_eq!(flag, active);
+        assert!(listed
+            .iter()
+            .zip(&active)
+            .all(|(p, a)| *p == if *a > 0.0 { 7.5 } else { 10.0 }));
+
+        // A series takes part in whole events, in about `share` of them.
+        let starts = |x: &[f64]| x.windows(2).filter(|w| w[0] == 0.0 && w[1] > 0.0).count();
+        event(
+            &mut flag,
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (1.0, 1.0),
+            0,
+            shared(0.5),
+            4,
+        );
+        assert!(flag.iter().zip(&active).all(|(f, a)| f <= a));
+        assert!(
+            (1..5000).all(|t| active[t] == 0.0 || active[t - 1] == 0.0 || flag[t] == flag[t - 1])
+        );
+        let joined = starts(&flag) as f64 / starts(&active) as f64;
+        assert!((joined - 0.5).abs() < 0.12);
+        event(
+            &mut flag,
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (1.0, 1.0),
+            0,
+            shared(0.0),
+            4,
+        );
+        assert!(flag.iter().all(|v| *v == 0.0));
     }
 
     #[test]

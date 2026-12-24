@@ -1,10 +1,12 @@
 """Schedule generator: repeating integer levels such as staffing or shifts."""
 
+from typing import ClassVar
+
 import numpy as np
 from pydantic import Field, field_validator
 
 from synforecast._lib import covariates as _rs_cov
-from synforecast.base import BaseGenerator
+from synforecast.base import BaseGenerator, Nature
 
 
 class ScheduleGenerator(BaseGenerator):
@@ -28,6 +30,8 @@ class ScheduleGenerator(BaseGenerator):
         p_change (float): Probability of one peak change (default: 0.3).
         seed (int | None): Random seed for reproducibility (default: None).
     """
+
+    nature: ClassVar[Nature] = "planned"
 
     period: int = Field(default=24, ge=1, le=1_000_000, description="Period in steps")
     segments: tuple[int, int] = Field(

@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
+use crate::generators::covariates::SharedEvents;
 use crate::generators::{
     covariates, domain, kernel_synth, mar, multivariate, statistical, stochastic, tcm, tsi,
     volatility,
@@ -127,6 +128,21 @@ pub(crate) fn dispatch_generator(
     ap: &[Vec<f64>],
     seed: u64,
 ) -> Result<(), String> {
+    dispatch_with_events(gen_type, out, sp, ap, seed, None)
+}
+
+/// [`dispatch_generator`], with given events for the generators that draw some.
+pub(crate) fn dispatch_with_events(
+    gen_type: i32,
+    out: &mut [f64],
+    sp: &[f64],
+    ap: &[Vec<f64>],
+    seed: u64,
+    shared: Option<SharedEvents>,
+) -> Result<(), String> {
+    if shared.is_some() && !matches!(gen_type, GEN_EVENT | GEN_PRICE) {
+        return Err("only the event and price generators take shared events".into());
+    }
     match gen_type {
         GEN_RANDOM_WALK => {
             // sp: [drift, volatility, start_value, innov_dist, innov_param]
@@ -340,6 +356,7 @@ pub(crate) fn dispatch_generator(
                 (sp[2], sp[3]),
                 (sp[4], sp[5]),
                 sp[6] as usize,
+                shared,
                 seed,
             );
         }
@@ -372,7 +389,7 @@ pub(crate) fn dispatch_generator(
                 discount: (sp[9], sp[10]),
                 decimals: sp[11] as i32,
             };
-            covariates::price(out, &ranges, seed);
+            covariates::price(out, &ranges, shared, seed);
         }
         GEN_SCHEDULE => {
             // sp: [period, segments_lo, segments_hi, peak_lo, peak_hi,

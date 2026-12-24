@@ -1,6 +1,6 @@
 [project]
 name = "synforecast"
-version = "0.2.0"
+version = "0.3.0"
 description = "Fast synthetic time series for testing, augmentation, and pretraining"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -193,6 +193,8 @@ ignore = [
 # Benchmark scripts import after warnings/env setup (E402) and time
 # immediately-invoked lambdas that close over loop variables (B023).
 "benchmarks/*" = ["E402", "B023"]
+# Mechanisms share one interface, of which not every one needs every argument.
+"synforecast/groups/*" = ["ARG002"]
 
 [tool.coverage.run]
 source = ["synforecast"]

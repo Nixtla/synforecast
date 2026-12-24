@@ -1,5 +1,6 @@
 """The values a series can take, and how changed values return to them."""
 
+from functools import cached_property
 from typing import Any, Literal, get_args
 
 import numpy as np
@@ -86,7 +87,13 @@ class Support(BaseModel):
         """The support of a series multiplied by ``factor > 0``."""
         return Support(**{k: v * factor for k, v in self.model_dump().items()})
 
-    @property
+    @cached_property
+    def native(self) -> tuple[float, float, float]:
+        """The bounds and the step as native kernels take them: NaN without a
+        step."""
+        return (*self.bounds, np.nan if self.step is None else self.step)
+
+    @cached_property
     def continuous(self) -> "Support":
         """The same bounds without the grid: what a forecast of a series can be."""
         return Support(low=self.low, high=self.high)
@@ -107,8 +114,10 @@ class Support(BaseModel):
     def project(self, x: np.ndarray) -> np.ndarray:
         """The nearest values of the support. Keeps NaN, and leaves values that
         are in the support as they are."""
-        if self.low is not None or self.high is not None:
-            x = np.clip(x, *self.bounds)
+        if self.low is not None:
+            x = np.maximum(x, self.low)
+        if self.high is not None:
+            x = np.minimum(x, self.high)
         return x if self.step is None else self._from_cells(np.round(self._cells(x)))
 
     def round_randomly(self, x: np.ndarray, rng: np.random.Generator) -> np.ndarray:
