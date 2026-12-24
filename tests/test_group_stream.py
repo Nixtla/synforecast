@@ -15,7 +15,8 @@ EXPECTED = (
     9,
     -3,
     [1, 0, 2, 3],
-    -0.46579496535361564,
+    # Its logarithm and cosine round differently from one platform to another
+    pytest.approx(-0.46579496535361564, rel=1e-14, abs=0.0),
     6737705417552867328,
 )
 
