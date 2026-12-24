@@ -6,7 +6,7 @@
 
 - Covariate mechanisms in `GroupPrior`, all off by default. Every covariate
   draws from its own random stream, so a change to one leaves the others in
-  place. This changes the draws of `RegressionSpec`.
+  place.
   - `DriverSpec`: one covariate of a `RegressionSpec` pool, with its series, the
     target's response to it, how it is observed and its weight in the pool.
     `response`, `p_known_future` and `forecast` of the `RegressionSpec` hold for
@@ -15,12 +15,11 @@
     from their own units, so an event that never occurs in the calibration
     window keeps a sensible effect; `sign` fixes the direction of an effect and
     keeps the covariate out of interactions.
-  - `Response`: edge kinds, lags and distributed lags, which were fields of
-    `RegressionSpec`, and effects that anticipate a known-future covariate
+  - `Response`: edge kinds (also `vshape` and `difference`), lags and
+    distributed lags, effects that anticipate a known-future covariate
     (`p_lead`), damped oscillations (`p_oscillation`), rebounds (`p_rebound`),
     time-varying coefficients (`p_modulation`) and effects that differ from
-    event to event (`event_effect_std`). New edge kinds `vshape` and
-    `difference`.
+    event to event (`event_effect_std`).
   - `LinkedDrivers`: a pool entry of several covariates that follow a hidden
     `source`, such as a promotion that shows in a price and in a flag, or
     weather that moves several measurements. A `Link` sets how a covariate
@@ -69,24 +68,23 @@
   - `SimulationSpec(simulator=...)`: a target and covariates read off one
     simulated system, so that they, and their forecasts, agree with each other.
     `EnergySimulator` simulates the weather of a site and the load, solar power,
-    wind power or price that follows from it.
+    wind power or price that follows from it. Another domain subclasses
+    `synforecast.groups.Simulator`, at any frequency with steps of the same
+    length, and gives it a `kind` of its own.
   - Priors for a domain, `retail_prior()` for sales and `energy_prior()` for
     load, solar power, wind power or prices driven by simulated weather, observed
     through consistent forecasts or measurements. They return a complete
     `GroupPrior`. `retail_prior()` also has the number of items on promotion as a
     covariate, and `retail_prior(late_start=...)` opens stores late.
-- `GeneratorSpec(support=...)` replaces `positive`: the values a generator's
-  series can take, as a `Support` (bounds and the step of a grid) or one of
-  `'nonnegative'`, `'fraction'`, `'count'` and `'binary'`. `CoupledSpec` takes
-  no binary series, which it cannot couple. Every channel of a
-  `GroupPrior` group made from that generator keeps them after effects, noise
-  and overlays, so counts stay whole numbers and event flags stay 0 or 1.
+- `GeneratorSpec(support=...)`: the values a generator's series can take, as a
+  `Support` (bounds and the step of a grid) or one of `'nonnegative'`,
+  `'fraction'`, `'count'` and `'binary'`. `CoupledSpec` takes no binary series,
+  which it cannot couple. Every channel of a `GroupPrior` group made from that
+  generator keeps them after effects, noise and overlays, so counts stay whole
+  numbers and event flags stay 0 or 1.
   Targets on a grid are rounded up or down at random, which keeps their
   expectation; issued forecasts keep the bounds only. `sample_onto()` and
   `CovariateEffects` read the support off each series or take it as `support`.
-  Replace `positive=True` with `support='nonnegative'` or a narrower one. This
-  changes draws of the preset pools; recipes are now version 6, and earlier
-  ones are rejected by `replay()`.
 - `EventGenerator`, `StepGenerator`, `PriceGenerator` and `ScheduleGenerator`:
   covariates that people set or schedule (promotions, setpoints, prices,
   staffing), native and usable in any pool.
@@ -104,8 +102,7 @@
   to the emitted channels or, with `apply_to='drivers'`, to the latent
   series before composition so the target inherits them through its edges.
   Recipes record every configuration, seed, factor and event index, and
-  `replay()` rebuilds them; `overlays=None` draws bitwise as before, with
-  the same recipes and fingerprints. `ObservationSpec` with `Group.observe()`
+  `replay()` rebuilds them. `ObservationSpec` with `Group.observe()`
   and `GroupBatch.observe()` makes covariates unavailable (all, or per slot)
   or block-missing from a plan keyed by `(seed, group_id)`, never touching
   targets; applied after `shuffle_covariates()`, a control keeps its
@@ -129,8 +126,9 @@
   slots as `exog_{k}` columns, and past-only covariates kept, blanked or
   lagged `h` steps for tools that take future exogenous values) and a
   `shuffle_covariates()` control that works across lengths;
-  `GroupPrior.replay()` rebuilds one group from its recipe and
-  `draw_channel()` any latent channel. `GeneratorSpec` wraps a generator:
+  `GroupPrior.replay()` rebuilds one group from its recipe, also in later
+  releases with the same `RECIPE_VERSION`, and `draw_channel()` any latent
+  channel, a linked covariate before it follows its causes. `GeneratorSpec` wraps a generator:
   seed-independent native parameters are cached as a template, constructor
   randomized generators are rebuilt per draw. `probe_suite()` returns fixed
   identity, sum, nonlinear and quadratic covariate-extraction probes with
@@ -170,14 +168,14 @@
     `shuffle_covariates()` keeps every target.
 
 - `overlays=OverlayConfig(...)` on every generator: one optional spec per
-  stage (`Calendar`, `Waveform`, `Changepoints`, `Anomalies`, `Observation`,
-  `Missing`, plus `base_weight`), all exported from `synforecast`. Stages run
-  in a fixed order (base weight, calendar, waveform, changepoints, anomalies,
-  observation, missing) inside one native executor on every generation path:
-  the Rust batch kernels (in parallel), the per-series path, `SynSet`, and
-  generators with their own generation scheme. Each stage draws from its own
-  stream of the series' seeds, so switching one on never moves another and
-  no stage advances the generator's own random stream.
+  stage (`Calendar`, `Waveform`, `Changepoints`, `Anomalies`, `Halt`,
+  `Observation`, `Missing`, plus `base_weight`), all exported from
+  `synforecast`. Stages run in a fixed order (base weight, calendar, waveform,
+  changepoints, anomalies, halt, observation, missing) inside one native
+  executor on every generation path: the Rust batch kernels (in parallel), the
+  per-series path, `SynSet`, and generators with their own generation scheme.
+  Each stage draws from its own stream of the series' seeds, so switching one
+  on never moves another and no stage advances the generator's own random stream.
   - `scale="relative"` on `Changepoints`, `Anomalies`, `Calendar` and
     `Waveform`: magnitudes in standard deviations of the untouched base
     series, measured once.
@@ -291,8 +289,10 @@
   round-trips through `model_dump`/JSON to an equal spec. Integral floats are
   stored as integers, so `1`, `1.0` and `"1"` are one key and still match a
   `unique_id` upcast to float.
-- A spec's `model_copy(update=...)` validates the update like constructor
-  arguments, so an updated `generator_override` stays read-only and hashable.
+- `model_copy(update=...)` of an augmenter, `GroupPrior`, the specs it takes or
+  a `Support` validates the update like constructor arguments. An updated
+  `generator_override` stays read-only and hashable, and a changed copy equals
+  a newly built spec, with a fingerprint of its own.
 - `SynAugment.augment_single_series` validates `n_augment` (1 to 1000) like
   `FitAndSimulate`; `n_augment=0` used to return an empty list.
 - pandas output of a spec's `apply` and of every `SynAugment` method has a
@@ -327,7 +327,8 @@
 
 - **Breaking:** `Multivariatizer`, including `apply_overlays` and
   `last_recipe`. Use `GroupPrior(mechanism=CoupledSpec(...))`; recipes come
-  back with every group. Overlays are not applied inside groups yet.
+  back with every group, and `overlays=GroupOverlaySpec(...)` replaces
+  `apply_overlays=True`.
 - Python 3.10 support (end of life 2026-10-31). synforecast now requires
   Python 3.11 or newer.
 

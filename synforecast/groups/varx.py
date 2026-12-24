@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from pydantic import ConfigDict, Field, model_validator
@@ -15,7 +15,13 @@ from synforecast._numeric import (
 )
 from synforecast.groups.base import RECIPE_VERSION, _jsonable, _ok, _unit_ar1
 from synforecast.groups.containers import Group
-from synforecast.groups.mechanism import Finished, MechanismSpec, Plan
+from synforecast.groups.mechanism import (
+    Finished,
+    MechanismSpec,
+    Plan,
+    _reject_latent_overlays,
+)
+from synforecast.groups.sampling import Draft
 from synforecast.groups.series import GeneratorSpec
 
 if TYPE_CHECKING:
@@ -98,8 +104,6 @@ class VARXSpec(MechanismSpec):
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    _draws_series: ClassVar[bool] = False
-
     kind: Literal["varx"] = "varx"
     n_targets: tuple[int, int] = (2, 6)
     lag_order: int = Field(default=1, ge=1)
@@ -163,6 +167,9 @@ class VARXSpec(MechanismSpec):
         """VARX draws no generator series."""
         return []
 
+    def _check_prior(self, prior: GroupPrior) -> None:
+        _reject_latent_overlays(prior)
+
     def _plan(self, prior: GroupPrior, key: list[int], given: Any = None) -> _VARXPlan:
         rng = np.random.default_rng(key)
         frame = prior._frame(key, rng)
@@ -197,14 +204,10 @@ class VARXSpec(MechanismSpec):
         return _VARXPlan(**frame, **fields, order=rng.permutation(n_channels))
 
     def _finish(
-        self,
-        prior: GroupPrior,
-        plan: _VARXPlan,
-        series: list[np.ndarray],
-        comp: dict[str, Any] | None,
-        recipes: bool,
-        components: bool,
+        self, prior: GroupPrior, draft: Draft, recipes: bool, components: bool
     ) -> Finished | str:
+        plan = draft.plan
+        assert isinstance(plan, _VARXPlan)
         n, total, phi = plan.n, plan.total, self.exog_persistence
         shared = _unit_ar1(plan.shared_shocks, phi)
         future = _unit_ar1(plan.future_shocks, phi)

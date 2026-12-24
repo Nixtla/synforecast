@@ -20,7 +20,7 @@ df = gen.generate(n_series=10)
 
 `generate(n_series, start_id=0, n_jobs=-1)` returns a long-format DataFrame with columns `[unique_id, ds, y]`:
 - `unique_id`: integer categorical series identifier
-- `ds`: `datetime64[ns]` timestamp (or `int64` when `freq` is an integer)
+- `ds`: `datetime64` timestamp, in microseconds with pandas 3 and nanoseconds with pandas 2 (or `int64` when `freq` is an integer)
 - `y`: `float64` value
 
 The output is a pandas DataFrame by default; set `engine` to change the output library.
@@ -207,7 +207,7 @@ Defined on `BaseGenerator` (`synforecast/base.py`) and accepted by every generat
 
 `overlays` takes an `OverlayConfig` (from `synforecast` or `synforecast.overlays`) with one optional spec per stage; `None` switches a stage off. Stages run on every series in a fixed order, inside the native kernel on every generation path (native batch, per-series Python path, `SynSet`, and generators with their own generation scheme):
 
-base weight → calendar → waveform → changepoints → anomalies → observation → missing
+base weight → calendar → waveform → changepoints → anomalies → halt → observation → missing
 
 - Relative magnitudes (`scale="relative"`) are in standard deviations of the untouched base series, measured once before any stage.
 - Each stage draws from its own stream of the series' seeds, so switching one stage on never moves another, and no stage advances the generator's own random stream. With every stage off, draws are those of the generator alone.
@@ -244,6 +244,7 @@ gen = RandomWalkGenerator(
 | `waveform` | `None` | `Waveform`: a sharp-edged template with its period in steps |
 | `changepoints` | `None` | `Changepoints`: structural breaks |
 | `anomalies` | `None` | `Anomalies`: spikes, dips and level shifts |
+| `halt` | `None` | `Halt`: the signal stops and a steady state replaces it |
 | `observation` | `None` | `Observation`: saturation, quantization, sample-and-hold, frozen readings |
 | `missing` | `None` | `Missing`: missing values as NaN |
 
@@ -321,6 +322,19 @@ gen = RandomWalkGenerator(
 | `rate` | `0.1` | Share of missing steps |
 | `block_size` | `3` | Run length for `block` |
 | `seasonal_period` | `7` | Period for `seasonal` |
+
+#### Halt
+
+The signal stops at a random step. Missing values stay missing, and anomaly and changepoint labels inside the steady state are dropped.
+
+| `Halt` field | Default | Description |
+|-----------|---------|-------------|
+| `state` | `"freeze"` | `freeze` repeats the last reading, `level` holds a constant, `calm` holds the recent mean plus noise |
+| `start` | `(0.5, 0.9)` | Range of the relative stop position, drawn uniformly per series |
+| `duration` | `None` | Steps before the signal resumes; `None` lasts to the end of the series |
+| `level` | `0.0` | For `level`: the held value, from the series' minimum (0) to its maximum (1), both taken without the anomaly locations |
+| `noise` | `0.0` | For `calm`: noise in standard deviations of the series entering this stage |
+| `window` | `32` | For `calm`: steps before the stop whose mean is held |
 
 #### Observation
 
@@ -1024,7 +1038,7 @@ probability.
 | `FixedRegressionSpec` | An explicit regression on raw driver values; `probe_suite()` builds covariate-extraction probes from it |
 | `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); non-negative generators are coupled in log space and keep their own zeros; all channels targets, one target plus covariates, or lead-lag roots as covariates (`targets='followers'`) |
 | `VARXSpec` | A stable VAR panel of targets driven by shared, future-known and past-only AR(1) regressors with known effects; dense, sparse or cluster lag structures; `VARXTruth` gives the oracle forecast |
-| `SimulationSpec` | A target and covariates read off one simulated system, so that they, and the forecasts of the covariates, agree with each other; distractors come from an unrelated system. The `simulator` supplies the domain: `EnergySimulator` has the weather of a site and the load, solar power, wind power or price that follows from it |
+| `SimulationSpec` | A target and covariates read off one simulated system, so that they, and the forecasts of the covariates, agree with each other; distractors come from an unrelated system. The `simulator` supplies the domain: `EnergySimulator` has the weather of a site and the load, solar power, wind power or price that follows from it. For another domain, subclass `synforecast.groups.Simulator` with a `kind` of its own |
 
 The pool of a `RegressionSpec` holds one `DriverSpec` per covariate: its series,
 the target's response to it, and how it is observed. A bare `GeneratorSpec` is a
@@ -1046,6 +1060,7 @@ target, and `p_count`, non-negative targets observed as counts.
 from synforecast import (
     Closure,
     DriverSpec,
+    FollowerSpec,
     GeneratorSpec,
     Link,
     LinkedDrivers,
@@ -1061,8 +1076,8 @@ sales = RegressionSpec(
         LinkedDrivers(
             source=flag,
             drivers=[
-                DriverSpec(series=price, scale="relative", sign=-1),
-                DriverSpec(
+                FollowerSpec(series=price, scale="relative", sign=-1),
+                FollowerSpec(
                     series=flag,
                     scale="unit",
                     sign=1,
@@ -1096,9 +1111,10 @@ target responds to the source.
 
 The recipe tells these covariates apart. `informative` ones have an effect of
 their own, and are `confounded` if a hidden cause also reaches the target past
-them. Any covariate that causes another series the target responds to is
-`indirect`. Of those without any effect, a `proxy` shares a hidden cause with the
-target, and a `consequence` is caused by it.
+them, directly or through another covariate. Any covariate that causes another
+series the target responds to is `indirect`. Of those without any effect, a
+`proxy` shares a hidden cause with the target, and a `consequence` is caused by
+it. One without an effect or a label is a plain distractor.
 
 With `RegressionSpec(late_start=LateStart(p=0.1))` some targets open shortly
 before the forecast origin, as a new store does. Until then the target is zero or
@@ -1224,7 +1240,7 @@ generator = RegimeSwitchingGenerator(
 df = generator.generate(n_series=10)
 
 # df is a pandas DataFrame (default engine) in long format with columns:
-#   unique_id (integer categorical), ds (datetime64[ns]), y (float64)
+#   unique_id (integer categorical), ds (datetime64), y (float64)
 ```
 
 See the [`nbs/docs/generators`](https://github.com/Nixtla/synforecast/tree/main/nbs/docs/generators)

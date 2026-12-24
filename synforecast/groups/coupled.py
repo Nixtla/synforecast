@@ -15,6 +15,7 @@ from synforecast.groups.base import (
 )
 from synforecast.groups.forecasts import ForecastSpec, _draw_forecasts, _issue_row
 from synforecast.groups.mechanism import Finished, MechanismSpec, Plan
+from synforecast.groups.sampling import Draft
 from synforecast.groups.series import GeneratorSpec, _pick, default_target_pool
 from synforecast.support import BINARY, Support
 
@@ -221,14 +222,10 @@ class CoupledSpec(MechanismSpec):
         )
 
     def _finish(
-        self,
-        prior: GroupPrior,
-        plan: _CoupledPlan,
-        series: list[np.ndarray],
-        comp: dict[str, Any] | None,
-        recipes: bool,
-        components: bool,
+        self, prior: GroupPrior, draft: Draft, recipes: bool, components: bool
     ) -> Finished | str:
+        plan, series = draft.plan, draft.series
+        assert isinstance(plan, _CoupledPlan)
         b = prior.burn_in
         raw = np.stack(series)
         support = plan.base_spec.support

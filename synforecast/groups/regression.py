@@ -21,6 +21,7 @@ from synforecast.groups.base import (
 from synforecast.groups.compose import (
     Composed,
     ComposedPlan,
+    ComposedSpec,
     _term_records,
 )
 from synforecast.groups.drivers import (
@@ -43,14 +44,11 @@ from synforecast.groups.forecasts import (
     _draw_issue,
     _issue_row,
 )
-from synforecast.groups.given import _GivenBase, _rescale_truth
-from synforecast.groups.links import (
-    _HIDDEN_RESPONSE,
-    _LINK_STREAM,
-    _fill_slots,
-    _link_record,
-)
-from synforecast.groups.mechanism import Finished, MechanismSpec
+from synforecast.groups.given import _given_base, _GivenBase, _rescale_truth
+from synforecast.groups.graph import CausalGraph
+from synforecast.groups.links import _draw_graph
+from synforecast.groups.mechanism import Finished
+from synforecast.groups.sampling import Draft
 from synforecast.groups.series import (
     GeneratorSpec,
     _pick,
@@ -83,17 +81,11 @@ _LATE_STREAM = 0x6C73
 
 @dataclass(kw_only=True)
 class _RegressionPlan(ComposedPlan):
-    # The driver of every covariate, and its role
-    drivers: list[DriverSpec]
+    graph: CausalGraph
+    # Of every covariate
     roles: list[str]
-    # The covariate that a forecast of the target replaces
-    target_forecast: int | None
     count: dict[str, Any] | None
     n_inf: int
-    # Covariates the target responds to, and the row of the hidden cause of the
-    # target that others share
-    informative: set[int]
-    exposed: dict[int, int]
     # None for a given target
     target_spec: GeneratorSpec | None
     # Of the target and every covariate
@@ -107,66 +99,21 @@ class _RegressionPlan(ComposedPlan):
 
     @property
     def of_target(self) -> set[int]:
-        replaced = self.target_forecast
-        return {0} if replaced is None else {0, 1 + replaced}
+        replaced = self.graph.replaced
+        return {0} if replaced is None else {0, replaced}
 
-    def linked_requests(self) -> tuple[dict[int, int], list[int]]:
-        """The emitted channel of the target and every covariate request, and the
-        requests that linked covariates follow without a channel: the hidden
-        drivers, and the covariate a forecast of the target replaced."""
-        n_cov = len(self.roles)
+    @property
+    def informative(self) -> set[int]:
+        """The covariates that inform about the target themselves: those it
+        responds to, and a forecast of it."""
+        graph = self.graph
+        nodes = {n for n in graph.effects if n <= graph.n_covariates}
+        return {n - 1 for n in nodes | self.of_target if n}
+
+    def channels(self) -> dict[int, int]:
+        """The emitted channel of the target and every covariate with its own."""
         position = {row: channel for channel, row in enumerate(self.order)}
-        replaced = None if self.target_forecast is None else 1 + self.target_forecast
-        emitted = {r: position[r] for r in range(1 + n_cov) if r != replaced}
-        hidden = list(range(1 + n_cov, 1 + n_cov + len(self.hidden)))
-        followed = {c.parent for link in self.links.values() for c in link.causes}
-        return emitted, hidden + ([replaced] if replaced in followed else [])
-
-    def causal_labels(self, off: set[int]) -> dict[int, list[str]]:
-        """What the links of a covariate make of its relation to the target,
-        beside or instead of an effect of its own. ``off`` are the driver rows
-        without an effect.
-
-        - ``consequence``: the target causes it;
-        - ``indirect``: it causes another series that the target responds to;
-        - ``proxy``: neither, but it shares a hidden cause with the target;
-        - ``confounded``: it is informative, and such a cause also reaches the
-          target past it.
-        """
-        if not self.links:
-            return {}
-        parents = {r: [c.parent for c in k.causes] for r, k in self.links.items()}
-
-        def causes_of(request: int, without: int = -1) -> set[int]:
-            found: set[int] = set()
-            todo = [request]
-            while todo:
-                new = {p for p in parents.get(todo.pop(), ()) if p != without}
-                todo += new - found
-                found |= new
-            return found
-
-        own = {j for j in self.informative - off if j != self.target_forecast}
-        exposed = {j: 1 + row for j, row in self.exposed.items() if row not in off}
-        indirect = set().union(
-            *(causes_of(r) for r in {*(1 + j for j in own), *exposed.values()})
-        )
-        out: dict[int, list[str]] = {}
-        for j in range(len(self.roles)):
-            request, cause = 1 + j, exposed.get(j)
-            if request in self.downstream:
-                out[j] = ["consequence"]
-                continue
-            labels = ["indirect"] if request in indirect else []
-            if cause is not None and j not in own and not labels:
-                labels.append("proxy")
-            elif cause is not None and j in own:
-                around = {cause, *causes_of(cause, without=request)}
-                if around & causes_of(request):
-                    labels.append("confounded")
-            if labels:
-                out[j] = labels
-        return out
+        return {node: position[node] for node in (0, *self.graph.shown)}
 
     def base_row(self, series: list[np.ndarray]) -> np.ndarray:
         return series[0]
@@ -175,7 +122,7 @@ class _RegressionPlan(ComposedPlan):
         return series[1:]
 
 
-class RegressionSpec(MechanismSpec):
+class RegressionSpec(ComposedSpec):
     """Random structural regression of one target on sampled covariates.
 
     Per group: draw the covariate count, decide whether the group is null (no
@@ -201,7 +148,9 @@ class RegressionSpec(MechanismSpec):
     covariate as ``indirect`` if it causes another series that the target
     responds to, as ``proxy`` if it only shares a hidden cause with the target,
     and as ``consequence`` if the target causes it. An informative covariate is
-    ``confounded`` if such a hidden cause also reaches the target past it.
+    ``confounded`` if a hidden cause of it also reaches the target past it,
+    directly or through another covariate; the ``terms`` tell which. A covariate
+    that is not informative and has none of these marks is a plain distractor.
 
     A forecast of the target (``target_forecast``) carries information about
     its future on purpose: it teaches a model to use such covariates.
@@ -265,7 +214,6 @@ class RegressionSpec(MechanismSpec):
         {"forecast", "target_forecast", "p_count", "count_mean", "late_start"}
     )
 
-    _composes: ClassVar[bool] = True
     _calibrates: ClassVar[bool] = True
 
     kind: Literal["regression"] = "regression"
@@ -345,12 +293,7 @@ class RegressionSpec(MechanismSpec):
         """Every driver the target can respond to, hidden ones included."""
         return (
             *self._unlinked,
-            *(driver for entry in self._linked for driver in entry.drivers),
-            *(
-                entry.source
-                for entry in self._linked
-                if entry.p_proxy + entry.p_confounded > 0
-            ),
+            *(driver for entry in self._linked for driver in _responded(entry)),
         )
 
     def _responses(self) -> list[Response]:
@@ -402,9 +345,7 @@ class RegressionSpec(MechanismSpec):
                 if nonnegative
                 or not any(
                     isinstance(driver.response, Capacity)
-                    for driver in (
-                        entry.drivers if isinstance(entry, LinkedDrivers) else (entry,)
-                    )
+                    for driver in _responded(entry)
                 )
             )
             out[nonnegative] = (pool, list(accumulate(entry.weight for entry in pool)))
@@ -434,10 +375,17 @@ class RegressionSpec(MechanismSpec):
         picks = [bisect(weights, rng.random() * weights[-1]) for _ in range(n_cov)]
         seeds, streams = rng.seeds(1 + n_cov), rng.seeds(n_cov)
         count_seed, forecast_seed = rng.seeds(2)
-        filled = _fill_slots(
-            [pool[min(i, len(pool) - 1)] for i in picks], streams, n_inf
+        # A forecast of the target takes the place of the last informative covariate
+        replaced = target_forecast = None
+        if n_inf and self.target_forecast is not None:
+            target_forecast = _draw_forecast(
+                self.target_forecast, _Stream(forecast_seed)
+            )
+            replaced = None if target_forecast is None else n_inf
+        graph = _draw_graph(
+            [pool[min(i, len(pool) - 1)] for i in picks], streams, n_inf, replaced
         )
-        drivers, hidden = filled.drivers, filled.hidden
+        drivers = graph.drivers
         persistence = _maybe(rng, self.p_persistence, self.persistence_phi) or 0.0
         target_ar = _maybe(rng, self.p_target_ar, self.target_ar_phi) or 0.0
         multiplicative = rng.random() < self.p_multiplicative and support.nonnegative
@@ -450,44 +398,15 @@ class RegressionSpec(MechanismSpec):
         elif support.nonnegative and self.p_count > 0:
             count = _draw_count(self, _Stream(count_seed))
 
-        # A forecast of the target takes the place of the last informative covariate
-        target_forecast = None
         issued: dict[int, dict[str, Any]] = {}
-        if n_inf and self.target_forecast is not None:
-            config = _draw_forecast(self.target_forecast, _Stream(forecast_seed))
-            if config is not None:
-                target_forecast = n_inf - 1
-                issued[target_forecast] = config
-        # The linked entries with a hidden cause of the target, the covariates that
-        # share it, and the ones the target responds to itself
-        causes = [
-            entry
-            for entry in filled.linked
-            if entry.effect is not None
-            and set(entry.slots) & (set(range(n_inf)) - {target_forecast})
-        ]
-        exposed = {
-            j: n_cov + entry.cause
-            for entry in causes
-            for j in entry.slots
-            if j != target_forecast
-        }
-        causal = set(range(n_inf)) - {
-            j for entry in causes if entry.effect == "proxy" for j in entry.slots
-        }
         roles: list[str] = []
         edges: list[_TermPlan] = []
         rules: list[_TermPlan] = []
         modulators: list[tuple[GeneratorSpec, int]] = []
 
-        def respond(
-            row: int,
-            driver: _Driver,
-            role: str,
-            own: _Stream,
-            stream: tuple[int, ...],
-        ) -> None:
-            """Draw the target's response to the driver at ``row``."""
+        def respond(node: int, role: str, own: _Stream, key: tuple[int, ...]) -> None:
+            """Draw the target's response to ``node``."""
+            driver, row = drivers[node], node - 1
             response = self.response_of(driver)
             if isinstance(response, Closure):
                 level = own.uniform(*response.level)
@@ -497,39 +416,42 @@ class RegressionSpec(MechanismSpec):
                 backlog = _maybe(own, response.p_backlog, response.backlog) or 0.0
                 rules.append(_TermPlan("capacity", row, coef=ratio, backlog=backlog))
             else:
-                free = n_cov + len(hidden) + len(modulators)
+                free = len(drivers) + len(modulators)
                 terms, modulator = _draw_edge(response, driver, row, role, free, own)
-                effect = _draw_event_effect(response, driver, stream)
+                effect = _draw_event_effect(response, driver, key)
                 edges.extend(term._replace(event_effect=effect) for term in terms)
                 modulators.extend(modulator)
 
-        for j, (driver, stream) in enumerate(zip(drivers, streams, strict=True)):
-            own = _Stream(stream)
+        for j, stream in enumerate(streams):
+            node, own = 1 + j, _Stream(stream)
             # What the target causes is only known in the future if it says so
-            p_known = 0.0 if 1 + j in filled.downstream else self.p_known_future
+            p_known = 0.0 if node in graph.downstream else self.p_known_future
+            driver = drivers[node]
+            assert isinstance(driver, _Covariate)
             role, forecast = _draw_observation(self, driver, p_known, own, stream)
-            if j == target_forecast:
-                roles.append("future")
-                continue
+            if node == replaced:
+                role, forecast = "future", target_forecast
             roles.append(role)
             if forecast is not None:
                 issued[j] = forecast
-            if j in causal:
-                respond(j, driver, role, own, (stream,))
-        for entry in causes:
-            key = (streams[entry.slots[0]], _LINK_STREAM, _HIDDEN_RESPONSE)
-            own = _Stream(*key)
-            respond(n_cov + entry.cause, hidden[entry.cause].driver, "past", own, key)
+            if node in graph.effects:
+                respond(node, role, own, (stream,))
+        for node, unseen in graph.hidden.items():
+            if node in graph.effects:
+                stream_key = unseen.response_key
+                respond(node, "past", _Stream(*stream_key), stream_key)
         # A closed target stays closed whatever the capacity: apply switches last
         rules.sort(key=lambda rule: rule.kind == "switch")
         edges += _draw_interaction(
-            self, rng, {j: drivers[j] for j in sorted(causal - {target_forecast})}
+            self,
+            rng,
+            {n - 1: drivers[n] for n in range(1, 1 + n_cov) if n in graph.effects},
         )
 
         requests = [
             (target_spec, seeds[0]),
-            *((driver.series, seeds[1 + j]) for j, driver in enumerate(drivers)),
-            *((h.driver.series, h.seed) for h in hidden),
+            *((drivers[1 + j].series, seeds[1 + j]) for j in range(n_cov)),
+            *((drivers[n].series, unseen.seed) for n, unseen in graph.hidden.items()),
             *modulators,
         ]
 
@@ -541,6 +463,12 @@ class RegressionSpec(MechanismSpec):
         opening: dict[str, Any] = {}
         if late is not None:
             of_target = np.nan if late["missing"] or support.low != 0 else 0.0
+            starts = {
+                node: d
+                for node, d in sorted(drivers.items())
+                if isinstance(d, _Covariate)
+                and (d.starts_with_target or node == replaced)
+            }
             opening = {
                 "opening": late["opening"],
                 "ramp": late["ramp"] if support.low == 0 else 0,
@@ -548,15 +476,15 @@ class RegressionSpec(MechanismSpec):
                 "before": {
                     0: of_target,
                     **{
-                        1 + j: of_target if j == target_forecast else d.before_opening
-                        for j, d in enumerate(drivers)
-                        if j == target_forecast or d.starts_with_target
+                        node: of_target if node == replaced else d.before_opening
+                        for node, d in starts.items()
+                        if node <= n_cov
                     },
                 },
                 "rests": {
-                    1 + j: d.neutral
-                    for j, d in enumerate([*drivers, *(h.driver for h in hidden)])
-                    if isinstance(d, _Covariate) and d.starts_with_target
+                    node: d.neutral
+                    for node, d in starts.items()
+                    if d.starts_with_target
                 },
             }
         return _RegressionPlan(
@@ -566,31 +494,24 @@ class RegressionSpec(MechanismSpec):
             request_channels=range(1 + n_cov),
             order=order,
             issued=issued,
-            links=filled.links,
-            downstream=frozenset(filled.downstream),
+            graph=graph,
             given={} if given is None else {0: path},
             bounded=None if given is None else prior.burn_in + given.bounded,
             terms=[*edges, *rules],
             # Counts are drawn from what is composed, which has no grid
             support=support if count is None else support.continuous,
             target_seed=seeds[0],
-            scales=[_SCALE_CODES[driver.scale] for driver in drivers]
-            + [_SCALE_CODES[h.driver.scale] for h in hidden]
+            scales=[_SCALE_CODES[drivers[1 + i].scale] for i in range(len(drivers))]
             + [_SCALE_CODES["window"]] * len(modulators),
             persistence=persistence if edges else 0.0,
             target_ar=target_ar,
             composition=int(multiplicative),
             share=share,
             log_std=log_std,
-            hidden=hidden,
             modulators=modulators,
-            drivers=drivers,
             roles=roles,
-            target_forecast=target_forecast,
             count=count,
             n_inf=n_inf,
-            informative=causal | ({target_forecast} - {None}),
-            exposed=exposed,
             target_spec=target_spec if given is None else None,
             seeds=seeds,
             observed=None if given is None else given.observed,
@@ -613,15 +534,11 @@ class RegressionSpec(MechanismSpec):
         return None if plan.opening is None else _open_late(prior, plan, comp)
 
     def _finish(
-        self,
-        prior: GroupPrior,
-        plan: _RegressionPlan,
-        series: list[np.ndarray],
-        comp: Composed | None,
-        recipes: bool,
-        components: bool,
+        self, prior: GroupPrior, draft: Draft, recipes: bool, components: bool
     ) -> Finished | str:
-        assert comp is not None
+        plan, series, comp = draft.plan, draft.series, draft.composed
+        assert isinstance(plan, _RegressionPlan) and comp is not None
+        graph = plan.graph
         b, length, n_cov = prior.burn_in, plan.length, len(plan.roles)
         multiplicative = comp.composition == "multiplicative"
         parts = comp.components(slice(b, b + length)) if components else None
@@ -632,7 +549,7 @@ class RegressionSpec(MechanismSpec):
             parts["effect"] *= 1.0 if multiplicative else factor
         latent = np.vstack([target[None], *[s[None] for s in series[1 : 1 + n_cov]]])
         for j, config in plan.issued.items():
-            of_target = j == plan.target_forecast
+            of_target = 1 + j == graph.replaced
             truth = comp.expected if of_target else series[1 + j]
             _issue_row(
                 latent, 1 + j, truth, window if of_target else b, plan, b, config
@@ -643,15 +560,14 @@ class RegressionSpec(MechanismSpec):
         channels, out_roles, position = prior._emit(latent, roles, plan.order, length)
         if not recipes:
             return Finished(channels, out_roles, {}, parts)
-        emitted, hidden = plan.linked_requests() if plan.links else ({}, [])
-        # Rows of capacities that turned out to have no effect
+        emitted = plan.channels()
+        # Nodes with a capacity that turned out to have no effect
         off = {
-            term.driver
+            1 + term.driver
             for term, reference in zip(plan.terms, comp.reference, strict=True)
             if term.kind == "capacity" and not np.isfinite(reference)
         }
-        labels = plan.causal_labels(off)
-        informative = [j in plan.informative and j not in off for j in range(n_cov)]
+        labels, effective = graph.labels(off), plan.informative
         entries: list[dict[str, Any]] = [
             {
                 "channel": position[0],
@@ -662,22 +578,24 @@ class RegressionSpec(MechanismSpec):
             }
         ]
         for j in range(n_cov):
+            node = 1 + j
+            driver = graph.drivers[node]
             entry = {
-                "channel": position[1 + j],
+                "channel": position[node],
                 "role": plan.roles[j],
                 "kind": "covariate",
-                "informative": informative[j],
-                "spec": plan.drivers[j].series.describe(),
-                "seed": plan.seeds[1 + j],
+                "informative": j in effective and node not in off,
+                "spec": driver.series.describe(),
+                "seed": plan.seeds[node],
                 "calibration_mean": float(comp.cal_mean[j]),
                 "calibration_std": float(comp.cal_std[j]),
             }
-            if plan.drivers[j].scale != "window":
-                entry["scale"] = plan.drivers[j].scale
-            entry.update(dict.fromkeys(labels.get(j, ()), True))
-            if 1 + j in plan.links:
-                entry["link"] = _link_record(plan.links[1 + j], emitted, hidden)
-            if j == plan.target_forecast:
+            if driver.scale != "window":
+                entry["scale"] = driver.scale
+            entry.update(dict.fromkeys(labels.get(node, ()), True))
+            if node in graph.links:
+                entry["link"] = graph.describe(node, emitted)
+            if node == graph.replaced:
                 entry = {k: entry[k] for k in ("channel", "role", "informative")}
                 entry["kind"] = "target_forecast"
             if j in plan.issued:
@@ -707,14 +625,13 @@ class RegressionSpec(MechanismSpec):
             "requested_log_std": plan.log_std if multiplicative else None,
             "realized": comp.realized,
         }
-        if hidden:
+        if unshown := graph.unshown:
             recipe["hidden"] = []
-            for request in hidden:
-                series_spec, seed = plan.requests[request]
-                record = {"spec": series_spec.describe(), "seed": seed}
-                if request in plan.links:
-                    link = plan.links[request]
-                    record["link"] = _link_record(link, emitted, hidden)
+            for node in unshown:
+                series_spec, seed = plan.requests[node]
+                record: dict[str, Any] = {"spec": series_spec.describe(), "seed": seed}
+                if node in graph.links:
+                    record["link"] = graph.describe(node, emitted)
                 recipe["hidden"].append(record)
         if any(plan.scales):
             recipe["unit_effect_scale"] = comp.unit_scale
@@ -737,11 +654,38 @@ class RegressionSpec(MechanismSpec):
             _rescale_truth(recipe, factor, not multiplicative)
         return Finished(channels, out_roles, recipe, parts)
 
+    def _given_bases(
+        self, prior: GroupPrior, series: Sequence[np.ndarray], support: Support | None
+    ) -> list[_GivenBase]:
+        bases = []
+        for i, values in enumerate(series):
+            base = _given_base(values, prior.horizon, prior.burn_in, support)
+            if isinstance(base, str):
+                raise ValueError(f"series {i} needs {base}")
+            bases.append(base)
+        return bases
+
+    def _covariates(
+        self, prior: GroupPrior, recipe: dict[str, Any]
+    ) -> tuple[dict[int, np.ndarray], list[np.ndarray]]:
+        key = [recipe["seed"], recipe["group_id"], recipe["attempt"]]
+        plan = self._plan(prior, key)
+        (draft,) = self._draw(prior, recipe["seed"], [plan], 1)
+        if draft.error is not None:
+            raise ValueError(draft.error)
+        stop = prior.burn_in + plan.length
+        return (
+            {c: draft.series[n][:stop] for n, c in plan.channels().items() if n},
+            [draft.series[n][:stop] for n in plan.graph.unshown],
+        )
+
     def _supports(self, plan: _RegressionPlan) -> list[Support]:
         target = plan.support if plan.count is None else COUNT
-        out = plan.channel_supports(target, [driver.series for driver in plan.drivers])
-        if plan.target_forecast is not None:
-            out[1 + plan.target_forecast] = target.continuous
+        graph = plan.graph
+        series = [graph.drivers[1 + j].series for j in range(graph.n_covariates)]
+        out = plan.channel_supports(target, series)
+        if graph.replaced is not None:
+            out[graph.replaced] = target.continuous
         return out
 
     def _made(self, plan: _RegressionPlan) -> set[int]:
@@ -751,20 +695,28 @@ class RegressionSpec(MechanismSpec):
         return plan.informative
 
     def _request_kinds(self, plan: _RegressionPlan) -> list[str]:
-        n_cov = len(plan.roles)
+        n_cov, informative = len(plan.roles), plan.informative
         return [
             "target",
             # What follows the target gets its events from it
             *(
                 "hidden"
-                if 1 + j in plan.downstream
+                if 1 + j in plan.graph.downstream
                 else "informative"
-                if j in plan.informative
+                if j in informative
                 else "covariate"
                 for j in range(n_cov)
             ),
             *["hidden"] * (len(plan.requests) - 1 - n_cov),
         ]
+
+
+def _responded(entry: DriverSpec | LinkedDrivers) -> tuple[_Driver, ...]:
+    """The drivers of a pool entry that the target can respond to."""
+    if isinstance(entry, DriverSpec):
+        return (entry,)
+    exposed = entry.p_proxy + entry.p_confounded > 0
+    return (*entry.drivers, *((entry.source,) if exposed else ()))
 
 
 def _draw_event_effect(

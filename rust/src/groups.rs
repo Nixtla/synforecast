@@ -481,6 +481,14 @@ impl Cause<'_> {
             }
             return;
         };
+        // Ties at the threshold below would leave some steps at 0, and drop some at 1
+        if self.event_share <= 0.0 {
+            return;
+        }
+        if self.event_share >= 1.0 {
+            active.fill(1.0);
+            return;
+        }
         let (x, seen) = self.signal(edge, known);
         if x.iter().all(|v| *v == 0.0) {
             return;
@@ -740,8 +748,9 @@ pub struct ComposeOutput {
 /// share of the distance to the rest level that is kept. A capacity caps the
 /// target at `coef` times the driver; with `calibrate` both sides are first
 /// expressed relative to their calibration-window means. The share `backlog` of
-/// what a capacity cuts off waits, and adds to the next step. While a switch
-/// closes the target, whatever its place, nothing that waits is served or joins.
+/// what a capacity cuts off waits, and adds to the next step, as far as the
+/// capacities before it leave room. While a switch closes the target, whatever
+/// its place, nothing that waits is served or joins.
 /// Returns the reference of every rule; with `known` they are given.
 fn apply_rules(
     input: &ComposeInput,
@@ -757,6 +766,8 @@ fn apply_rules(
     let switches: Vec<&Term> = input.terms.iter().filter(is_switch).collect();
     let closed = |term: &Term, t: usize| shifted(row(term), t, term.lag, term.lead) > 0.0;
     let mut reference = vec![f64::NAN; input.terms.len()];
+    // The lowest limit of the capacities so far, at every step
+    let mut ceiling = Vec::new();
     for (i, (r, term)) in reference.iter_mut().zip(input.terms).enumerate() {
         match term.kind {
             KIND_SWITCH => {
@@ -791,8 +802,9 @@ fn apply_rules(
                     }
                     units *= my / mx;
                 }
+                ceiling.resize(t_len, f64::INFINITY);
                 let mut waiting = 0.0;
-                for (t, v) in y.iter_mut().enumerate() {
+                for (t, (v, ceiling)) in y.iter_mut().zip(&mut ceiling).enumerate() {
                     if t == input.opening {
                         waiting = 0.0;
                     }
@@ -803,9 +815,10 @@ fn apply_rules(
                         (f64::NEG_INFINITY, f64::INFINITY)
                     };
                     let limit = (units * shifted(x, t, term.lag, term.lead)).max(low);
+                    *ceiling = limit.min(*ceiling);
                     if term.backlog > 0.0 && !switches.iter().any(|s| closed(s, t)) {
                         let wanted = *v + waiting;
-                        *v = wanted.min(limit).min(high);
+                        *v = wanted.min(*ceiling).min(high);
                         waiting = term.backlog * (wanted - *v);
                     } else {
                         *v = v.min(limit);
@@ -1418,24 +1431,45 @@ mod tests {
     fn unmet_demand_waits() {
         let base = [5.0, 5.0, 1.0, 1.0, 1.0, 1.0];
         let capacity = [3.0; 6];
-        let run = |backlog: f64, high: f64| {
+        let run = |backlog: f64| {
             let terms = [Term {
                 backlog,
                 ..term(KIND_CAPACITY)
             }];
-            let input = ComposeInput {
-                support: Support { high, ..REAL },
-                ..fixed(&base, &capacity, &terms)
-            };
-            compose(&input, 1, false).y
+            compose(&fixed(&base, &capacity, &terms), 1, false).y
         };
-        let none = f64::INFINITY;
-        assert_eq!(run(0.0, none), vec![3.0, 3.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(run(0.0), vec![3.0, 3.0, 1.0, 1.0, 1.0, 1.0]);
         // Everything that waits is served in the end.
-        assert_eq!(run(1.0, none), vec![3.0, 3.0, 3.0, 3.0, 1.0, 1.0]);
+        assert_eq!(run(1.0), vec![3.0, 3.0, 3.0, 3.0, 1.0, 1.0]);
         // Half of what waits gives up at every step.
-        assert_eq!(run(0.5, none), vec![3.0, 3.0, 2.5, 1.0, 1.0, 1.0]);
-        assert!(run(1.0, 2.0).iter().all(|v| *v <= 2.0));
+        assert_eq!(run(0.5), vec![3.0, 3.0, 2.5, 1.0, 1.0, 1.0]);
+        // Nor does what waits take the target past its upper bound.
+        let terms = [Term {
+            backlog: 1.0,
+            ..term(KIND_CAPACITY)
+        }];
+        let input = ComposeInput {
+            support: Support { high: 2.0, ..REAL },
+            ..fixed(&[2.0, 2.0, 0.0, 0.0], &[1.0, 3.0, 3.0, 3.0], &terms)
+        };
+        assert_eq!(compose(&input, 1, false).y, vec![1.0, 2.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn queued_demand_stays_below_every_capacity() {
+        let drivers = [3.0, 1.0, 1.0, 4.0, 2.0, 2.0, 2.0, 2.0];
+        let run = |backlogs: [f64; 2]| {
+            let terms = [0, 1].map(|driver| Term {
+                driver,
+                backlog: backlogs[driver],
+                ..term(KIND_CAPACITY)
+            });
+            compose(&fixed(&[5.0, 1.0, 1.0, 1.0], &drivers, &terms), 1, false).y
+        };
+        // What the second one holds is served once the first leaves room
+        assert_eq!(run([0.0, 1.0]), vec![2.0, 1.0, 1.0, 2.0]);
+        assert_eq!(run([1.0, 1.0]), vec![2.0, 1.0, 1.0, 2.0]);
+        assert_eq!(run([0.0, 0.0]), vec![2.0, 1.0, 1.0, 1.0]);
     }
 
     #[test]
@@ -1734,6 +1768,27 @@ mod tests {
         let long = events(vec![cause(&ramp, Some(half), 0.1)], 10);
         assert_eq!(long, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(events(vec![cause(&[2.0; 10], edge(), 0.2)], 10), [0.0; 10]);
+    }
+
+    #[test]
+    fn linked_events_can_be_none_or_all_steps() {
+        let edge = || Some(term(KIND_LINEAR));
+        let flag = [0.0, 1.0, 0.0, 0.0];
+        for parent in [[0.0, 0.0, 1.0, 1.0], [2.0; 4]] {
+            for known in [3, 4] {
+                let run = |share| events(vec![cause(&parent, edge(), share)], known);
+                assert_eq!(run(0.0), [0.0; 4]);
+                assert_eq!(run(1.0), [1.0; 4]);
+            }
+            // The events of other causes stay
+            let causes = vec![cause(&flag, None, 0.0), cause(&parent, edge(), 0.0)];
+            assert_eq!(events(causes, 4), [0.0, 0.0, 1.0, 0.0]);
+        }
+        // Events are taken as they are, whatever the share
+        assert_eq!(
+            events(vec![cause(&flag, None, 1.0)], 4),
+            [0.0, 0.0, 1.0, 0.0]
+        );
     }
 
     #[test]

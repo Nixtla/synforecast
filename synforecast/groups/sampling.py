@@ -1,22 +1,22 @@
-"""Draw the series of planned groups in batches, and compose their targets."""
+"""Draw the series of planned groups in batches."""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from synforecast._lib import groups as _rs_groups
-from synforecast.groups.base import _DRAW_ERRORS, _ok, _window_stats
-from synforecast.groups.compose import Composed, compose
-from synforecast.groups.mechanism import Plan
+from synforecast.groups.base import _DRAW_ERRORS, _ok
 from synforecast.groups.overlays import overlay_latent
 from synforecast.groups.series import _native_params
 
 if TYPE_CHECKING:
+    from synforecast.groups.compose import Composed
+    from synforecast.groups.mechanism import Plan
     from synforecast.groups.prior import GroupPrior
 
 # A plan's index and one of its requests
@@ -31,6 +31,7 @@ class Draft:
     series: list[Any] = field(default_factory=list)
     # Whether the generator of a series returned its noise fallback
     fallbacks: list[bool] = field(default_factory=list)
+    # The target of a regression
     composed: Composed | None = None
     # For a target that starts late: the paths as they were drawn, which set every
     # scale; those of followers before they followed; and, for requests that are
@@ -42,50 +43,6 @@ class Draft:
     error: str | None = None
 
 
-def draw_groups(
-    prior: GroupPrior, seed: int, plans: Sequence[Plan], workers: int
-) -> list[Draft]:
-    """Every series the plans request, and the targets of regressions."""
-    drafts = draw_plans(prior, plans, workers)
-    mech = prior.mechanism
-    if prior.overlays is not None and prior.overlays.apply_to == "drivers":
-        for draft in drafts:
-            if draft.error is None:
-                try:
-                    latent = overlay_latent(prior, seed, draft.plan, draft.series)
-                except _DRAW_ERRORS as exc:
-                    latent = f"overlays: {exc}"
-                if isinstance(latent, str):
-                    draft.error = latent
-                else:
-                    draft.series = latent
-                    _overlay_seen(prior, draft)
-    if not mech._composes:
-        return drafts
-    ready = [draft for draft in drafts if draft.error is None]
-    composed = compose(
-        [draft.plan for draft in ready],  # type: ignore[misc]
-        [draft.series for draft in ready],
-        [draft.seen for draft in ready],
-        burn_in=prior.burn_in,
-        tail=prior._tail,
-        calibrate=mech._calibrates,
-        workers=workers,
-    )
-    for draft, comp in zip(ready, composed, strict=True):
-        draft.composed = comp
-        if not comp.ok:
-            draft.error = "composed target not finite or too large"
-            continue
-        try:
-            draft.error = mech._observe(prior, draft.plan, comp)
-        except _DRAW_ERRORS as exc:
-            draft.error = f"target: {exc}"
-    if any(draft.plan.downstream for draft in ready):
-        _draw_consequences(prior, drafts, workers)
-    return drafts
-
-
 def draw_plans(prior: GroupPrior, plans: Sequence[Plan], workers: int) -> list[Draft]:
     """Draw every series every plan requests, those that follow another one
     after it. Those that follow the target are drawn on their own here."""
@@ -95,73 +52,66 @@ def draw_plans(prior: GroupPrior, plans: Sequence[Plan], workers: int) -> list[D
     ]
     first: list[_Slot] = []
     for i, plan in enumerate(plans):
+        graph = plan.graph
+        # Events that follow others are drawn once those are known
+        later = graph.links.keys() - graph.downstream if graph else ()
         for request, (spec, _) in enumerate(plan.requests):
             if request in plan.given:
                 drafts[i].series[request] = plan.given[request]
-            elif (
-                request not in plan.links
-                or request in plan.downstream
-                or not spec.joins_events
-            ):
+            elif request not in later or not spec.joins_events:
                 first.append((i, request))
     _draw_requests(prior, drafts, first, workers)
-    links = [plan.links.keys() - plan.downstream for plan in plans]
-    _follow(prior, drafts, links, workers)
+    follow_causes(prior, drafts, workers)
     return drafts
 
 
-def _draw_consequences(prior: GroupPrior, drafts: list[Draft], workers: int) -> None:
-    """Let the covariates that follow the target do so."""
-    bases = [draft.series[0] for draft in drafts]
+def overlay_drafts(prior: GroupPrior, seed: int, drafts: Sequence[Draft]) -> None:
+    """Add shared events to the drawn series, if the prior has them there."""
+    if prior.overlays is None or prior.overlays.apply_to != "drivers":
+        return
     for draft in drafts:
-        plan, comp = draft.plan, draft.composed
-        if plan.downstream and draft.error is None:
-            assert comp is not None
-            # The steps that only leads read have no target
-            stop = prior.burn_in + plan.length
-            target = np.array(comp.target)
-            target[stop:] = target[stop - 1]
-            draft.series[0] = target
-            if plan.opening is not None and plan.support.low == 0:
-                # Nothing follows what was never sold
-                draft.seen[0] = target.copy()
-                draft.seen[0][: prior.burn_in + plan.opening] = 0.0
-    _follow(prior, drafts, [draft.plan.downstream for draft in drafts], workers)
-    for draft, base in zip(drafts, bases, strict=True):
-        draft.series[0] = base
-        draft.seen.pop(0, None)
-        comp = draft.composed
-        if draft.error is None and comp is not None:
-            for request in draft.plan.downstream:
-                stats = _window_stats(draft.series[request], prior.burn_in)
-                comp.cal_mean[request - 1], comp.cal_std[request - 1] = stats
+        if draft.error is not None:
+            continue
+        try:
+            latent = overlay_latent(prior, seed, draft.plan, draft.series)
+        except _DRAW_ERRORS as exc:
+            latent = f"overlays: {exc}"
+        if isinstance(latent, str):
+            draft.error = latent
+        else:
+            draft.series = latent
+            _overlay_seen(prior, draft)
 
 
-def _follow(
+def follow_causes(
     prior: GroupPrior,
-    drafts: list[Draft],
-    links: Sequence[Iterable[int]],
+    drafts: Sequence[Draft],
     workers: int,
+    targets: Sequence[np.ndarray | None] | None = None,
 ) -> None:
-    """Let the requests in ``links``, per plan, follow their causes, each after
-    the ones it follows. With a target that starts late they do so twice: as they
-    are drawn, for every scale, and with what rests until the opening at rest."""
+    """Let the series that follow others do so, each after the ones it follows.
+    With ``targets``, those of the groups as they are observed, it is the turn of
+    the series that follow the target; without, of all others. With a target that
+    starts late they do so twice: as they are drawn, for every scale, and with what
+    rests until the opening at rest."""
     waves: dict[int, list[_Slot]] = defaultdict(list)
     for i, draft in enumerate(drafts):
-        if chosen := set(links[i]):
-            for request, depth in draft.plan.depths().items():
-                if request in chosen:
-                    waves[depth].append((i, request))
+        graph = draft.plan.graph
+        if graph is not None and draft.error is None:
+            for node, depth in graph.depth.items():
+                if (node in graph.downstream) == (targets is not None):
+                    waves[depth].append((i, node))
     for depth in sorted(waves):
-        _follow_causes(prior, drafts, waves[depth], workers)
+        _follow_wave(prior, drafts, waves[depth], workers, targets)
     late = [d for d in drafts if d.plan.opening is not None and d.error is None]
     for draft in late:
-        for request in draft.plan.rests.keys() - draft.plan.links.keys():
+        assert draft.plan.graph is not None
+        for request in draft.plan.rests.keys() - draft.plan.graph.links.keys():
             if request not in draft.seen:
                 _rest(prior, draft, request)
     for depth in sorted(waves):
         slots = [slot for slot in waves[depth] if _follows_late(drafts[slot[0]], slot)]
-        _follow_causes(prior, drafts, slots, workers, late=True)
+        _follow_wave(prior, drafts, slots, workers, targets, late=True)
         for i, request in waves[depth]:
             if request in drafts[i].plan.rests and drafts[i].error is None:
                 _rest(prior, drafts[i], request)
@@ -178,7 +128,9 @@ def _follow(
 
 def _follows_late(draft: Draft, slot: _Slot) -> bool:
     """Whether a request follows one that is not seen as it was drawn."""
-    return any(c.parent in draft.seen for c in draft.plan.links[slot[1]].causes)
+    graph = draft.plan.graph
+    assert graph is not None
+    return any(c.parent in draft.seen for c in graph.links[slot[1]].causes)
 
 
 def _rest(prior: GroupPrior, draft: Draft, request: int) -> None:
@@ -203,11 +155,12 @@ def _overlay_seen(prior: GroupPrior, draft: Draft) -> None:
         draft.seen[request] = changed
 
 
-def _follow_causes(
+def _follow_wave(
     prior: GroupPrior,
-    drafts: list[Draft],
-    slots: Iterable[_Slot],
+    drafts: Sequence[Draft],
+    slots: Sequence[_Slot],
     workers: int,
+    targets: Sequence[np.ndarray | None] | None,
     late: bool = False,
 ) -> None:
     """Let requests whose causes are complete follow them; with ``late``, as
@@ -218,19 +171,20 @@ def _follow_causes(
     events: list[tuple] = []
     for i, request in slots:
         draft = drafts[i]
-        if draft.error is not None:
-            continue
         plan = draft.plan
-        link, spec = plan.links[request], plan.requests[request][0]
+        if draft.error is not None or plan.graph is None:
+            continue
+        link, spec = plan.graph.links[request], plan.requests[request][0]
         # Nothing before the origin depends on what comes after it
         known = plan.total if plan.origin is None else prior.burn_in + plan.origin
         series = draft.series
         if draft.drawn:
             series = [draft.drawn.get(r, x) for r, x in enumerate(series)]
-        causes = link.native(series, draft.seen if late else None)
+        target = None if targets is None else targets[i]
+        causes = link.native(series, target, draft.seen if late else None)
         if spec.joins_events:
             flags.append((i, request))
-            events.append((causes, plan.total, known))
+            events.append((causes, plan.total, known, link.share))
         else:
             if plan.opening is not None and not late:
                 draft.own[request] = series[request]
@@ -247,11 +201,10 @@ def _follow_causes(
             else:
                 drafts[i].series[request] = path
     if flags:
-        active = _rs_groups.linked_events(events, workers)
+        active = _rs_groups.linked_events([e[:3] for e in events], workers)
         joined: dict[_Slot, tuple[np.ndarray, float]] = {}
         start = 0
-        for slot, (_, total, _) in zip(flags, events, strict=True):
-            share = drafts[slot[0]].plan.links[slot[1]].share
+        for slot, (_, total, _, share) in zip(flags, events, strict=True):
             joined[slot] = (active[start : start + total], share)
             start += total
         first = [(drafts[i].series[r], drafts[i].fallbacks[r]) for i, r in flags]
@@ -265,7 +218,7 @@ def _follow_causes(
 
 def _draw_requests(
     prior: GroupPrior,
-    drafts: list[Draft],
+    drafts: Sequence[Draft],
     requests: list[_Slot],
     workers: int,
     events: dict[_Slot, tuple[np.ndarray, float]] | None = None,

@@ -18,7 +18,8 @@ import numpy as np
 
 from synforecast._lib import groups as _rs_groups
 from synforecast.groups.base import _Stream, _unit_ar1
-from synforecast.groups.simulation import Calendar, Response, Simulator, System
+from synforecast.groups.simulation import Clock, Simulator, System, SystemResponse
+from synforecast.presets import _steps_per_day
 from synforecast.support import FRACTION, NONNEGATIVE, REAL, Support
 
 EnergyTarget = Literal["load", "solar", "wind", "price"]
@@ -75,15 +76,13 @@ class Site:
     latitude: float
 
 
-def draw_weather(rng: np.random.Generator, calendar: Calendar) -> Weather:
+def draw_weather(rng: np.random.Generator, clock: Clock) -> Weather:
     """Weather of a random site."""
-    n = calendar.hour.shape[0]
+    n = clock.hour.shape[0]
     north = rng.random() < 0.75
     latitude = float(rng.uniform(25.0, 60.0) if north else rng.uniform(-45.0, -10.0))
-    declination = np.deg2rad(23.45) * np.sin(
-        _TAU * (284.0 + calendar.day_of_year) / 365.0
-    )
-    angle = np.deg2rad(15.0 * (calendar.hour - 12.0))
+    declination = np.deg2rad(23.45) * np.sin(_TAU * (284.0 + clock.day_of_year) / 365.0)
+    angle = np.deg2rad(15.0 * (clock.hour - 12.0))
     lat = np.deg2rad(latitude)
     elevation = np.clip(
         np.sin(lat) * np.sin(declination)
@@ -95,15 +94,13 @@ def draw_weather(rng: np.random.Generator, calendar: Calendar) -> Weather:
     clear_sky = np.where(elevation > 0.01, 1098.0 * safe * np.exp(-0.057 / safe), 0.0)
 
     warmest = 200.0 if north else 20.0
-    season = np.cos(
-        _TAU * (calendar.day_of_year + calendar.hour / 24.0 - warmest) / 365.0
-    )
+    season = np.cos(_TAU * (clock.day_of_year + clock.hour / 24.0 - warmest) / 365.0)
     phi = {
         "cloud": float(rng.uniform(0.85, 0.97)),
         "temperature": float(rng.uniform(0.95, 0.99)),
         "wind": float(rng.uniform(0.85, 0.97)),
     }
-    cloud_z = _unit_ar1(rng.standard_normal(n), calendar.per_step(phi["cloud"]))
+    cloud_z = _unit_ar1(rng.standard_normal(n), clock.per_step(phi["cloud"]))
     site = Site(
         clear_sky=clear_sky,
         cloud_gain=float(rng.uniform(1.5, 3.0)),
@@ -119,15 +116,15 @@ def draw_weather(rng: np.random.Generator, calendar: Calendar) -> Weather:
     warmest_hour = float(rng.uniform(13.0, 16.0))
     cloud = _logistic(site.cloud_gain * cloud_z + site.cloud_mean)
     # Clouds damp the daily temperature cycle
-    diurnal = np.cos(_TAU * (calendar.hour - warmest_hour) / 24.0) * (1 - 0.45 * cloud)
+    diurnal = np.cos(_TAU * (clock.hour - warmest_hour) / 24.0) * (1 - 0.45 * cloud)
     temperature = (
         mean
         + yearly * season
         + daily * diurnal
         + synoptic
-        * _unit_ar1(rng.standard_normal(n), calendar.per_step(phi["temperature"]))
+        * _unit_ar1(rng.standard_normal(n), clock.per_step(phi["temperature"]))
     )
-    wind_z = _unit_ar1(rng.standard_normal(n), calendar.per_step(phi["wind"]))
+    wind_z = _unit_ar1(rng.standard_normal(n), clock.per_step(phi["wind"]))
     record = {
         "latitude": latitude,
         "cloud_gain": site.cloud_gain,
@@ -143,8 +140,10 @@ def draw_weather(rng: np.random.Generator, calendar: Calendar) -> Weather:
     return Weather(record, cloud_z, temperature, wind_z, site)
 
 
-def _daily_profile(rng: np.random.Generator, hour: np.ndarray) -> np.ndarray:
+def _daily_profile(rng: np.random.Generator, clock: Clock) -> np.ndarray:
     """A smooth daily profile with a night trough, standardized over a day."""
+    # Every day has the same hours
+    hour = clock.hour[: round(24.0 / clock.step_hours)]
     grid = np.arange(96) * 0.25
     out, ref = np.zeros_like(hour), np.zeros_like(grid)
     trough = float(rng.uniform(2.0, 5.0))
@@ -154,27 +153,28 @@ def _daily_profile(rng: np.random.Generator, hour: np.ndarray) -> np.ndarray:
     for k, size, phase in waves:
         out += size * np.cos(_TAU * k * (hour - phase) / 24.0)
         ref += size * np.cos(_TAU * k * (grid - phase) / 24.0)
-    return (out - ref.mean()) / max(float(ref.std()), 1e-9)
+    day = (out - ref.mean()) / max(float(ref.std()), 1e-9)
+    return np.resize(day, clock.hour.shape)
 
 
-class LoadResponse(Response):
+class LoadResponse(SystemResponse):
     """Demand: a day-type profile raised by heating and cooling degrees."""
 
     informative = frozenset({"temperature"})
     support = NONNEGATIVE
 
-    def __init__(self, rng: np.random.Generator, calendar: Calendar) -> None:
-        workday = _daily_profile(rng, calendar.hour)
-        weekend = 0.5 * workday + 0.5 * _daily_profile(rng, calendar.hour)
+    def __init__(self, rng: np.random.Generator, clock: Clock) -> None:
+        workday = _daily_profile(rng, clock)
+        weekend = 0.5 * workday + 0.5 * _daily_profile(rng, clock)
         amplitude = float(rng.uniform(0.1, 0.35))
         saturday, sunday = float(rng.uniform(0.8, 0.97)), float(rng.uniform(0.7, 0.93))
         level = np.select(
-            [calendar.weekday == 5, calendar.weekday == 6], [saturday, sunday], 1.0
+            [clock.weekday == 5, clock.weekday == 6], [saturday, sunday], 1.0
         )
-        profile = np.where(calendar.weekday >= 5, weekend, workday)
+        profile = np.where(clock.weekday >= 5, weekend, workday)
         self._base = level * np.maximum(1.0 + amplitude * profile, 0.05)
         half_life = float(np.exp(rng.uniform(0.0, np.log(24.0))))
-        self._inertia = 0.5 ** (24.0 / calendar.steps_per_day / half_life)
+        self._inertia = 0.5 ** (clock.step_hours / half_life)
         heating_below = float(rng.uniform(12.0, 18.0))
         cooling_above = heating_below + float(rng.uniform(0.0, 6.0))
         # Every site reacts to heat, cold or both
@@ -205,7 +205,7 @@ class LoadResponse(Response):
         return self._base * (1.0 + response)
 
 
-class SolarResponse(Response):
+class SolarResponse(SystemResponse):
     """Photovoltaic output as a share of inverter capacity."""
 
     informative = frozenset({"irradiance", "cloud", "temperature"})
@@ -227,7 +227,7 @@ class SolarResponse(Response):
         return np.clip(power, 0.0, 1.0)
 
 
-class WindResponse(Response):
+class WindResponse(SystemResponse):
     """Wind output as a share of capacity: a smooth curve with a cut-out."""
 
     informative = frozenset({"wind_speed"})
@@ -249,7 +249,7 @@ class WindResponse(Response):
         return power * _logistic((r["cut_out"] - speed) / 0.5)
 
 
-class NetLoadResponse(Response):
+class NetLoadResponse(SystemResponse):
     """Load net of the site's own solar generation, which can be negative."""
 
     informative = LoadResponse.informative | {"irradiance", "cloud"}
@@ -267,7 +267,7 @@ class NetLoadResponse(Response):
         return self._load(weather) - self._share * self._solar(weather)
 
 
-class PriceResponse(Response):
+class PriceResponse(SystemResponse):
     """Price: a convex supply curve on load net of wind and solar."""
 
     informative = frozenset({"load", "renewables", "wind_speed"})
@@ -277,16 +277,18 @@ class PriceResponse(Response):
     def __init__(
         self,
         rng: np.random.Generator,
-        calendar: Calendar,
+        clock: Clock,
         weather: Weather,
         burn_in: int,
     ) -> None:
-        self._load = LoadResponse(rng, calendar)
+        self._load = LoadResponse(rng, clock)
         self._solar = SolarResponse(rng)
         self._wind = WindResponse(rng)
         self._shares = float(rng.uniform(0.1, 0.6)), float(rng.uniform(0.0, 0.4))
-        residual = self._load(weather) - self.renewables(weather)
-        window = residual[:burn_in]
+        # Load and renewables of the weather, and of its forecast
+        self._known: list[tuple[Weather, np.ndarray, np.ndarray]] = []
+        load, renewables = self._supply(weather)
+        window = (load - renewables)[:burn_in]
         self.record = {
             "load": self._load.record,
             "solar": self._solar.record,
@@ -302,19 +304,27 @@ class PriceResponse(Response):
 
     def read(self, variable: str, system: Weather) -> np.ndarray:
         if variable == "load":
-            return self._load(system)
+            return self._supply(system)[0]
         if variable == "renewables":
-            return self.renewables(system)
+            return self._supply(system)[1]
         return super().read(variable, system)
 
-    def renewables(self, weather: Weather) -> np.ndarray:
-        """Wind and solar output, in units of the mean workday load."""
+    def _supply(self, weather: Weather) -> tuple[np.ndarray, np.ndarray]:
+        """The load, and the wind and solar output that serves it, in units of
+        the mean workday load."""
+        for known, load, renewables in self._known:
+            if known is weather:
+                return load, renewables
         wind, solar = self._shares
-        return wind * self._wind(weather) + solar * self._solar(weather)
+        load = self._load(weather)
+        renewables = wind * self._wind(weather) + solar * self._solar(weather)
+        self._known.append((weather, load, renewables))
+        return load, renewables
 
     def __call__(self, weather: Weather) -> np.ndarray:
         r = self.record
-        residual = self._load(weather) - self.renewables(weather)
+        load, renewables = self._supply(weather)
+        residual = load - renewables
         z = np.clip((residual - r["residual_mean"]) / r["residual_std"], -5.0, 5.0)
         return r["floor"] + r["slope"] * np.exp(r["convexity"] * z)
 
@@ -324,7 +334,7 @@ class EnergySimulator(Simulator):
     follows from it: what :func:`energy_prior` simulates.
 
     One site's cloud cover, temperature and wind are drawn as latent processes on
-    the calendar, and one target responds to them:
+    its local clock, and one target responds to them:
 
     - ``"load"``: a workday/weekend demand profile raised by heating and
       cooling degrees with thermal inertia, sometimes net of embedded solar;
@@ -363,25 +373,40 @@ class EnergySimulator(Simulator):
     kind: Literal["energy"] = "energy"
     targets: tuple[EnergyTarget, ...] = get_args(EnergyTarget)
 
-    def draw_system(self, paths: np.random.Generator, calendar: Calendar) -> Weather:
-        return draw_weather(paths, calendar)
+    def step_hours(self, freq: str | int) -> float:
+        """Hours between two steps at ``freq``, which must divide a day."""
+        return 24.0 / self.steps_per_day(freq)
+
+    def steps_per_day(self, freq: str | int) -> int:
+        """Steps of a day at ``freq``. Raises if it is not a fixed sub-daily
+        frequency that divides a day."""
+        steps = _steps_per_day(freq)
+        if steps is None:
+            raise ValueError(
+                f"the {self.kind} simulator needs a fixed sub-daily freq that "
+                f"divides a day ('h', '30min', '15min', ...), got {freq!r}"
+            )
+        return steps
+
+    def draw_system(self, paths: np.random.Generator, clock: Clock) -> Weather:
+        return draw_weather(paths, clock)
 
     def draw_response(
         self,
         target: str,
         system: Weather,
-        calendar: Calendar,
+        clock: Clock,
         burn_in: int,
         rng: _Stream,
         paths: np.random.Generator,
-    ) -> Response:
+    ) -> SystemResponse:
         if target == "solar":
             return SolarResponse(paths)
         if target == "wind":
             return WindResponse(paths)
         if target == "price":
-            return PriceResponse(paths, calendar, system, burn_in)
-        load, solar = LoadResponse(paths, calendar), SolarResponse(paths)
+            return PriceResponse(paths, clock, system, burn_in)
+        load, solar = LoadResponse(paths, clock), SolarResponse(paths)
         if rng.random() < 0.3:
             return NetLoadResponse(load, solar, rng.uniform(0.05, 0.4))
         # Recipes tell a plain load from a net one

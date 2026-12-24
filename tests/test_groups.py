@@ -36,6 +36,7 @@ from synforecast.generators import (
     KernelSynthGenerator,
     RandomWalkGenerator,
     SARIMAGenerator,
+    StepGenerator,
 )
 from synforecast.groups.compose import ComposedPlan, compose
 from synforecast.groups.terms import _TermPlan
@@ -398,6 +399,55 @@ def test_default_pools_draw_deterministically():
         a = prior.draw_channel(spec, 200, 1)
         np.testing.assert_array_equal(a, prior.draw_channel(spec, 200, 1))
         assert not np.array_equal(a, prior.draw_channel(spec, 200, 2))
+
+
+def test_a_changed_copy_equals_a_new_spec():
+    """Nothing a spec derived from its fields survives in a changed copy."""
+    pool = default_driver_pool()
+    spec = RegressionSpec(driver_pool=pool)
+    prior = GroupPrior(length=(100, 100), mechanism=spec)
+    before = prior.sample(1, seed=0)[0]
+    for update in (
+        {"response": Response(p_lead=1.0, max_lead=8)},
+        {"driver_pool": pool[:1]},
+    ):
+        copied = GroupPrior(length=(100, 100), mechanism=spec.model_copy(update=update))
+        new = GroupPrior(
+            length=(100, 100),
+            mechanism=RegressionSpec(**{"driver_pool": pool, **update}),
+        )
+        again = prior.model_copy(update={"mechanism": new.mechanism})
+        assert copied.fingerprint == new.fingerprint == again.fingerprint
+        assert new.fingerprint != prior.fingerprint
+        for group in new.sample(10, seed=0):
+            for other in (copied, again):
+                values = other.replay(group.recipe).values
+                np.testing.assert_array_equal(values, group.values)
+    np.testing.assert_array_equal(prior.sample(1, seed=0)[0].values, before.values)
+    with pytest.raises(ValidationError, match="max_lead"):
+        spec.response.model_copy(update={"p_lead": 1.0, "max_lead": 0})
+
+
+def test_a_changed_generator_spec_keeps_its_parameter_snapshot():
+    params = {"levels": "lognormal", "level_std": 0.3}
+    spec = GeneratorSpec(generator=StepGenerator, params=params)
+    key = spec._key
+    spec.params["level_std"] = 0.9
+    copied = spec.model_copy(update={"support": "nonnegative"})
+    new = GeneratorSpec(generator=StepGenerator, params=params, support="nonnegative")
+    assert key != copied._key == new._key
+
+
+def test_replay_works_across_releases(monkeypatch):
+    prior = GroupPrior(length=(32, 64))
+    group = prior.sample(1, seed=0)[0]
+    monkeypatch.setattr("synforecast.__version__", "999.0.0")
+    later = GroupPrior(length=(32, 64))
+    assert later.fingerprint == prior.fingerprint
+    np.testing.assert_array_equal(later.replay(group.recipe).values, group.values)
+    # Draws may differ under another recipe version
+    monkeypatch.setattr("synforecast.groups.prior.RECIPE_VERSION", -1)
+    assert GroupPrior(length=(32, 64)).fingerprint != prior.fingerprint
 
 
 def test_replay_rejects_mismatches():

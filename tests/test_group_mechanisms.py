@@ -48,9 +48,14 @@ from synforecast.generators import (
     ScheduleGenerator,
     StepGenerator,
 )
-from synforecast.groups import forecasts, regression
-from synforecast.groups.simulation import Response as SystemResponse
-from synforecast.groups.simulation import Simulator, System
+from synforecast.groups import (
+    Simulator,
+    System,
+    SystemResponse,
+    forecasts,
+    regression,
+)
+from synforecast.groups import prior as prior_module
 
 WHITE = GeneratorSpec(
     generator=SARIMAGenerator,
@@ -905,6 +910,34 @@ def test_events_follow_the_highest_values_of_a_series() -> None:
             assert source[active].min() > source[~active].max()
 
 
+def test_a_cause_can_have_events_never_or_always() -> None:
+    def channels(event_share: float) -> list[tuple[str, np.ndarray]]:
+        # A threshold gives the cause two values, with many steps at each
+        link = {
+            "share": (1.0, 1.0),
+            "event_share": (event_share, event_share),
+            "edge_kinds": ["threshold"],
+        }
+        _, batch = _follow(drivers=[FLAG, CAMPAIGN.drivers[0]], link=link)
+        return [
+            (e["spec"]["generator"].split(".")[-1], group.values[e["channel"]])
+            for group in batch
+            for e in _drivers(group)
+        ]
+
+    seen = set()
+    for (name, never), (same, always) in zip(channels(0.0), channels(1.0), strict=True):
+        assert name == same
+        seen.add(name)
+        if name == "EventGenerator":
+            assert (never == 0).all() and (always > 0).all()
+        else:
+            # The same price, at its regular level and at a discount
+            assert np.ptp(never) == np.ptp(always) == 0
+            assert always[0] < never[0]
+    assert seen == {"EventGenerator", "PriceGenerator"}
+
+
 def test_events_follow_a_cause_with_few_values() -> None:
     link = {
         "share": (1.0, 1.0),
@@ -1422,6 +1455,73 @@ def test_linked_driver_pool_replays_and_shards() -> None:
         np.testing.assert_array_equal(prior.replay(recipe).values, group.values)
 
 
+def test_the_source_can_cap_the_target() -> None:
+    capped = SourceSpec(series=LEVELS, response=Capacity(ratio=(0.5, 0.5)))
+    fields = {"source": capped, "drivers": [WHITE, WHITE]}
+    exposed = LinkedDrivers(**fields, p_proxy=1.0)
+    prior = _plain(target_pool=[COUNTS], driver_pool=[exposed], n_covariates=(2, 2))
+    for group in prior.sample(10, seed=0):
+        (term,) = group.recipe["terms"]
+        assert term["kind"] == "capacity"
+        limit = term["reference"] * _latent(prior, group)[1][0]
+        assert (group.values[group.target_index] < limit + 1).all()
+    # A signed target cannot have it, unless it never responds to the source
+    for linked, taken in ((exposed, False), (LinkedDrivers(**fields), True)):
+        prior = _plain(driver_pool=[linked, COUNTS], n_covariates=(2, 2))
+        batch = prior.sample(20, seed=0)
+        assert any("link" in e for g in batch for e in _drivers(g)) == taken
+
+
+def test_groups_whose_only_effect_is_replaced_have_no_consequences() -> None:
+    linked = LinkedDrivers(source=WHITE, drivers=[WHITE] * 3, p_consequence=1.0)
+    fields = {"driver_pool": [linked], "n_covariates": (3, 3)}
+    for n_informative in (1, 2):
+        prior = _plain(
+            **fields,
+            n_informative=(n_informative, n_informative),
+            target_forecast=ForecastSpec(),
+        )
+        for group in prior.sample(20, seed=0):
+            caused = [e for e in _drivers(group) if e.get("consequence")]
+            assert len(group.recipe["terms"]) == n_informative - 1
+            assert len(caused) == n_informative - 1
+
+
+@pytest.mark.parametrize("scale", ["window", "unit", "relative"])
+def test_calibration_statistics_follow_the_scale(scale) -> None:
+    linked = LinkedDrivers(
+        source=WHITE,
+        drivers=[FollowerSpec(series=PRICE, scale=scale)] * 2,
+        p_consequence=1.0,
+    )
+    prior = _plain(driver_pool=[linked], n_covariates=(2, 2))
+    kinds = set()
+    for group in prior.sample(10, seed=0):
+        channels, _ = prior.draw_covariates(group.recipe)
+        for entry in _drivers(group):
+            kinds.add("consequence" in entry)
+            x = channels[entry["channel"]][: prior.burn_in]
+            expected = {
+                "window": (x.mean(), x.std()),
+                "unit": (0.0, 1.0),
+                "relative": (x.mean(), 0.2 * abs(x.mean())),
+            }[scale]
+            got = entry["calibration_mean"], entry["calibration_std"]
+            assert got == pytest.approx(expected)
+    assert kinds == {True, False}
+
+
+def test_groups_do_not_depend_on_how_many_are_drawn_at_once(monkeypatch) -> None:
+    mechanism = RegressionSpec(driver_pool=linked_driver_pool())
+    priors = GroupPrior(mechanism=mechanism, length=(64, 128)), energy_prior()
+    whole = [p.sample(12, seed=3, start_group=5) for p in priors]
+    monkeypatch.setattr(prior_module, "_GROUPS_AT_ONCE", 5)
+    for p, batch in zip(priors, whole, strict=True):
+        for a, b in zip(p.sample(12, seed=3, start_group=5), batch, strict=True):
+            assert a.group_id == b.group_id and a.recipe == b.recipe
+            np.testing.assert_array_equal(a.values, b.values)
+
+
 def _upstream(group, start: tuple, without: tuple | None = None) -> set[tuple]:
     """Everything that ``start``, a channel or hidden series, follows, leaving out
     paths through ``without``."""
@@ -1440,10 +1540,12 @@ def _upstream(group, start: tuple, without: tuple | None = None) -> set[tuple]:
     return found
 
 
-def test_the_recipe_tells_proxies_from_indirect_causes() -> None:
-    prior = GroupPrior(
-        mechanism=RegressionSpec(driver_pool=linked_driver_pool()), length=(32, 48)
+@pytest.mark.parametrize("target_forecast", [None, ForecastSpec(p=0.5)])
+def test_the_recipe_tells_proxies_from_indirect_causes(target_forecast) -> None:
+    mechanism = RegressionSpec(
+        driver_pool=linked_driver_pool(), target_forecast=target_forecast
     )
+    prior = GroupPrior(mechanism=mechanism, length=(32, 48))
     names = {"proxy", "confounded", "consequence", "indirect"}
     seen: dict[frozenset, int] = {}
     for group in prior.sample(1500, seed=1):
@@ -1456,8 +1558,10 @@ def test_the_recipe_tells_proxies_from_indirect_causes() -> None:
             else ("channel", t["driver_channel"])
             for t in group.recipe["terms"]
         }
-        hidden_causes = {r for r in responds if r[0] == "hidden"}
         for entry in _drivers(group):
+            if entry["kind"] == "target_forecast":
+                assert not names & set(entry)
+                continue
             me = ("channel", entry["channel"])
             above = _upstream(group, me)
             expected = set()
@@ -1466,7 +1570,7 @@ def test_the_recipe_tells_proxies_from_indirect_causes() -> None:
             else:
                 if any(me in _upstream(group, r) for r in responds):
                     expected.add("indirect")
-                for cause in hidden_causes:
+                for cause in responds - {me}:
                     if entry["informative"]:
                         if above & {cause, *_upstream(group, cause, without=me)}:
                             expected.add("confounded")
@@ -1480,6 +1584,28 @@ def test_the_recipe_tells_proxies_from_indirect_causes() -> None:
     both = frozenset({"informative", "confounded", "indirect"})
     for key in ({"proxy"}, {"indirect"}, {"consequence"}, both):
         assert seen.get(frozenset(key), 0) > 10, (key, seen)
+
+
+def test_covariates_that_share_a_cause_with_an_informative_one_are_labelled() -> None:
+    _, batch = _follow(20, drivers=[WHITE] * 3, informative=2, n_covariates=3)
+    for group in batch:
+        # The hidden source reaches the target through the first two
+        first, second, third = sorted(_drivers(group), key=lambda e: -e["informative"])
+        assert first["confounded"] and second["confounded"] and third["proxy"]
+    _, batch = _follow(20, informative=1)
+    for group in batch:
+        only, other = sorted(_drivers(group), key=lambda e: -e["informative"])
+        assert "confounded" not in only and other["proxy"]
+    related = 0
+    for group in retail_prior().sample(200, seed=0):
+        entries = [e for e in _drivers(group) if "link" in e]
+        effects = {_parent(e["link"]["causes"][0]) for e in entries if e["informative"]}
+        for entry in entries:
+            if not entry["informative"]:
+                shares = _parent(entry["link"]["causes"][0]) in effects
+                assert ("proxy" in entry) == shares
+                related += shares
+    assert related > 30
 
 
 def test_an_effect_past_the_covariate_is_what_confounds() -> None:
@@ -1569,7 +1695,6 @@ def test_draw_covariates_needs_a_recipe_of_the_prior() -> None:
         # Each role has its own spec, which only takes what applies to it
         ({"drivers": [FLAG, PROMOTION]}, "FollowerSpec"),
         ({"source": PROMOTION}, "SourceSpec"),
-        ({"source": {"series": LEVELS, "response": Capacity()}}, "capacity"),
         ({"source": {"series": FLAG, "p_known_future": 1.0}}, "p_known_future"),
         ({"n_drivers": (1, 3)}, "n_drivers"),
         ({"n_drivers": (0, 1)}, "n_drivers"),
@@ -1663,6 +1788,15 @@ def test_a_queue_outlasts_a_closure() -> None:
 
 
 # -- the size of an event's effect -------------------------------------------------
+
+
+@pytest.mark.parametrize("std", [np.nan, np.inf, -1.0])
+def test_the_kernel_rejects_an_invalid_event_effect(monkeypatch, std) -> None:
+    effect = {"std": std, "seed": 0}
+    monkeypatch.setattr(regression, "_draw_event_effect", lambda *_: effect)
+    prior = _plain(driver_pool=[DriverSpec(series=FLAG, scale="unit")])
+    with pytest.raises(ValueError, match="event_std must be finite"):
+        prior.sample(1, seed=0)
 
 
 def test_event_effects_differ_between_events() -> None:
@@ -1780,6 +1914,31 @@ def test_demand_above_a_capacity_waits() -> None:
         np.testing.assert_allclose(y, expected[prior.burn_in :])
         waited += (y > np.minimum(demand, limit)[prior.burn_in :]).sum()
     assert waited > 100
+
+
+def test_what_waits_stays_below_every_capacity() -> None:
+    base = GeneratorSpec(
+        generator=PoissonProcessGenerator,
+        params={"lambda_rate": 15.0},
+        support="nonnegative",
+    )
+
+    def sample(backlog):
+        terms = [
+            Term(kind="capacity", driver=0, coef=15.0),
+            Term(kind="capacity", driver=1, coef=15.0, backlog=backlog),
+        ]
+        prior = _fixed(terms, drivers=(LEVELS, LEVELS), target=base)
+        return prior.sample(20, seed=0)
+
+    served = 0
+    for waits, lost in zip(sample(0.8), sample(0.0), strict=True):
+        y = waits.values[waits.target_index]
+        for term in waits.recipe["terms"]:
+            limit = term["reference"] * waits.values[term["driver_channel"]]
+            assert (y <= limit * (1 + 1e-12)).all()
+        served += (y > lost.values[lost.target_index]).sum()
+    assert served > 100
 
 
 def test_a_backlog_is_sampled_and_leaves_the_capacity_in_place() -> None:
@@ -2524,6 +2683,32 @@ class _OffshoreSimulator(EnergySimulator):
     kind: Literal["offshore"] = "offshore"
 
 
+class _CountingSimulator(_TankSimulator):
+    kind: Literal["counting"] = "counting"
+    supports: ClassVar[dict] = {
+        "inflow": Support(low=0, step=1),
+        "doubled": Support(low=0, step=1),
+    }
+
+
+def test_simulated_forecasts_keep_the_bounds_but_not_the_grid() -> None:
+    spec = SimulationSpec(
+        simulator=_CountingSimulator(), n_covariates=(2, 2), p_known_future=0.5
+    )
+    prior = GroupPrior(mechanism=spec, length=(100, 100), horizon=(24, 24))
+    seen = set()
+    for group in prior.sample(20, seed=0):
+        for entry in group.recipe["channels"]:
+            if entry["role"] == "target":
+                continue
+            x = group.values[entry["channel"]]
+            assert (x >= 0).all()
+            whole = bool((x == np.round(x)).all())
+            assert whole == (entry["observed_as"] == "measurement")
+            seen.add(whole)
+    assert seen == {True, False}
+
+
 def test_a_domain_only_supplies_a_simulator() -> None:
     spec = SimulationSpec(
         simulator=_TankSimulator(),
@@ -2567,6 +2752,53 @@ def test_a_simulation_survives_json(simulator) -> None:
     again = GroupPrior.model_validate_json(prior.model_dump_json())
     assert again == prior and type(again.mechanism.simulator) is type(simulator)
     assert again.fingerprint == prior.fingerprint
+
+
+class _SlowSimulator(_TankSimulator):
+    kind: Literal["slow"] = "slow"
+
+    def draw_system(self, paths, clock) -> _Tank:
+        assert (np.diff(clock.day) == clock.step_hours / 24.0).all()
+        season = np.sin(2 * np.pi * clock.day_of_year / 365.0)
+        season += 0.01 * paths.standard_normal(len(season))
+        return _Tank({"weekday": int(clock.weekday[0])}, season)
+
+
+@pytest.mark.parametrize(
+    ("freq", "hours"), [("D", 24), ("W", 168), ("2W-MON", 336), ("48h", 48)]
+)
+def test_simulators_can_have_steps_of_days(freq, hours) -> None:
+    assert _SlowSimulator().step_hours(freq) == hours
+    assert _SlowSimulator().step_hours("90min") == 1.5
+    spec = SimulationSpec(simulator=_SlowSimulator(), noise=(0.0, 0.0), forecast=None)
+    for group in GroupPrior(mechanism=spec, freq=freq, length=(80, 80)).sample(5, 0):
+        y = group.values[group.target_index]
+        # A year of the sine of the season
+        assert np.ptp(y) > (3.0 if hours * 80 > 200 * 24 else 1.0)
+
+
+@pytest.mark.parametrize("freq", ["MS", "4YS", "B", 1])
+def test_simulators_need_steps_of_the_same_length(freq) -> None:
+    with pytest.raises(ValidationError, match="same length"):
+        GroupPrior(mechanism=SimulationSpec(simulator=_SlowSimulator()), freq=freq)
+
+
+def test_simulators_have_a_kind_of_their_own() -> None:
+    with pytest.raises(TypeError, match="needs a kind of its own"):
+
+        class _Copy(EnergySimulator):
+            pass
+
+    def define() -> type[Simulator]:
+        class _Again(_TankSimulator):
+            kind: Literal["again"] = "again"
+
+        return _Again
+
+    # As when a notebook cell runs twice
+    first, second = define(), define()
+    spec = SimulationSpec(simulator={"kind": "again"})
+    assert first is not second and type(spec.simulator) is second
 
 
 def test_simulators_are_validated() -> None:
@@ -3048,6 +3280,7 @@ def test_given_series_rejects_what_it_cannot_use() -> None:
     "bad",
     [
         {"p_lead": 0.5},
+        {"p_oscillation": 0.5, "p_adstock": 0.0},
         {"rebound": (0.5, 1.5)},
         {"oscillation_period": (1.0, 5.0)},
         {"edge_kinds": []},

@@ -6,7 +6,7 @@ import math
 import operator
 import warnings
 from collections.abc import Callable, Iterable
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 
 import numpy as np
@@ -447,6 +447,7 @@ def halt_overlays(rng: np.random.Generator) -> Halt:
 _MAX_STEPS_PER_DAY = 10_000  # CalendarCycle.bins limit, so a day fits one levels cycle
 
 
+@lru_cache(maxsize=256)
 def _steps_per_day(freq: str | int) -> int | None:
     """Whole steps per day of a fixed sub-daily frequency ('h', '30min', ...); None otherwise.
 

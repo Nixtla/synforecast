@@ -36,7 +36,7 @@ class Response(_EdgePrior):
         max_lead (int): Largest lead in steps; at least 1 with ``p_lead``
             (default: 0).
         p_oscillation (float): Probability that a distributed lag oscillates,
-            damped (default: 0).
+            damped; needs ``p_adstock`` (default: 0).
         oscillation_period (tuple[float, float]): Range of its period in
             steps, log-uniform, at least 2 (default: (6, 48)).
         p_rebound (float): Probability of an opposite rebound after the effect
@@ -79,6 +79,8 @@ class Response(_EdgePrior):
             raise ValueError("modulator_pool must not be empty")
         if self.p_lead > 0 and self.max_lead < 1:
             raise ValueError("p_lead needs max_lead >= 1")
+        if self.p_oscillation > 0 and self.p_adstock == 0:
+            raise ValueError("p_oscillation needs p_adstock, whose decay damps it")
         _check_range("oscillation_period", self.oscillation_period, 2.0, np.inf)
         _check_range("rebound", self.rebound, 0.0, 1.0)
         _check_range("modulation_depth", self.modulation_depth, 0.0, 1.0)
@@ -193,7 +195,8 @@ class Link(_EdgePrior):
         event_share (tuple[float, float]): Range of the share of steps that
             count as events of a cause that is not a series of events. A cause
             that stays at its highest value for longer has all of those steps
-            as events (default: (0.05, 0.3)).
+            as events. At 0 no step is an event, and at 1 every step is
+            (default: (0.05, 0.3)).
     """
 
     edge_kinds: tuple[EdgeKind, ...] = ("linear", "saturating")
@@ -390,20 +393,14 @@ class SourceSpec(_Driver):
 
     Args:
         series (GeneratorSpec): Dynamics of the cause.
-        response (Response | Closure | None): How the target responds to it, in
-            groups where it does (``p_proxy``, ``p_confounded``); None takes the
-            mechanism's (default: None).
+        response (Response | Closure | Capacity | None): How the target responds
+            to it, in groups where it does (``p_proxy``, ``p_confounded``); None
+            takes the mechanism's (default: None).
         scale (str): The units of that response, as in :class:`DriverSpec`
             (default: 'window').
         sign (int | None): Its direction, as in :class:`DriverSpec`
             (default: None).
     """
-
-    @model_validator(mode="after")
-    def _check(self) -> SourceSpec:
-        if isinstance(self.response, Capacity):
-            raise ValueError("the source cannot be a capacity")
-        return self
 
 
 class FollowerSpec(_Covariate):

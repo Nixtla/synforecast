@@ -6,16 +6,22 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 
 from synforecast._lib import groups as _rs_groups
-from synforecast.groups.links import _HiddenDriver
-from synforecast.groups.mechanism import Plan
+from synforecast._numeric import MIN_STD
+from synforecast.groups.base import _DRAW_ERRORS, _window_stats
+from synforecast.groups.drivers import DriverScale
+from synforecast.groups.mechanism import MechanismSpec, Plan
+from synforecast.groups.sampling import Draft, follow_causes
 from synforecast.groups.series import GeneratorSpec
 from synforecast.groups.terms import _KIND_CODES, _RULE_KINDS, _TermPlan
 from synforecast.support import REAL, Support
+
+if TYPE_CHECKING:
+    from synforecast.groups.prior import GroupPrior
 
 _CALIBRATIONS = (
     "calibrated",
@@ -26,6 +32,9 @@ _CALIBRATIONS = (
     "unit",
 )
 _COMPOSITIONS = ("additive", "multiplicative")
+# The share of its mean that is one unit of a ``relative`` driver, as
+# RELATIVE_UNIT of rust/src/groups.rs
+_RELATIVE_UNIT = 0.2
 
 
 @dataclass(kw_only=True)
@@ -44,8 +53,7 @@ class ComposedPlan(Plan):
     composition: int = 0
     share: float = 0.0
     log_std: float = 0.0
-    # Hidden series that drivers and terms read, after the drivers
-    hidden: list[_HiddenDriver] = field(default_factory=list)
+    # Hidden series that terms read, after the rows of all nodes
     modulators: list[tuple[GeneratorSpec, int]] = field(default_factory=list)
 
     def base_row(self, series: list[np.ndarray]) -> np.ndarray:
@@ -237,15 +245,102 @@ def compose(
     return out
 
 
+class ComposedSpec(MechanismSpec):
+    """A mechanism whose target is a regression: composed natively from the
+    ``base_row`` and ``driver_rows`` of a :class:`ComposedPlan`."""
+
+    # Whether the strength of the effect is calibrated
+    _calibrates: ClassVar[bool] = False
+
+    def _observe(self, prior: GroupPrior, plan: Any, comp: Composed) -> str | None:
+        """Complete the ``target`` of a composed regression as it is observed, or
+        say why it cannot be."""
+        return None
+
+    def _draw(
+        self, prior: GroupPrior, seed: int, plans: Sequence[Any], workers: int
+    ) -> list[Draft]:
+        """The series, the targets, and then the series that follow a target."""
+        drafts = super()._draw(prior, seed, plans, workers)
+        ready = [draft for draft in drafts if draft.error is None]
+        composed = compose(
+            [draft.plan for draft in ready],  # type: ignore[misc]
+            [draft.series for draft in ready],
+            [draft.seen for draft in ready],
+            burn_in=prior.burn_in,
+            tail=prior._tail,
+            calibrate=self._calibrates,
+            workers=workers,
+        )
+        for draft, comp in zip(ready, composed, strict=True):
+            draft.composed = comp
+            if not comp.ok:
+                draft.error = "composed target not finite or too large"
+                continue
+            try:
+                draft.error = self._observe(prior, draft.plan, comp)
+            except _DRAW_ERRORS as exc:
+                draft.error = f"target: {exc}"
+        _draw_consequences(prior, ready, workers)
+        return drafts
+
+
+def _draw_consequences(
+    prior: GroupPrior, drafts: Sequence[Draft], workers: int
+) -> None:
+    """Let the covariates that follow the target do so."""
+    caused = [
+        draft
+        for draft in drafts
+        if draft.error is None and draft.plan.graph and draft.plan.graph.downstream
+    ]
+    targets = []
+    for draft in caused:
+        assert draft.composed is not None
+        # The steps that only leads read have no target
+        stop = prior.burn_in + draft.plan.length
+        target = np.array(draft.composed.target)
+        target[stop:] = target[stop - 1]
+        targets.append(target)
+        plan = draft.plan
+        assert isinstance(plan, ComposedPlan)
+        if plan.opening is not None and plan.support.low == 0:
+            # Nothing follows what was never sold
+            draft.seen[0] = target.copy()
+            draft.seen[0][: prior.burn_in + plan.opening] = 0.0
+    follow_causes(prior, caused, workers, targets)
+    for draft in caused:
+        draft.seen.pop(0, None)
+        graph, comp = draft.plan.graph, draft.composed
+        assert graph is not None and comp is not None
+        for node in graph.downstream:
+            scale = graph.drivers[node].scale
+            stats = _calibration(draft.series[node], prior.burn_in, scale)
+            comp.cal_mean[node - 1], comp.cal_std[node - 1] = stats
+
+
+def _calibration(
+    x: np.ndarray, burn_in: int, scale: DriverScale
+) -> tuple[float, float]:
+    """What a driver row is centered on and divided by, as in the native
+    composition."""
+    if scale == "unit":
+        return 0.0, 1.0
+    mean, std = _window_stats(x, burn_in)
+    if scale == "relative":
+        std = _RELATIVE_UNIT * abs(mean)
+        std = std if std >= MIN_STD else 1.0
+    return mean, std
+
+
 def _term_records(
     plan: ComposedPlan, comp: Composed, positions: list[int], offset: int
 ) -> list[dict[str, Any]]:
     """Recipe entries for terms whose drivers are recipe channels
     ``offset + driver``."""
     out = []
-    hidden = plan.hidden
-    modulators = plan.modulators
     n_drivers = len(positions) - offset
+    first_modulator = len(comp.cal_mean) - len(plan.modulators)
 
     def window_stats(row: int) -> dict[str, float]:
         return {
@@ -270,7 +365,8 @@ def _term_records(
         }
         if not shown:
             index = term.driver - n_drivers
-            scale = hidden[index].driver.scale
+            assert plan.graph is not None
+            scale = plan.graph.drivers[1 + term.driver].scale
             entry["source"] = {
                 "hidden": index,
                 **window_stats(term.driver),
@@ -281,7 +377,7 @@ def _term_records(
         if term.period is not None:
             entry["period"] = term.period
         if term.modulator is not None:
-            spec, seed = modulators[term.modulator - n_drivers - len(hidden)]
+            spec, seed = plan.modulators[term.modulator - first_modulator]
             entry["modulator"] = {
                 "spec": spec.describe(),
                 "seed": seed,

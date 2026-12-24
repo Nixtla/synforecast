@@ -5,10 +5,12 @@ from __future__ import annotations
 from abc import abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 import pandas as pd
+from pandas.tseries import offsets
 from pydantic import Field, SerializeAsAny, field_validator, model_validator
 
 from synforecast.groups.base import (
@@ -20,23 +22,45 @@ from synforecast.groups.base import (
     _unit_ar1,
     _window_stats,
 )
-from synforecast.groups.compose import Composed
 from synforecast.groups.forecasts import ForecastSpec, _draw_forecast, _issue
-from synforecast.groups.mechanism import Finished, MechanismSpec, Plan
+from synforecast.groups.mechanism import (
+    Finished,
+    MechanismSpec,
+    Plan,
+    _reject_latent_overlays,
+)
+from synforecast.groups.sampling import Draft
 from synforecast.support import Support
 
 if TYPE_CHECKING:
     from synforecast.groups.prior import GroupPrior
 
 
-@dataclass(frozen=True)
-class Calendar:
-    """Local clock of a system for every step of a path."""
+@lru_cache(maxsize=256)
+def _step_hours(freq: str) -> float | None:
+    """Hours between the steps of ``freq``; None if they can differ, as those of
+    months, years and business days do."""
+    step = pd.tseries.frequencies.to_offset(freq)
+    if isinstance(step, offsets.Week):
+        return 168.0 * step.n
+    if isinstance(step, offsets.Day):
+        return 24.0 * step.n
+    if isinstance(step, offsets.Tick):
+        return pd.Timedelta(step) / pd.Timedelta(hours=1)
+    return None
 
-    steps_per_day: int
+
+@dataclass(frozen=True)
+class Clock:
+    """Local time of a system at every step of a path."""
+
+    step_hours: float
+    # Hour of the day, and days since the first step
     hour: np.ndarray
     day: np.ndarray
+    # Monday is 0
     weekday: np.ndarray
+    # In [0, 365)
     day_of_year: np.ndarray
 
     @classmethod
@@ -45,16 +69,16 @@ class Calendar:
         start_hour: float,
         start_weekday: int,
         start_day_of_year: float,
-        steps_per_day: int,
+        step_hours: float,
         first: int,
         total: int,
-    ) -> Calendar:
+    ) -> Clock:
         """Clock of steps ``first, ..., first + total - 1`` relative to the
         start, which may lie before it (burn-in)."""
-        hours = start_hour + np.arange(first, first + total) * (24.0 / steps_per_day)
+        hours = start_hour + np.arange(first, first + total) * step_hours
         day = np.floor(hours / 24.0 + 1e-9)
         return cls(
-            steps_per_day=steps_per_day,
+            step_hours=step_hours,
             hour=np.clip(hours - 24.0 * day, 0.0, None),
             day=(day - day[0]).astype(np.int64),
             weekday=((start_weekday + day) % 7).astype(np.int64),
@@ -63,7 +87,7 @@ class Calendar:
 
     def per_step(self, hourly_phi: float) -> float:
         """AR coefficient per step of a coefficient given per hour."""
-        return float(hourly_phi ** (24.0 / self.steps_per_day))
+        return float(hourly_phi**self.step_hours)
 
 
 @dataclass(frozen=True)
@@ -77,7 +101,7 @@ class System:
     record: dict[str, Any]
 
 
-class Response:
+class SystemResponse:
     """How a target follows from a :class:`System`."""
 
     # The parameters that define it
@@ -100,7 +124,17 @@ class Response:
 
 class Simulator(_Spec):
     """What a domain supplies to :class:`SimulationSpec`: its variables, a random
-    system, and the response of a target to it."""
+    system, and the response of a target to it.
+
+    A subclass is all that another domain needs. It gives its field ``kind`` a
+    default of its own, which names it in the JSON of a prior and in recipes, and
+    implements :meth:`draw_system`, which returns a :class:`System`, and
+    :meth:`draw_response`, which returns a :class:`SystemResponse`. Change the
+    ``kind`` when the draws of a simulator change: recipes of the earlier one
+    replay with any simulator of the same ``kind`` and settings.
+    """
+
+    _kinds: ClassVar[dict[str, type[Simulator]]] = {}
 
     kind: str
     # The covariates of every target; the first is always among them
@@ -112,6 +146,21 @@ class Simulator(_Spec):
 
     targets: tuple[str, ...]
 
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        kind = cls.model_fields["kind"].default
+        if not isinstance(kind, str):
+            return  # an abstract simulator
+        known = Simulator._kinds.get(kind, cls)
+        # Running the definition of a class again replaces it
+        if (known.__module__, known.__qualname__) != (cls.__module__, cls.__qualname__):
+            raise TypeError(
+                f"{cls.__name__} needs a kind of its own: {known.__name__} is "
+                f"{kind!r}, and priors and recipes would confuse the two"
+            )
+        Simulator._kinds[kind] = cls
+
     @field_validator("targets")
     @classmethod
     def _check_targets(cls, targets: tuple[str, ...]) -> tuple[str, ...]:
@@ -119,32 +168,31 @@ class Simulator(_Spec):
             raise ValueError("targets must not be empty")
         return targets
 
-    def steps_per_day(self, freq: str | int) -> int:
-        """Steps of a day at ``freq``. Raises if the simulator cannot use it."""
-        from synforecast.presets import _steps_per_day
-
-        steps = _steps_per_day(freq)
-        if steps is None:
+    def step_hours(self, freq: str | int) -> float:
+        """Hours between two steps at ``freq``. Raises if the simulator cannot
+        use it: it needs steps of the same length."""
+        hours = None if isinstance(freq, int) else _step_hours(freq)
+        if hours is None:
             raise ValueError(
-                f"the {self.kind} simulator needs a fixed sub-daily freq that "
-                f"divides a day ('h', '30min', '15min', ...), got {freq!r}"
+                f"the {self.kind} simulator needs a freq whose steps have the same "
+                f"length ('h', 'D', 'W', ...), got {freq!r}"
             )
-        return steps
+        return hours
 
     @abstractmethod
-    def draw_system(self, paths: np.random.Generator, calendar: Calendar) -> System:
-        """A random system on the calendar."""
+    def draw_system(self, paths: np.random.Generator, clock: Clock) -> System:
+        """A random system at the times of ``clock``."""
 
     @abstractmethod
     def draw_response(
         self,
         target: str,
         system: Any,
-        calendar: Calendar,
+        clock: Clock,
         burn_in: int,
         rng: _Stream,
         paths: np.random.Generator,
-    ) -> Response:
+    ) -> SystemResponse:
         """A random response of ``target``, which may be sized on the first
         ``burn_in`` steps of the system."""
 
@@ -164,7 +212,7 @@ class _SimulationPlan(Plan):
     season_shift: int
     system: System
     unrelated: System | None
-    response: Response
+    response: SystemResponse
 
     @property
     def informative(self) -> set[int]:
@@ -218,8 +266,6 @@ class SimulationSpec(MechanismSpec):
             with a level (default: (0, 4)).
     """
 
-    _draws_series: ClassVar[bool] = False
-
     kind: Literal["simulation"] = "simulation"
     simulator: SerializeAsAny[Simulator]
     n_covariates: tuple[int, int] = (1, 3)
@@ -234,13 +280,10 @@ class SimulationSpec(MechanismSpec):
     def _load_simulator(cls, value: Any) -> Any:
         """A dumped simulator is one of the class with its ``kind``."""
         if isinstance(value, Mapping):
-            # Subclasses of simulators too, after the classes they extend
-            classes = Simulator.__subclasses__()[::-1]
-            for known in classes:
-                classes.extend(known.__subclasses__()[::-1])
-                if known.model_fields["kind"].default == value.get("kind"):
-                    return known.model_validate(value)
-            raise ValueError(f"unknown simulator {value.get('kind')!r}")
+            known = Simulator._kinds.get(str(value.get("kind")))
+            if known is None:
+                raise ValueError(f"unknown simulator {value.get('kind')!r}")
+            return known.model_validate(value)
         return value
 
     @model_validator(mode="after")
@@ -254,7 +297,8 @@ class SimulationSpec(MechanismSpec):
         return self
 
     def _check_prior(self, prior: GroupPrior) -> None:
-        self.simulator.steps_per_day(prior.freq)
+        _reject_latent_overlays(prior)
+        self.simulator.step_hours(prior.freq)
 
     def _plan(
         self, prior: GroupPrior, key: list[int], given: Any = None
@@ -284,17 +328,17 @@ class SimulationSpec(MechanismSpec):
         # The system and the response draw whole paths
         paths = np.random.default_rng(rng.seed())
         start = pd.Timestamp(prior._timestamps(1)[0])
-        calendar = Calendar.build(
+        clock = Clock.build(
             start.hour + start.minute / 60.0 + start.second / 3600.0 + utc_offset,
             start.day_of_week,
             start.day_of_year + season_shift,
-            simulator.steps_per_day(prior.freq),
+            simulator.step_hours(prior.freq),
             -b,
             total,
         )
-        system = simulator.draw_system(paths, calendar)
-        response = simulator.draw_response(target, system, calendar, b, rng, paths)
-        phi = calendar.per_step(rng.uniform(0.3, 0.9))
+        system = simulator.draw_system(paths, clock)
+        response = simulator.draw_response(target, system, clock, b, rng, paths)
+        phi = clock.per_step(rng.uniform(0.3, 0.9))
         noise = noise_level * _unit_ar1(paths.standard_normal(total), phi)
         return _SimulationPlan(
             **frame,
@@ -309,19 +353,15 @@ class SimulationSpec(MechanismSpec):
             utc_offset=utc_offset,
             season_shift=season_shift,
             system=system,
-            unrelated=simulator.draw_system(paths, calendar) if far else None,
+            unrelated=simulator.draw_system(paths, clock) if far else None,
             response=response,
         )
 
     def _finish(
-        self,
-        prior: GroupPrior,
-        plan: _SimulationPlan,
-        series: list[np.ndarray],
-        comp: Composed | None,
-        recipes: bool,
-        components: bool,
+        self, prior: GroupPrior, draft: Draft, recipes: bool, components: bool
     ) -> Finished | str:
+        plan = draft.plan
+        assert isinstance(plan, _SimulationPlan)
         b, response = prior.burn_in, plan.response
 
         def issued(truth: System | None, stream: int) -> System | None:
@@ -409,9 +449,13 @@ class SimulationSpec(MechanismSpec):
         return Finished(channels, out_roles, recipe)
 
     def _supports(self, plan: _SimulationPlan) -> list[Support]:
+        supports = [self.simulator.supports[name] for name, _ in plan.layout]
         return [
             plan.response.support.scaled(plan.scale),
-            *(self.simulator.supports[name] for name, _ in plan.layout),
+            *(
+                s.continuous if role == "future" and plan.issue is not None else s
+                for s, role in zip(supports, plan.roles, strict=True)
+            ),
         ]
 
     def _informative(self, plan: _SimulationPlan) -> set[int]:

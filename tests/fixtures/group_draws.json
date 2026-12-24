@@ -1,6 +1,122 @@
 {
+ "constraints": {
+  "fingerprint": "efebe3c8e5d1868b23beb70210c4344a",
+  "recipe_floats": {
+   "n": 257,
+   "nan": 0,
+   "stats": [
+    2641.369999946878,
+    2641.369999946878,
+    412945.2692713409,
+    3651.567264475172,
+    0.0,
+    0.3,
+    1.0,
+    4.036301262348152,
+    5.335597026329625
+   ]
+  },
+  "recipes": "86fc9cf47c66c9ccf7e4f4e9512d345f709e624cc079c987b6c50ce24469e23f",
+  "roles": [
+   [
+    "target",
+    "past",
+    "past",
+    "past",
+    "future",
+    "past"
+   ],
+   [
+    "future",
+    "past",
+    "past",
+    "future",
+    "target"
+   ],
+   [
+    "future",
+    "future",
+    "target",
+    "past"
+   ],
+   [
+    "past",
+    "target"
+   ],
+   [
+    "future",
+    "target",
+    "future",
+    "future",
+    "past",
+    "future"
+   ],
+   [
+    "past",
+    "target"
+   ],
+   [
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "past",
+    "target"
+   ]
+  ],
+  "values": {
+   "n": 3000,
+   "nan": 0,
+   "shapes": [
+    [
+     6,
+     100
+    ],
+    [
+     5,
+     100
+    ],
+    [
+     4,
+     100
+    ],
+    [
+     2,
+     100
+    ],
+    [
+     6,
+     100
+    ],
+    [
+     2,
+     100
+    ],
+    [
+     2,
+     100
+    ],
+    [
+     3,
+     100
+    ]
+   ],
+   "stats": [
+    4546.401322500656,
+    4546.401322500656,
+    20162.285388780387,
+    6825.04203013647,
+    6.0,
+    0.4864194889390564,
+    0.8994030351980498,
+    0.0,
+    6.0
+   ]
+  }
+ },
  "coupled/all": {
-  "fingerprint": "4cbd39ab4465247fc97151a3aaeeb5e9",
+  "fingerprint": "a711dc443a659b90b91239b36596e3cc",
   "recipe_floats": {
    "n": 260,
    "nan": 0,
@@ -16,7 +132,7 @@
     0.0
    ]
   },
-  "recipes": "d5f530b51291c05b82c353db6db2301d9d3bd60a41889551143a77841410bfa5",
+  "recipes": "dc2c874cff9e58384dcc6fec87f734a94a338bcbde641444bef56213bb922cb6",
   "roles": [
    [
     "target",
@@ -119,7 +235,7 @@
   }
  },
  "coupled/one": {
-  "fingerprint": "4d89f20cc2f5463c5c28b3f1204677a4",
+  "fingerprint": "2a957c32aa7d72ecb820a2ac5e6bea95",
   "recipe_floats": {
    "n": 260,
    "nan": 0,
@@ -135,7 +251,7 @@
     0.0
    ]
   },
-  "recipes": "99a367f0a62258c52b85562f4b4ebb7ca8f07498e55afd668f800605c93bc2e5",
+  "recipes": "1340300d0ed51c179365080753fb9be07c20bf62520368c239cebaeab4554984",
   "roles": [
    [
     "future",
@@ -237,8 +353,591 @@
    ]
   }
  },
+ "energy/load": {
+  "fingerprint": "7f85a970dcb82a0a51273c16fc9b05e2",
+  "recipe_floats": {
+   "n": 320,
+   "nan": 0,
+   "stats": [
+    12029.321551625046,
+    12270.675923859275,
+    35842005.94846412,
+    16465.85800023129,
+    0.12371418392003398,
+    0.2930191878461201,
+    0.046508631249001633,
+    2.4382428714877786,
+    1.7709518682043885
+   ]
+  },
+  "recipes": "75e77c7826530b49b90a8f505ca9d18fca2bd28a44202e19352f71a21751d4e8",
+  "roles": [
+   [
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "target",
+    "future",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "past",
+    "target"
+   ],
+   [
+    "target",
+    "future",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "past",
+    "future",
+    "target"
+   ]
+  ],
+  "values": {
+   "n": 20586,
+   "nan": 0,
+   "shapes": [
+    [
+     3,
+     606
+    ],
+    [
+     4,
+     513
+    ],
+    [
+     3,
+     582
+    ],
+    [
+     3,
+     440
+    ],
+    [
+     4,
+     804
+    ],
+    [
+     5,
+     774
+    ],
+    [
+     4,
+     416
+    ],
+    [
+     5,
+     980
+    ]
+   ],
+   "stats": [
+    7022259.726406051,
+    7037451.352065386,
+    23248779552.060875,
+    10443455.926809832,
+    12.001999996094375,
+    10.651478989041015,
+    45.424515173559584,
+    8.371484609639772,
+    1.4184424079481293
+   ]
+  }
+ },
+ "energy/price": {
+  "fingerprint": "5b2b11dc30f5817d344c7f8c6df616e7",
+  "recipe_floats": {
+   "n": 344,
+   "nan": 0,
+   "stats": [
+    1777.873896453009,
+    1972.7403436917657,
+    45928.506619815555,
+    2570.414435522536,
+    0.10050096085309608,
+    25.864703382610895,
+    1.7281962414450782,
+    0.01927951829330744,
+    2.408223988336717
+   ]
+  },
+  "recipes": "df62386643c62cace7811798197348380f4e1b749fe9160a41b30327a70b4607",
+  "roles": [
+   [
+    "future",
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "target",
+    "future"
+   ],
+   [
+    "target",
+    "future"
+   ],
+   [
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "future",
+    "past",
+    "target"
+   ]
+  ],
+  "values": {
+   "n": 17663,
+   "nan": 0,
+   "shapes": [
+    [
+     4,
+     606
+    ],
+    [
+     3,
+     513
+    ],
+    [
+     2,
+     582
+    ],
+    [
+     2,
+     440
+    ],
+    [
+     3,
+     804
+    ],
+    [
+     4,
+     774
+    ],
+    [
+     3,
+     416
+    ],
+    [
+     5,
+     980
+    ]
+   ],
+   "stats": [
+    228799.72360753117,
+    232647.45869776784,
+    10419580.008609034,
+    344037.40517695714,
+    1.4913369385451527,
+    16.171945813139057,
+    1.452657758700439,
+    1.2965120287546585,
+    35.21207860823033
+   ]
+  }
+ },
+ "energy/solar": {
+  "fingerprint": "ce8258d67fab915bbab13a12b859e76e",
+  "recipe_floats": {
+   "n": 200,
+   "nan": 0,
+   "stats": [
+    4597.895337756167,
+    4710.671951892348,
+    4127719.968830306,
+    6575.296082931951,
+    0.10050096085309608,
+    25.864703382610895,
+    1.7281962414450782,
+    0.01927951829330744,
+    1.9543858071196312
+   ]
+  },
+  "recipes": "07df422e58426243c1c2e859cbf4302e3b5f8a1d1b783d4d9236d1ec564bbf78",
+  "roles": [
+   [
+    "future",
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "target",
+    "future"
+   ],
+   [
+    "target",
+    "future"
+   ],
+   [
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "future",
+    "past",
+    "target"
+   ]
+  ],
+  "values": {
+   "n": 17663,
+   "nan": 0,
+   "shapes": [
+    [
+     4,
+     606
+    ],
+    [
+     3,
+     513
+    ],
+    [
+     2,
+     582
+    ],
+    [
+     2,
+     440
+    ],
+    [
+     3,
+     804
+    ],
+    [
+     4,
+     774
+    ],
+    [
+     3,
+     416
+    ],
+    [
+     5,
+     980
+    ]
+   ],
+   "stats": [
+    1489279.1006242717,
+    1511628.942290919,
+    789369946.97784,
+    2212006.556864974,
+    0.0,
+    0.0,
+    621.250269166622,
+    557.422548456644,
+    379.927076947747
+   ]
+  }
+ },
+ "energy/wind": {
+  "fingerprint": "b294cee7ccb40f6204b34575a5360fa1",
+  "recipe_floats": {
+   "n": 212,
+   "nan": 0,
+   "stats": [
+    11279.92537947813,
+    11540.825223111922,
+    97189297.4034133,
+    13478.205448792127,
+    0.12371418392003398,
+    5.785924058962288,
+    0.0,
+    0.8775137896048013,
+    2.254932557562014
+   ]
+  },
+  "recipes": "f97b407f29861c1b56d99df934ed38227cf7ee99d743c498a86c4f156bc13a71",
+  "roles": [
+   [
+    "target",
+    "future",
+    "future",
+    "future"
+   ],
+   [
+    "target",
+    "future",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "target"
+   ],
+   [
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "target"
+   ],
+   [
+    "target",
+    "future",
+    "future"
+   ]
+  ],
+  "values": {
+   "n": 16024,
+   "nan": 0,
+   "shapes": [
+    [
+     4,
+     606
+    ],
+    [
+     4,
+     513
+    ],
+    [
+     3,
+     582
+    ],
+    [
+     2,
+     440
+    ],
+    [
+     3,
+     804
+    ],
+    [
+     3,
+     774
+    ],
+    [
+     3,
+     416
+    ],
+    [
+     3,
+     980
+    ]
+   ],
+   "stats": [
+    2945460.740531365,
+    2970204.1229097736,
+    24095846315.52632,
+    4409927.763065066,
+    5.646030384285483,
+    10.227515443831638,
+    2.1296486869283764,
+    3.708509165352814,
+    -14.041470798122681
+   ]
+  }
+ },
+ "linked": {
+  "fingerprint": "7940b9884f4e8733b29b6ff84adaa75c",
+  "recipe_floats": {
+   "n": 322,
+   "nan": 0,
+   "stats": [
+    1894.7848401438273,
+    1923.611218738728,
+    331903.0167363413,
+    2494.5802303213077,
+    0.0,
+    0.7298679900524448,
+    0.0,
+    0.7100672003345851,
+    225.23664750965955
+   ]
+  },
+  "recipes": "ee033d639a592c5d8a8c6c4946db5be958f3511c69307c43bfd6ab70bae289d5",
+  "roles": [
+   [
+    "future",
+    "past",
+    "target",
+    "past"
+   ],
+   [
+    "past",
+    "past",
+    "target",
+    "future",
+    "past"
+   ],
+   [
+    "future",
+    "past",
+    "future",
+    "target",
+    "past",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "target",
+    "future",
+    "past",
+    "past"
+   ],
+   [
+    "past",
+    "past",
+    "target",
+    "past",
+    "future",
+    "past"
+   ],
+   [
+    "target",
+    "past",
+    "past",
+    "past",
+    "future",
+    "past",
+    "past"
+   ],
+   [
+    "past",
+    "past",
+    "past",
+    "target",
+    "future",
+    "past",
+    "past"
+   ]
+  ],
+  "values": {
+   "n": 5719,
+   "nan": 0,
+   "shapes": [
+    [
+     4,
+     118
+    ],
+    [
+     5,
+     100
+    ],
+    [
+     6,
+     114
+    ],
+    [
+     5,
+     85
+    ],
+    [
+     5,
+     159
+    ],
+    [
+     6,
+     153
+    ],
+    [
+     7,
+     80
+    ],
+    [
+     7,
+     195
+    ]
+   ],
+   "stats": [
+    99134.39817643346,
+    179827.37161203797,
+    49514063.62812493,
+    145327.5582848695,
+    217.9701732106542,
+    0.9987009602664476,
+    0.6907878932630911,
+    -0.7352897654656966,
+    -5.52086833360275
+   ]
+  }
+ },
  "probe/nonlinear/phi0.0/future/d0/iid": {
-  "fingerprint": "7e667d521903fffc23387276733f31a5",
+  "fingerprint": "9d06b7ea6133ce9f9a2e82fb8e3e2106",
   "recipe_floats": {
    "n": 72,
    "nan": 0,
@@ -254,7 +953,7 @@
     -1.0
    ]
   },
-  "recipes": "5e1705545abfcbfbb7d35dd76952b8461ee88300e77e238fd632840957d5ed8b",
+  "recipes": "7031c967444447a63302f4c1a53db0a8778a805f118a3ee671832d0e14328059",
   "roles": [
    [
     "future",
@@ -356,7 +1055,7 @@
   }
  },
  "probe/sum/phi0.3/past/d2/smooth": {
-  "fingerprint": "7c7a608d3812515b65e65e84074a0c95",
+  "fingerprint": "1d64568d58c34884b1f00a414aa963ec",
   "recipe_floats": {
    "n": 104,
    "nan": 0,
@@ -372,7 +1071,7 @@
     1.0
    ]
   },
-  "recipes": "f694ad995c8638533c244bc7ff7a68503fe9d7679d2743e633753579cba4a132",
+  "recipes": "38690b26cf2c16c561bf2143ad4f3191d8f9f71697ca76217046ac3929338648",
   "roles": [
    [
     "past",
@@ -482,7 +1181,7 @@
   }
  },
  "regression": {
-  "fingerprint": "911e25ad24aefb511a0f7ebd947b20e2",
+  "fingerprint": "2c7ecb6958c6c63b1587a80dc508a1c5",
   "recipe_floats": {
    "n": 121,
    "nan": 0,
@@ -498,7 +1197,7 @@
     0.4511614853122663
    ]
   },
-  "recipes": "3eb1a6a1c9179f93a59120c0341d216500f9612085b8f1fa5426e87dd09bd413",
+  "recipes": "b2ec5cfdeef4fa489266f4401b0fef1aa3483ea6d6483ebae69ae868a991031c",
   "roles": [
    [
     "target",
@@ -598,7 +1297,7 @@
   }
  },
  "regression/positive": {
-  "fingerprint": "1d4d379d02ea73a275d6856db6d080b2",
+  "fingerprint": "b56dcc78a84053ff7d478970267bd234",
   "recipe_floats": {
    "n": 128,
    "nan": 0,
@@ -614,7 +1313,7 @@
     -0.1426504053291744
    ]
   },
-  "recipes": "4cd7a1bfcbddbd4ff32a87d824e43f837f4d1b81539166b0684b2095460ff8fc",
+  "recipes": "540dd32fa1bc94232a837263c9b4cdaeca39b2e3045f086ca8458911df4e4d9c",
   "roles": [
    [
     "target",
@@ -713,8 +1412,129 @@
    ]
   }
  },
+ "retail": {
+  "fingerprint": "89aa1e0d85dd4fc02fc9266990a0d13a",
+  "recipe_floats": {
+   "n": 332,
+   "nan": 0,
+   "stats": [
+    942.7450836932128,
+    949.2671420894003,
+    16684.434846255732,
+    1379.8828227292802,
+    0.0,
+    15.170000000000025,
+    0.0,
+    5.387031250000006,
+    0.3572048784012477
+   ]
+  },
+  "recipes": "6cf24e1c671a5761eb1adc65a2a76c9f5faf82ed2a6302ba37f24145d1989d72",
+  "roles": [
+   [
+    "target",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "target"
+   ],
+   [
+    "future",
+    "past",
+    "future",
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "target",
+    "future"
+   ],
+   [
+    "target",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "target",
+    "future",
+    "future",
+    "future"
+   ],
+   [
+    "future",
+    "future",
+    "target",
+    "future",
+    "past",
+    "future"
+   ],
+   [
+    "target",
+    "future",
+    "future",
+    "future",
+    "future",
+    "future"
+   ]
+  ],
+  "values": {
+   "n": 15499,
+   "nan": 0,
+   "shapes": [
+    [
+     2,
+     401
+    ],
+    [
+     3,
+     326
+    ],
+    [
+     6,
+     382
+    ],
+    [
+     3,
+     267
+    ],
+    [
+     3,
+     562
+    ],
+    [
+     6,
+     538
+    ],
+    [
+     6,
+     247
+    ],
+    [
+     6,
+     705
+    ]
+   ],
+   "stats": [
+    5180780.330419196,
+    5180780.330419196,
+    68820252554.07854,
+    7667487.508163088,
+    11210.32224223876,
+    0.0,
+    0.0,
+    5.0,
+    0.0
+   ]
+  }
+ },
  "varx": {
-  "fingerprint": "819e897c7ae82f9a9925e3ef1cefd2fc",
+  "fingerprint": "5172afa80096193b23312b3b9ad0d834",
   "recipe_floats": {
    "n": 300,
    "nan": 0,
@@ -730,7 +1550,7 @@
     0.42410635461341234
    ]
   },
-  "recipes": "b11b77111a53e4d223e9a7a01431c8ae4a561db9d713bd2eb02192ae7ddea5d2",
+  "recipes": "abfa8d1de55c830f0ea6ee7d52ea27799701bb9a9568518bfc07343bae60e05a",
   "roles": [
    [
     "past",
@@ -874,7 +1694,7 @@
   }
  },
  "varx/int": {
-  "fingerprint": "7e361b73f7146ef973b01fdbf78c178b",
+  "fingerprint": "37c346b12d76240e17487cfbde18d173",
   "recipe_floats": {
    "n": 494,
    "nan": 0,
@@ -890,7 +1710,7 @@
     -0.03643503867052028
    ]
   },
-  "recipes": "90029614fa274e73b9fe5bac5566549c193fccb23a8079dabef1df79fa82a9c0",
+  "recipes": "0f0860d87dacb86fb2500ea0fed890a188dc02cd5d649fa2109be80a826144d2",
   "roles": [
    [
     "future",

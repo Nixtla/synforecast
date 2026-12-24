@@ -102,13 +102,16 @@
 
 ## Performance
 
-- **`GroupPrior` planning** — the default prior takes about 0.2 ms of CPU time
+- **`GroupPrior` kernels** — the default prior takes about 0.2 ms of CPU time
   per group of 1,024 steps, as before the covariate mechanisms, and groups of
   `linked_driver_pool()` about twice the time of the same covariates unlinked.
-  Most of what is left is Python planning, which threads do not help. Planning
-  in Rust would.
+  The native kernels take about 70% of the time of the default prior and 60% of
+  that of linked groups, and planning in Python 15% and 25%. `draw_series` and
+  `follow` come first; planning matters for `retail_prior()`, where it takes 30%,
+  and for `n_jobs`, since threads do not help it.
 - **`energy_prior()` and group overlays** — energy groups are drawn at about 40% of
-  the speed of the default prior, and overlays halve it.
+  the speed of the default prior, and overlays halve it. Over 80% of the time of an
+  energy group is the simulation in NumPy.
 - **Group benchmarks** — `benchmark_groups.py` leaves out energy, linked
   covariates, overlays and `to_padded()`. Cover them, store the results and
   check for regressions.
