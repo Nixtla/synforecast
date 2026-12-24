@@ -297,9 +297,12 @@
 
 ### Fixed
 
-- `n_jobs=1` draws in the calling thread, in `generate()` and in `GroupPrior`.
-  It used a thread pool of one worker, which hung in a process forked after the
-  parent had used it, such as the workers of a data loader.
+- Native calls no longer hang in a process forked after the parent had made one,
+  such as the workers of a data loader. The threads of the parent do not exist
+  there, and the process now starts its own. This holds for `generate()`,
+  `GroupPrior`, the `DBA` augmenter, feature diagnostics and
+  `MARGenerator.tune_to_features`, with any `n_jobs`; `n_jobs=1` uses the calling
+  thread instead of a pool of one.
 - Variance changepoints skip missing values in their rolling mean and leave
   them missing, instead of spreading NaN through the rest of the series
   (seen on IoTSensor series, whose failures leave gaps).

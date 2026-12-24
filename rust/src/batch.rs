@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 
@@ -9,17 +9,24 @@ use crate::generators::{
 };
 use crate::overlays::{apply_overlays, OverlayPlan};
 
-/// Return a cached rayon `ThreadPool` for the given worker count.
+/// Return a cached rayon `ThreadPool` for the given worker count; 0 is rayon's
+/// default number.
 ///
 /// The pool is created once on first use and reused on subsequent calls with
 /// the same `n_workers` value.  If `n_workers` changes, the old pool is
-/// dropped and a new one is built.
-pub(crate) fn get_or_create_pool(n_workers: usize) -> Result<Arc<rayon::ThreadPool>, String> {
-    static CACHED: Mutex<Option<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+/// dropped and a new one is built, as it is in a forked process.
+fn get_or_create_pool(n_workers: usize) -> Result<Arc<rayon::ThreadPool>, String> {
+    type Cached = (u32, usize, Arc<rayon::ThreadPool>);
+    static CACHED: Mutex<Option<Cached>> = Mutex::new(None);
+    let process = std::process::id();
     let mut guard = CACHED.lock().unwrap();
-    if let Some((w, pool)) = guard.as_ref() {
-        if *w == n_workers {
+    if let Some((owner, w, pool)) = guard.as_ref() {
+        if (*owner, *w) == (process, n_workers) {
             return Ok(Arc::clone(pool));
+        }
+        if *owner != process {
+            // Its threads are not in this process, so nothing can end them
+            std::mem::forget(guard.take());
         }
     }
     let pool = Arc::new(
@@ -28,14 +35,32 @@ pub(crate) fn get_or_create_pool(n_workers: usize) -> Result<Arc<rayon::ThreadPo
             .build()
             .map_err(|e| format!("failed to build rayon thread pool: {e}"))?,
     );
-    *guard = Some((n_workers, Arc::clone(&pool)));
+    *guard = Some((process, n_workers, Arc::clone(&pool)));
     Ok(pool)
 }
 
-/// `work` on every item, in order. One worker is the calling thread itself: the
-/// thread of a pool does not survive a `fork`, as data loaders use, and the child
-/// would wait for it forever. More workers are those of a cached pool, and 0 is
-/// the global one.
+/// Run `work`, whose parallel iterators use `n_workers` threads; 0 is the global
+/// pool. Every parallel iterator of the crate must run in here: a `fork`, as data
+/// loaders use, does not copy the threads of a pool, and the child would wait for
+/// them forever. A forked process gets a pool of its own.
+pub(crate) fn in_pool<R: Send>(
+    n_workers: usize,
+    work: impl FnOnce() -> R + Send,
+) -> Result<R, String> {
+    // The process whose threads the global pool has
+    static OWNER: OnceLock<u32> = OnceLock::new();
+    if n_workers == 0 {
+        let process = std::process::id();
+        let nested = rayon::current_thread_index().is_some();
+        if nested || *OWNER.get_or_init(|| process) == process {
+            return Ok(work());
+        }
+    }
+    Ok(get_or_create_pool(n_workers)?.install(work))
+}
+
+/// `work` on every item, in order. One worker is the calling thread itself, and
+/// others are those of [`in_pool`].
 pub(crate) fn map_items<I, T, C>(
     n_workers: usize,
     items: Vec<I>,
@@ -49,12 +74,7 @@ where
     if n_workers == 1 {
         return Ok(items.into_iter().map(work).collect());
     }
-    let all = || items.into_par_iter().map(work).collect();
-    if n_workers == 0 {
-        Ok(all())
-    } else {
-        Ok(get_or_create_pool(n_workers)?.install(all))
-    }
+    in_pool(n_workers, || items.into_par_iter().map(work).collect())
 }
 
 // Generator type IDs — must match Python-side _GEN_TYPE_MAP

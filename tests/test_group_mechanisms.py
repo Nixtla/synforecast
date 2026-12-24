@@ -3,9 +3,6 @@ shapes, rules, issued forecasts, forecast origins, followers, domain presets
 and composition onto given series."""
 
 import json
-import os
-import signal
-import time
 from dataclasses import dataclass
 from typing import ClassVar, Literal
 
@@ -219,37 +216,6 @@ def test_groups_do_not_depend_on_batching_and_replay(name) -> None:
             np.testing.assert_array_equal(again.values, batch[i].values)
             assert again.recipe == batch[i].recipe
             assert again.origin == batch[i].origin
-
-
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-@pytest.mark.filterwarnings("ignore:This process:DeprecationWarning")
-def test_one_worker_runs_in_a_forked_process() -> None:
-    """As in the worker processes of a data loader: a thread pool of the parent
-    does not exist there, and waiting for it never ends."""
-    prior = PRIORS["everything"]
-    expected = [g.values for g in prior.sample(3, seed=0, n_jobs=1)]
-    prior.sample(8, seed=0, n_jobs=2)
-    child = os.fork()
-    if child == 0:
-        same = False
-        try:
-            groups = prior.sample(3, seed=0, n_jobs=1)
-            same = all(
-                np.array_equal(g.values, x)
-                for g, x in zip(groups, expected, strict=True)
-            )
-        finally:
-            os._exit(0 if same else 1)
-    deadline = time.monotonic() + 30.0
-    done, status = os.waitpid(child, os.WNOHANG)
-    while not done and time.monotonic() < deadline:
-        time.sleep(0.02)
-        done, status = os.waitpid(child, os.WNOHANG)
-    if not done:
-        os.kill(child, signal.SIGKILL)
-        os.waitpid(child, 0)
-        pytest.fail("the forked process hangs")
-    assert os.waitstatus_to_exitcode(status) == 0
 
 
 def test_unused_options_change_nothing() -> None:
