@@ -246,7 +246,7 @@ class VARXSpec(MechanismSpec):
                     layout.append({"kind": kind, "series": i, "index": k})
                     roles.append(role)
         channels, out_roles, position = prior._emit(
-            np.stack(latent), roles, plan.order, plan.length
+            latent, roles, plan.order, plan.length
         )
         if not recipes:
             return Finished(channels, out_roles, {})

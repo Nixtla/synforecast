@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
+from synforecast._numeric import MAX_ABS
 from synforecast.groups.base import _Spec
 from synforecast.groups.sampling import Draft, draw_plans, overlay_drafts
 from synforecast.groups.series import GeneratorSpec
@@ -21,8 +22,8 @@ if TYPE_CHECKING:
 
 @dataclass(kw_only=True)
 class Plan:
-    """Everything a group needs except its series values. Each mechanism adds
-    its own fields."""
+    """The random choices of a group: all it needs beside the series that are
+    drawn or simulated from them. Each mechanism adds its own fields."""
 
     group_id: int
     attempt: int
@@ -42,6 +43,8 @@ class Plan:
     issued: dict[int, dict[str, Any]] = field(default_factory=dict)
     # Steps from the start in which the support holds; None for all
     bounded: int | None = None
+    # The target and its forecasts must stay below this magnitude
+    limit: float = MAX_ABS
     # Record of shared events that were added to the latent series
     shared_overlay: dict[str, Any] | None = None
 
@@ -54,6 +57,14 @@ class Plan:
     def of_target(self) -> set[int]:
         """The latent rows whose support is that of the target."""
         return {0}
+
+    @property
+    def limits(self) -> float | np.ndarray:
+        """The magnitude every emitted channel must stay below."""
+        if self.limit == MAX_ABS:
+            return MAX_ABS
+        rows = self.of_target
+        return np.array([[self.limit if i in rows else MAX_ABS] for i in self.order])
 
 
 class Finished(NamedTuple):
@@ -128,8 +139,7 @@ class MechanismSpec(_Spec):
         return [REAL] * len(plan.order)
 
     def _made(self, plan: Any) -> set[int]:
-        """The latent rows that are made from others and can leave their
-        support, before overlays."""
+        """The latent rows that can be outside their support, before overlays."""
         return set(range(len(plan.order)))
 
     def _informative(self, plan: Any) -> set[int] | None:

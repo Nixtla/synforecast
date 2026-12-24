@@ -12,7 +12,8 @@ import numpy as np
 from synforecast._lib import groups as _rs_groups
 from synforecast.groups.base import _DRAW_ERRORS, _ok
 from synforecast.groups.overlays import overlay_latent
-from synforecast.groups.series import _native_params
+from synforecast.groups.series import _PROMOTIONS, _native_params
+from synforecast.support import BINARY
 
 if TYPE_CHECKING:
     from synforecast.groups.compose import Composed
@@ -31,6 +32,8 @@ class Draft:
     series: list[Any] = field(default_factory=list)
     # Whether the generator of a series returned its noise fallback
     fallbacks: list[bool] = field(default_factory=list)
+    # 1 during the promotions of a price that others take part in, else 0
+    promotions: dict[int, np.ndarray] = field(default_factory=dict)
     # The target of a regression
     composed: Composed | None = None
     # Why the group cannot be completed
@@ -105,7 +108,8 @@ def follow_causes(
             link, spec = plan.graph.links[node], plan.requests[node][0]
             # Nothing before the origin depends on what comes after it
             known = plan.total if plan.origin is None else prior.burn_in + plan.origin
-            causes = link.native(series, None if targets is None else targets[i])
+            target = None if targets is None else targets[i]
+            causes = link.native(series, draft.promotions, target)
             if spec.joins_events:
                 flags.append((i, node))
                 events.append((causes, plan.total, known, link.share))
@@ -150,6 +154,8 @@ def _draw_requests(
     native_len: list[int] = []
     native_seed: list[int] = []
     slots: list[_Slot] = []
+    # Whether a draw is that of the promotions of a price, not of the price
+    promotes: list[bool] = []
 
     for i, request in requests:
         draft = drafts[i]
@@ -186,9 +192,24 @@ def _draw_requests(
             draft.error = f"{spec.name}: {exc}"
             continue
         native_idx.append(k)
-        native_len.append(total)
-        native_seed.append(seed)
         slots.append((i, request))
+        promotes.append(False)
+        graph = draft.plan.graph
+        if graph is not None and request in graph.promoted:
+            key = f"promotions of {spec._key}"
+            if key not in table:
+                table[key] = len(gen_types)
+                gen_types.append(_PROMOTIONS)
+                scalars.append(scalars[k])
+                arrays.append(arrays[k])
+                randomizers.append(None)
+                supports.append(BINARY.native)
+            native_idx.append(table[key])
+            slots.append((i, request))
+            promotes.append(True)
+        drawn = len(slots) - len(native_len)
+        native_len += [total] * drawn
+        native_seed += [seed] * drawn
 
     if slots:
         joined = None
@@ -208,12 +229,16 @@ def _draw_requests(
             supports,
         )
         start = 0
-        for (i, request), length, code, message in zip(
-            slots, native_len, status.tolist(), messages, strict=True
+        for (i, request), of_promotions, length, code, message in zip(
+            slots, promotes, native_len, status.tolist(), messages, strict=True
         ):
             draft = drafts[i]
-            draft.series[request] = values[start : start + length]
-            draft.fallbacks[request] = code == 1
+            path = values[start : start + length]
             start += length
+            if of_promotions:
+                draft.promotions[request] = path
+            else:
+                draft.series[request] = path
+                draft.fallbacks[request] = code == 1
             if code == 2 and draft.error is None:
                 draft.error = f"{draft.plan.requests[request][0].name}: {message}"

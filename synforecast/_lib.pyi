@@ -643,6 +643,7 @@ class groups:
         seeds: npt.NDArray[np.uint64],
         bounded: npt.NDArray[np.int64],
         tail: npt.NDArray[np.int64],
+        limit: npt.NDArray[np.float64],
         burn_in: int,
         calibrate: bool,
         n_workers: int = 0,

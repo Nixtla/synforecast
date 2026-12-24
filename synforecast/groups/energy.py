@@ -17,7 +17,7 @@ from typing import ClassVar, Literal, get_args
 import numpy as np
 
 from synforecast._lib import groups as _rs_groups
-from synforecast.groups.base import _Stream, _unit_ar1
+from synforecast.groups.base import _unit_ar1
 from synforecast.groups.simulation import Clock, Simulator, System, SystemResponse
 from synforecast.presets import _steps_per_day
 from synforecast.support import FRACTION, NONNEGATIVE, REAL, Support
@@ -388,8 +388,8 @@ class EnergySimulator(Simulator):
             )
         return steps
 
-    def draw_system(self, paths: np.random.Generator, clock: Clock) -> Weather:
-        return draw_weather(paths, clock)
+    def draw_system(self, rng: np.random.Generator, clock: Clock) -> Weather:
+        return draw_weather(rng, clock)
 
     def draw_response(
         self,
@@ -397,18 +397,17 @@ class EnergySimulator(Simulator):
         system: Weather,
         clock: Clock,
         burn_in: int,
-        rng: _Stream,
-        paths: np.random.Generator,
+        rng: np.random.Generator,
     ) -> SystemResponse:
         if target == "solar":
-            return SolarResponse(paths)
+            return SolarResponse(rng)
         if target == "wind":
-            return WindResponse(paths)
+            return WindResponse(rng)
         if target == "price":
-            return PriceResponse(paths, clock, system, burn_in)
-        load, solar = LoadResponse(paths, clock), SolarResponse(paths)
+            return PriceResponse(rng, clock, system, burn_in)
+        load, solar = LoadResponse(rng, clock), SolarResponse(rng)
         if rng.random() < 0.3:
-            return NetLoadResponse(load, solar, rng.uniform(0.05, 0.4))
+            return NetLoadResponse(load, solar, float(rng.uniform(0.05, 0.4)))
         # Recipes tell a plain load from a net one
         load.record["embedded_solar_share"] = 0.0
         return load

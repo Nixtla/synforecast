@@ -77,6 +77,12 @@ class Support(CheckedCopy):
         return self.low is not None and self.low >= 0
 
     @property
+    def is_binary(self) -> bool:
+        """Whether the values are 0 and 1. Compares the fields: on pydantic 2.0
+        two equal supports differ once one has cached a property."""
+        return (self.low, self.high, self.step) == (0, 1, 1)
+
+    @property
     def bounds(self) -> tuple[float, float]:
         """The bounds, infinite where there is none."""
         return (

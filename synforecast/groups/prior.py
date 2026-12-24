@@ -52,11 +52,15 @@ class GroupPrior(_Spec):
     lags and AR filters read it, the standardization of drivers and the
     strength of the effect are fixed on it, and it is then discarded. No
     statistic of the emitted window feeds back into the composition, so the
-    covariate effect at time ``t`` uses no later value, except for terms with
-    a ``lead``, which read their covariate that many steps ahead. Latent
-    series come from the wrapped generators as whole paths, and a series that
-    follows another (:class:`Link`) is scaled on the steps before the forecast
-    origin.
+    covariate effect at time ``t`` uses no later value of the covariate, except
+    for terms with a ``lead``, which read it that many steps ahead.
+
+    That holds for the effect of a covariate, not for how the series themselves
+    are made. The wrapped generators draw whole latent paths, and some scale a
+    path on all of it. A series that follows another (:class:`Link`) is scaled
+    on the steps before the forecast origin; without a ``horizon`` there is no
+    origin, and it is scaled on all steps. Set a ``horizon`` if nothing before
+    the origin may depend on a link's later steps.
 
     Effect strength (``RegressionSpec``): under additive composition the
     centered effect is scaled so that its variance on the calibration window
@@ -325,7 +329,7 @@ class GroupPrior(_Spec):
         (:meth:`Group.observe`) is re-applied."""
         self._check_recipe(recipe)
         group = self._sample_ids(
-            recipe["seed"], [recipe["group_id"]], -1, True, components
+            recipe["seed"], [recipe["group_id"]], 1, True, components
         )[0]
         if group.recipe["attempt"] != recipe["attempt"]:
             raise ValueError(
@@ -528,8 +532,10 @@ class GroupPrior(_Spec):
         support, in place. A given series that leaves the support its history
         shows is free from there on."""
         mech = self.mechanism
-        # Drawn covariates are in their support; only overlays move them
+        # What is drawn or composed is in its support; only overlays move it
         made = mech._made(plan) if self.overlays is None else None
+        if made is not None and not made:
+            return
         bounded = plan.bounded_steps - self.burn_in
         supports = mech._supports(plan)
         of_target = plan.of_target
@@ -539,17 +545,24 @@ class GroupPrior(_Spec):
                 row[known] = supports[i].project(row[known])
 
     def _emit(
-        self, latent: np.ndarray, roles: list[str], order: np.ndarray, length: int
+        self,
+        latent: Sequence[np.ndarray] | np.ndarray,
+        roles: Sequence[str],
+        order: Sequence[int] | np.ndarray,
+        length: int,
     ) -> tuple[np.ndarray, tuple[str, ...], list[int]]:
-        """Cut to the emitted window and put the channels in the planned order.
+        """Copy the emitted window of the ``latent`` rows, in the planned order.
 
         Returns the emitted channels, their roles and, for every latent
         channel, its emitted position.
         """
-        channels = latent[order, self.burn_in : self.burn_in + length]
-        position = np.empty(len(order), dtype=np.int64)
-        position[order] = np.arange(len(order))
-        return channels, tuple(roles[i] for i in order), position.tolist()
+        window = slice(self.burn_in, self.burn_in + length)
+        channels = np.empty((len(order), length))
+        position = [0] * len(order)
+        for channel, row in enumerate(order):
+            channels[channel] = latent[row][window]
+            position[row] = channel
+        return channels, tuple(roles[i] for i in order), position
 
     def _frame(
         self,

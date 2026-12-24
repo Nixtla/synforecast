@@ -162,8 +162,12 @@ def _draw_cause(
 ) -> Cause:
     """How ``cause``, the node ``parent``, is followed; ``joins`` for a follower
     that takes part in events."""
-    has_events = cause is not None and cause.is_events
-    discounts = joins and cause is not None and cause.generator.nature == "price"
+    has_events = cause is not None and (
+        cause.is_events or (joins and cause.has_promotions)
+    )
+    # Nothing tells the promotions of a price from outside the library
+    is_price = cause is not None and cause.generator.nature == "price"
+    discounts = joins and is_price and not has_events
     plain = has_events or discounts
     kind, param, lag, adstock = link._draw(rng, ("linear",) if plain else None)
     event_share = rng.uniform(*link.event_share)
@@ -171,7 +175,7 @@ def _draw_cause(
     if joins and has_events:
         return Cause(parent, lag)
     if discounts:
-        # The events of a price are its lowest values
+        # Its lowest values stand in for them
         sign = -1
     elif link.sign is not None or joins:
         sign = link.sign or 1

@@ -1018,9 +1018,12 @@ Not a generator: `synforecast.GroupPrior` samples groups of aligned channels,
 each a target or a covariate that is known in the future (`future`) or only up
 to the forecast origin (`past`), and returns the ground truth of every group as
 a versioned recipe. A discarded burn-in window absorbs lags and filters and
-fixes every scale, so the covariate effect at a time step uses no later value,
-except for terms with a lead (`p_lead`), which read their covariate ahead; the
-wrapped generators still draw whole latent paths. Generators enter through
+fixes the scale of every effect, so the covariate effect at a time step uses no
+later value of the covariate, except for terms with a lead (`p_lead`), which read
+it ahead. The series themselves are whole latent paths of the wrapped generators.
+Covariates that follow another series (`LinkedDrivers`) are scaled on the steps
+before the forecast origin, or on all steps in a prior without a `horizon`.
+Generators enter through
 `GeneratorSpec`; those whose native parameters do not depend on the seed are
 drawn from one cached template, and SARIMA, ETS, GARCH, INAR and StateSpace
 re-sample their constructor-randomized parameters natively per draw.
@@ -1038,7 +1041,7 @@ probability.
 | `FixedRegressionSpec` | An explicit regression on raw driver values; `probe_suite()` builds covariate-extraction probes from it |
 | `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); non-negative generators are coupled in log space and keep their own zeros; all channels targets, one target plus covariates, or lead-lag roots as covariates (`targets='followers'`) |
 | `VARXSpec` | A stable VAR panel of targets driven by shared, future-known and past-only AR(1) regressors with known effects; dense, sparse or cluster lag structures; `VARXTruth` gives the oracle forecast |
-| `SimulationSpec` | A target and covariates read off one simulated system, so that they, and the forecasts of the covariates, agree with each other; distractors come from an unrelated system. The `simulator` supplies the domain: `EnergySimulator` has the weather of a site and the load, solar power, wind power or price that follows from it. For another domain, subclass `synforecast.groups.Simulator` with a `kind` of its own |
+| `SimulationSpec` | A target and covariates read off one simulated system, so that they, and the forecasts of the covariates, agree with each other; distractors come from an unrelated system. The `simulator` supplies the domain: `EnergySimulator` has the weather of a site and the load, solar power, wind power or price that follows from it. For another domain, subclass `synforecast.groups.Simulator` with a `kind` of its own; its docstring has a complete example |
 
 The pool of a `RegressionSpec` holds one `DriverSpec` per covariate: its series,
 the target's response to it, and how it is observed. A bare `GeneratorSpec` is a
@@ -1048,7 +1051,7 @@ driver with every default, and `response`, `p_known_future` and `forecast` of th
 | Setting | Meaning |
 |---------|---------|
 | `response=Response(...)` | Edge kinds, lags and distributed lags; opt-in anticipation (`p_lead`, `max_lead`), damped oscillation (`p_oscillation`), rebound (`p_rebound`), a coefficient that a hidden series moves (`p_modulation`) and effects that differ from event to event (`event_effect_std`) |
-| `response=Closure(...)`, `Capacity(...)` | A flag that shuts the target down, a capacity that caps a non-negative target, where demand above it is lost or waits (`p_backlog`); `constraint_driver_pool()` has both |
+| `response=Closure(...)`, `Capacity(...)` | A flag that shuts the target down, a capacity that caps a non-negative target, where demand above it is lost or waits (`p_backlog`), a share of it giving up at each step; `constraint_driver_pool()` has both |
 | `scale`, `sign` | Units and direction of the effect. `"unit"` and `"relative"` size the effect of flags and prices without calibration-window statistics: one active event, or a 20% price change, has the effect of one standard deviation of a calibrated driver. A driver with a sign takes no part in interactions |
 | `p_known_future`, `forecast` | Whether it is known in the future, and as a forecast (`ForecastSpec`). Events, prices, setpoints and schedules are set in advance and get a forecast only from a `forecast` of their own |
 | `weight` | How often it is drawn from the pool |
@@ -1095,7 +1098,7 @@ sales = RegressionSpec(
 `LinkedDrivers` is a pool entry of several covariates that have a hidden cause in
 common, the `source`. Here it is a promotion: the price drops while the flag is
 on. A `Link` says how a covariate follows its cause: events and prices take part
-in a `share` of its events, and other covariates get that share of their variance
+in a `share` of its events (those of a price are its promotions), and other covariates get that share of their variance
 from it, with a shape, lag and direction. With `p_chain` a covariate follows
 another one instead of the source, and with `n_causes` it follows several. Each
 keeps its own effect, or none if it is drawn as a distractor, so a model has to

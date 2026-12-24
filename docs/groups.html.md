@@ -53,6 +53,7 @@ description: Grouped targets and covariates with known structure: regression pri
 ::: synforecast.groups.SystemResponse
     options:
       members:
+        - __call__
         - read
 
 ::: synforecast.groups.Clock

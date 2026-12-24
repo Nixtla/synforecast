@@ -12,7 +12,7 @@ from synforecast.groups.compose import (
     ComposedSpec,
     _term_records,
 )
-from synforecast.groups.forecasts import ForecastSpec, _draw_forecasts, _issue_row
+from synforecast.groups.forecasts import ForecastSpec, _draw_forecasts, _issue
 from synforecast.groups.mechanism import Finished
 from synforecast.groups.sampling import Draft
 from synforecast.groups.series import GeneratorSpec
@@ -51,9 +51,10 @@ class FixedRegressionSpec(ComposedSpec):
     on the raw (unstandardized) driver values, with ``base = 0`` when
     ``target`` is None and Gaussian ``noise`` of std ``noise_std``. Used for
     probes and controlled experiments. Rules (``switch``, ``capacity``) act on
-    ``y`` in its own units, with 0 as the rest level. ``n_distractors`` extra covariates are
-    drawn from the driver specs in turn and enter no term. All covariates get
-    the same ``role``.
+    ``y`` in its own units. The rest level is the lower bound of the target's
+    support, else 0, or the upper bound if that is negative. ``n_distractors``
+    extra covariates are drawn from the driver specs in turn and enter no term.
+    All covariates get the same ``role``.
 
     Args:
         drivers (list[GeneratorSpec]): Informative drivers; terms index them.
@@ -157,15 +158,14 @@ class FixedRegressionSpec(ComposedSpec):
         assert isinstance(plan, _FixedPlan) and comp is not None
         b = prior.burn_in
         n_drv = len(plan.specs)
-        latent = np.vstack([comp.target[None], *[s[None] for s in series[:n_drv]]])
-        for j, config in plan.issued.items():
-            _issue_row(latent, 1 + j, series[j], b, plan, b, config)
-        if plan.issued and not _ok(latent[:, b : b + plan.length]):
-            return "observed channels not finite or too large"
         roles = ["target"] + [self.role] * n_drv
         channels, out_roles, position = prior._emit(
-            latent, roles, plan.order, plan.length
+            [comp.target, *series[:n_drv]], roles, plan.order, plan.length
         )
+        for j, config in plan.issued.items():
+            channels[position[1 + j]] = _issue(series[j], b, plan, b, config)
+        if plan.issued and not _ok(channels):
+            return "observed channels not finite or too large"
         parts = comp.components(slice(b, b + plan.length)) if components else None
         if not recipes:
             return Finished(channels, out_roles, {}, parts)
@@ -208,7 +208,7 @@ class FixedRegressionSpec(ComposedSpec):
         return plan.channel_supports(plan.support, plan.specs)
 
     def _made(self, plan: _FixedPlan) -> set[int]:
-        return {0, *(1 + j for j in plan.issued)}
+        return {1 + j for j in plan.issued}
 
     def _informative(self, plan: _FixedPlan) -> set[int]:
         return {i for term in self.terms for i in term.drivers()}
