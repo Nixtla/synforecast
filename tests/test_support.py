@@ -109,6 +109,17 @@ def test_invalid_supports(fields) -> None:
         Support(**fields)
 
 
+def test_a_changed_copy_derives_its_values_again() -> None:
+    support = Support(low=0, high=10, step=1)
+    assert support.native == (0.0, 10.0, 1.0)
+    assert support.continuous == Support(low=0, high=10)
+    changed = support.model_copy(update={"high": 20.0})
+    assert changed.native == (0.0, 20.0, 1.0)
+    assert changed.continuous == Support(low=0, high=20)
+    with pytest.raises(ValidationError, match="multiples"):
+        support.model_copy(update={"high": 9.5})
+
+
 def test_generator_spec_support() -> None:
     def spec(**kw):
         return GeneratorSpec(generator=PoissonProcessGenerator, **kw)
@@ -135,3 +146,13 @@ def test_covariate_effects_keep_the_support() -> None:
     assert y.min() >= 0 and y.max() <= 20 and not Support(step=1).contains(y)
     with pytest.raises(ValueError, match="outside its support"):
         CovariateEffects(seed=0, support="binary").apply(counts)
+
+
+def test_binary_supports_are_told_by_their_values() -> None:
+    """Not by equality: with pydantic 2.0 it also compares cached properties."""
+    named = Support.named("binary")
+    assert named.is_binary and Support(low=0, high=1, step=1).is_binary
+    _ = named.bounds
+    assert named.is_binary and Support(low=0.0, high=1.0, step=1.0).is_binary
+    others = (Support(), Support(low=0, high=1), Support(low=0, step=1))
+    assert not any(support.is_binary for support in others)

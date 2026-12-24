@@ -21,6 +21,64 @@
 - **Rust batch path** — route fitted-generator simulation through it so
   augmentation scales like generation.
 
+## Covariate groups
+
+- ~~**Related covariates**~~ — done: `LinkedDrivers` holds covariates that follow
+  a hidden cause, each other or the target, with one or more causes each. Series
+  in between can stay hidden, and the target may respond to a hidden series as
+  well or instead.
+- **Causes that act together** — several causes of a covariate add up. One that
+  only matters while another is active needs a product or gate between them, as
+  the target's own response already has. Add it only if the comparison below
+  shows that it matters.
+- **Usefulness** — nothing shows yet that these mechanisms improve a trained
+  model. Train with and without them and compare on real tasks with covariates,
+  such as those in fev-bench. Do this before adding mechanisms.
+- **Probes for linked covariates** — `probe_suite()` has no case that shows
+  whether a model tells a cause from an indirect cause, a proxy, a confounded
+  covariate or a consequence of the target. The recipes label them. The
+  comparison above needs one.
+- **Recommended prior** — every new mechanism is off by default, and a
+  `GroupPrior` has one mechanism. Add a covariate counterpart of
+  `pretraining_pool()` that mixes them, with weights that the comparison above
+  supports. The default pool draws its covariates independently.
+- **Fidelity to real covariates** — compare how covariates relate to the target
+  and to each other in sampled groups and in real panels.
+- **More domains** — a domain is a preset that returns a `GroupPrior`:
+  `retail_prior()` is a regression and `energy_prior()` a simulation. Add a
+  simulator, as `EnergySimulator` is, only where a regression cannot give the
+  shapes. Candidates, in this order, each once the comparison above shows that
+  the existing presets help:
+  1. *Health and epidemics* (simulator) — infections lead to hospital
+     admissions, then to intensive care, each with a delay; vaccinations and
+     measures change the spread. Mostly past-only covariates, which the other
+     two domains have few of. fev-bench: `uk_covid_nation`.
+  2. *Air quality* (simulator) — pollutants from traffic and heating build up
+     in calm, cold weather. The simulated weather of the energy domain can be
+     reused. fev-bench: `uci_air_quality`.
+  3. *Traffic and mobility* (simulator) — flow and speed collapse once demand
+     passes capacity; weather, holidays and events move the demand. Real panels
+     are common, but few have covariates.
+  4. *IT operations* (simulator) — requests drive processor use, and latency
+     rises steeply near saturation; deployments and incidents shift the level.
+  5. *Travel and hospitality* (preset) — bookings made so far lead arrivals, with
+     holidays, events and prices.
+
+  Within retail, add availability: sales stop when stock runs out, and the
+  number of customers is known only up to the origin. fev-bench: `rohlik`,
+  `rossmann`. Macroeconomic panels need cointegration (below) rather than a
+  domain.
+- **Categorical covariates** — only flags and numbers are generated.
+- **Real series as covariates** — `sample_onto()` puts effects on real targets;
+  also draw the covariates from given series.
+- **Cointegration in `CoupledSpec`** — channels share short-run variation and
+  lags, but no long-run equilibrium.
+- **Interventions** — the same group with one covariate changed, to test whether
+  a model learned an effect or a correlation.
+- **Smaller gaps** — covariates that respond to the target and also change it,
+  such as a price that follows demand; covariates whose history starts late; and
+  several forecasts of the same covariate.
+
 ## Evaluation
 
 - **Feature-space coverage** — shipped in `synforecast.evaluation`: a frozen
@@ -43,6 +101,19 @@
 
 ## Performance
 
+- **`GroupPrior` kernels** — the default prior takes about 0.2 ms of CPU time
+  per group of 1,024 steps, as before the covariate mechanisms, and groups of
+  `linked_driver_pool()` about twice the time of the same covariates unlinked.
+  The native kernels take about 70% of the time of the default prior and 60% of
+  that of linked groups, and planning in Python 15% and 25%. `draw_series` and
+  `follow` come first; planning matters for `retail_prior()`, where it takes 30%,
+  and for `n_jobs`, since threads do not help it.
+- **`energy_prior()` and group overlays** — energy groups are drawn at about 40% of
+  the speed of the default prior, and overlays halve it. Over 80% of the time of an
+  energy group is the simulation in NumPy.
+- **Group benchmarks** — `benchmark_groups.py` leaves out energy, linked
+  covariates, overlays and `to_padded()`. Cover them, store the results and
+  check for regressions.
 - **Rust SARIMA exogenous support**, then drop the Python SARIMA path.
 - **Rust batch dispatch** for `Copula`, `VAR`, `DailyActiveUsers`, `IoTSensor`.
 - **Streaming generation** — `generate_values` and `members=` give
@@ -61,6 +132,15 @@
 
 - **Hierarchical panels** — panels that aggregate coherently, for testing
   reconciliation.
+- **Streaming guide** — how to feed a data loader from `GroupPrior`: one shard
+  per worker with `start_group`, `recipes=False` and `to_padded()`. Eight workers
+  gave six times the throughput of one; sixteen gave no more, probably because of
+  the transfer between processes.
+- **Covariate guide** — which mechanism and spec to use when, with a section on
+  `ObservationSpec`, which only the API page covers now. Split the one groups
+  notebook along the way.
+- ~~**Split `groups.py`**~~ — done: `synforecast.groups` is a package, and a
+  mechanism implements one interface (`groups/mechanism.py`).
 - **Generator selection guide** — a decision path to a generator or pool, instead
   of reading all 36 pages.
 

@@ -15,8 +15,10 @@ from pydantic import ValidationError
 from synforecast import (
     CoupledSpec,
     FixedRegressionSpec,
+    ForecastSpec,
     GeneratorSpec,
     GroupPrior,
+    LinkedDrivers,
     ObservationSpec,
     RegressionSpec,
     Response,
@@ -34,7 +36,10 @@ from synforecast.generators import (
     KernelSynthGenerator,
     RandomWalkGenerator,
     SARIMAGenerator,
+    StepGenerator,
 )
+from synforecast.groups.compose import ComposedPlan, compose
+from synforecast.groups.terms import _TermPlan
 
 WHITE = {"p": 0, "d": 0, "q": 0, "P": 0, "D": 0, "Q": 0, "noise_std": 1.0}
 WHITE_SPEC = GeneratorSpec(generator=SARIMAGenerator, params=WHITE)
@@ -45,6 +50,13 @@ class _Constant(BaseGenerator):
 
     def generate_single_series(self, length: int) -> np.ndarray:
         return np.full(length, 3.0)
+
+
+class _Strided(BaseGenerator):
+    """White noise in an array that is not contiguous."""
+
+    def generate_single_series(self, length: int) -> np.ndarray:
+        return self.rng.normal(size=2 * length)[::2]
 
 
 class _Broken(BaseGenerator):
@@ -138,44 +150,29 @@ def _fixed(terms, drivers, **kw) -> GroupPrior:
     return GroupPrior(mechanism=mech, length=(60, 60), freq="D", burn_in=32)
 
 
-def _compose_one(base, drivers, terms, persistence=0.0, target_ar=0.0):
-    """Call the native composition on one group (raw drivers, no calibration)."""
-    drivers = np.atleast_2d(np.asarray(drivers, dtype=float))
-    t = len(base)
-    kinds = {"linear": 0, "saturating": 1, "quadratic": 2, "product": 7, "gate": 8}
-    res = rs.compose_batch(
-        np.asarray(base, dtype=float),
-        np.array([0, t], dtype=np.int64),
-        drivers.ravel(),
-        np.array([drivers.shape[0]], dtype=np.int64),
-        np.array([0, len(terms)], dtype=np.int64),
-        np.array([kinds[k["kind"]] for k in terms], dtype=np.uint8),
-        np.array([k.get("driver", 0) for k in terms], dtype=np.int64),
-        np.array([k.get("partner", -1) for k in terms], dtype=np.int64),
-        np.array([k.get("lag", 0) for k in terms], dtype=np.int64),
-        np.array([k.get("partner_lag", 0) for k in terms], dtype=np.int64),
-        np.array([k.get("coef", 1.0) for k in terms], dtype=float),
-        np.array([k.get("param", np.nan) for k in terms], dtype=float),
-        np.array([k.get("adstock", np.nan) for k in terms], dtype=float),
-        np.zeros(len(terms), dtype=np.int64),
-        np.full(len(terms), np.nan),
-        np.full(len(terms), -1, dtype=np.int64),
-        np.zeros(len(terms)),
-        np.zeros(drivers.shape[0], dtype=np.uint8),
-        np.array([persistence]),
-        np.array([target_ar]),
-        np.array([0], dtype=np.int32),
-        np.array([0.5]),
-        np.array([0.1]),
-        np.array([-np.inf]),
-        np.array([np.inf]),
-        np.array([t], dtype=np.int64),
-        np.zeros(1, dtype=np.int64),
-        8,
-        False,
-        1,
+class _OnePlan(ComposedPlan):
+    """A regression on given rows: the base, then the drivers."""
+
+    def base_row(self, series):
+        return series[0]
+
+    def driver_rows(self, series):
+        return series[1:]
+
+
+def _compose_one(base, drivers, terms, **fields):
+    """Compose one group on raw drivers, without calibration."""
+    rows = [np.array(r, dtype=float) for r in (base, *np.atleast_2d(drivers))]
+    plan = _OnePlan(
+        group_id=0,
+        attempt=0,
+        length=len(base),
+        total=len(base),
+        terms=[_TermPlan(**{"driver": 0, **term}) for term in terms],
+        **fields,
     )
-    return res[0]
+    (composed,) = compose([plan], [rows], burn_in=8, tail=0, calibrate=False, workers=1)
+    return composed.y
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +399,55 @@ def test_default_pools_draw_deterministically():
         a = prior.draw_channel(spec, 200, 1)
         np.testing.assert_array_equal(a, prior.draw_channel(spec, 200, 1))
         assert not np.array_equal(a, prior.draw_channel(spec, 200, 2))
+
+
+def test_a_changed_copy_equals_a_new_spec():
+    """Nothing a spec derived from its fields survives in a changed copy."""
+    pool = default_driver_pool()
+    spec = RegressionSpec(driver_pool=pool)
+    prior = GroupPrior(length=(100, 100), mechanism=spec)
+    before = prior.sample(1, seed=0)[0]
+    for update in (
+        {"response": Response(p_lead=1.0, max_lead=8)},
+        {"driver_pool": pool[:1]},
+    ):
+        copied = GroupPrior(length=(100, 100), mechanism=spec.model_copy(update=update))
+        new = GroupPrior(
+            length=(100, 100),
+            mechanism=RegressionSpec(**{"driver_pool": pool, **update}),
+        )
+        again = prior.model_copy(update={"mechanism": new.mechanism})
+        assert copied.fingerprint == new.fingerprint == again.fingerprint
+        assert new.fingerprint != prior.fingerprint
+        for group in new.sample(10, seed=0):
+            for other in (copied, again):
+                values = other.replay(group.recipe).values
+                np.testing.assert_array_equal(values, group.values)
+    np.testing.assert_array_equal(prior.sample(1, seed=0)[0].values, before.values)
+    with pytest.raises(ValidationError, match="max_lead"):
+        spec.response.model_copy(update={"p_lead": 1.0, "max_lead": 0})
+
+
+def test_a_changed_generator_spec_keeps_its_parameter_snapshot():
+    params = {"levels": "lognormal", "level_std": 0.3}
+    spec = GeneratorSpec(generator=StepGenerator, params=params)
+    key = spec._key
+    spec.params["level_std"] = 0.9
+    copied = spec.model_copy(update={"support": "nonnegative"})
+    new = GeneratorSpec(generator=StepGenerator, params=params, support="nonnegative")
+    assert key != copied._key == new._key
+
+
+def test_replay_works_across_releases(monkeypatch):
+    prior = GroupPrior(length=(32, 64))
+    group = prior.sample(1, seed=0)[0]
+    monkeypatch.setattr("synforecast.__version__", "999.0.0")
+    later = GroupPrior(length=(32, 64))
+    assert later.fingerprint == prior.fingerprint
+    np.testing.assert_array_equal(later.replay(group.recipe).values, group.values)
+    # Draws may differ under another recipe version
+    monkeypatch.setattr("synforecast.groups.prior.RECIPE_VERSION", -1)
+    assert GroupPrior(length=(32, 64)).fingerprint != prior.fingerprint
 
 
 def test_replay_rejects_mismatches():
@@ -1132,7 +1178,7 @@ def test_pickled_and_copied_priors_reuse_their_sources(monkeypatch):
     import copy
     import pickle
 
-    import synforecast.groups as groups_mod
+    import synforecast.groups.prior as groups_mod
 
     prior = GroupPrior(length=(32, 64))
     reference = prior.sample(5, seed=1)
@@ -1208,7 +1254,7 @@ def test_native_parameter_sampling_matches_constructors(generator, params):
     """Natively re-sampled parameters follow the Python constructors'
     distributions, and every other parameter stays the template's."""
     from synforecast import generators
-    from synforecast.groups import _resolve
+    from synforecast.groups.series import _resolve
 
     spec = GeneratorSpec(generator=getattr(generators, generator), params=params)
     source = _resolve(spec, "h")
@@ -1245,9 +1291,9 @@ def test_native_parameter_sampling_matches_constructors(generator, params):
 
 
 def test_seed_dependent_generators_without_a_sampler_are_rebuilt(monkeypatch):
-    import synforecast.groups as groups_mod
+    from synforecast.groups import series
 
-    monkeypatch.setattr(groups_mod, "_randomizer", lambda _gen: None)
+    monkeypatch.setattr(series, "_randomizer", lambda _gen: None)
     spec = GeneratorSpec(generator=SARIMAGenerator)
     prior = GroupPrior(
         mechanism=RegressionSpec(target_pool=[spec], driver_pool=[spec]),
@@ -1275,3 +1321,44 @@ def test_randomized_draws_vary_and_replay():
     assert not np.allclose(params[0], params[1])
     for g in prior.sample(4, seed=3):
         np.testing.assert_array_equal(prior.replay(g.recipe).values, g.values)
+
+
+@pytest.mark.parametrize("kind", [np.int64, np.uint64, np.int32])
+def test_seeds_can_be_numpy_integers(kind) -> None:
+    prior = GroupPrior(length=(100, 100))
+    onto = [np.random.default_rng(0).normal(size=200)]
+    for a, b in (
+        (prior.sample(2, 42), prior.sample(2, kind(42))),
+        (prior.sample_onto(onto, 42), prior.sample_onto(onto, kind(42))),
+    ):
+        for x, y in zip(a, b, strict=True):
+            np.testing.assert_array_equal(x.values, y.values)
+            assert json.dumps(x.recipe) == json.dumps(y.recipe)
+
+
+def test_seeds_must_be_whole_and_not_negative() -> None:
+    prior = GroupPrior(length=(100, 100))
+    with pytest.raises(ValueError, match="must be >= 0"):
+        prior.sample(1, seed=-1)
+    with pytest.raises(ValueError, match="must be >= 0"):
+        prior.sample(1, seed=0, start_group=-1)
+    with pytest.raises(TypeError):
+        prior.sample(1, seed=1.5)
+
+
+def test_generators_can_return_strided_arrays() -> None:
+    series = GeneratorSpec(generator=_Strided)
+    linked = LinkedDrivers(source=series, drivers=[series] * 2, p_consequence=1.0)
+    for driver in (series, linked):
+        mechanism = RegressionSpec(
+            target_pool=[series],
+            driver_pool=[driver],
+            n_covariates=(2, 2),
+            n_informative=(1, 1),
+            p_null=0.0,
+            p_known_future=1.0,
+            forecast=ForecastSpec(),
+        )
+        prior = GroupPrior(mechanism=mechanism, length=(100, 100), max_redraws=0)
+        for group in prior.sample(5, seed=0):
+            assert np.isfinite(group.values).all()

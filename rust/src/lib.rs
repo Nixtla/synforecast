@@ -20,6 +20,7 @@ pub mod linalg;
 pub mod overlays;
 pub mod pattern_injection;
 pub mod rng;
+pub mod support;
 
 #[pymodule]
 fn _lib(m: &Bound<'_, PyModule>) -> PyResult<()> {

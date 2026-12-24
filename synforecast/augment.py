@@ -11,16 +11,15 @@ import logging
 import math
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, Self, get_args
+from typing import Annotated, Any, Literal, get_args
 
 import narwhals.stable.v2 as nw
 import numpy as np
 from narwhals.stable.v2.typing import IntoFrameT
 from pydantic import (
     AfterValidator,
-    BaseModel,
     BeforeValidator,
     ConfigDict,
     Field,
@@ -32,8 +31,10 @@ from synforecast._analysis import classify_series, detect_seasonality
 from synforecast._dtw import nearest_dtw_neighbors
 from synforecast._fitting import fit_generator_params
 from synforecast._lib import augmentation as _rs_augmentation
+from synforecast._spec import CheckedCopy
 from synforecast.base import _categorize_ids
-from synforecast.groups import Group, GroupPrior, RegressionSpec, _given_base
+from synforecast.groups import Group, GroupPrior, RegressionSpec
+from synforecast.groups.given import _given_base
 from synforecast.support import Support
 
 logger = logging.getLogger(__name__)
@@ -117,7 +118,7 @@ Seed = Annotated[int, Field(ge=0), _STRICT]
 _SEED = TypeAdapter(Seed | None, config=ConfigDict(title="seed"))
 
 
-class BaseAugmenter(BaseModel, ABC):
+class BaseAugmenter(CheckedCopy, ABC):
     """Base class for augmentation strategies.
 
     A spec declares a strategy's settings and default ``seed``; ``apply``
@@ -147,27 +148,6 @@ class BaseAugmenter(BaseModel, ABC):
     def _seed(self, seed: int | None) -> int | None:
         """Seed for one call: ``seed`` when given (validated), else the spec's."""
         return self.seed if seed is None else _SEED.validate_python(seed)
-
-    def model_copy(
-        self, *, update: Mapping[str, Any] | None = None, deep: bool = False
-    ) -> Self:
-        """Copy the spec, validating ``update`` like constructor arguments.
-
-        pydantic's ``model_copy`` skips validation, which would store an
-        updated ``generator_override`` as a plain, mutable dict.
-
-        Args:
-            update: Field values to change in the copy.
-            deep: Deep-copy the spec when ``update`` is empty.
-
-        Raises:
-            ValidationError: If ``update`` holds an invalid value or an
-                unknown field.
-        """
-        if not update:
-            return super().model_copy(deep=deep)
-        fields = {name: getattr(self, name) for name in type(self).model_fields}
-        return self.model_validate({**fields, **update})
 
     def apply(
         self,

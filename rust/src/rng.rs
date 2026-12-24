@@ -3,6 +3,15 @@ use rand_distr::{Distribution, Exp, Normal, StandardNormal, Uniform};
 use rand_mt::Mt64;
 use std::f64::consts::PI;
 
+/// The seed of a further stream of `seed`.
+#[inline]
+pub fn sub_seed(seed: u64, stream: u64) -> u64 {
+    let mut z = seed ^ stream.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// RNG wrapper using Mersenne Twister 19937-64.
 /// Uses Mersenne Twister 19937-64 (same algorithm as std::mt19937_64).
 pub struct SfRng {

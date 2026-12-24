@@ -108,7 +108,8 @@ class TestCoupled:
         loaded = json.loads(json.dumps(batch[1].recipe, allow_nan=False))
         np.testing.assert_array_equal(prior.replay(loaded).values, batch[1].values)
         other = prior.sample(1, seed=3)[0]
-        assert not np.allclose(other.values, batch[0].values[:, : other.length])
+        n = min(other.length, batch[0].length)
+        assert not np.allclose(other.values[0, :n], batch[0].values[0, :n])
 
     def test_single_channel(self) -> None:
         group = _coupled(spec={"n_channels": (1, 1)}).sample(1, seed=0)[0]
