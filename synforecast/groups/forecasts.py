@@ -131,23 +131,9 @@ def _issue(
     it, one forecast run: fresh errors whose variance grows with the lead by
     the factor ``1 + growth * lead / horizon``.
     """
+    truth = np.ascontiguousarray(truth, dtype=np.float64)
     how = tuple(config[k] for k in ("error", "phi", "growth", "gain", "offset"))
     end = burn_in + plan.length
     return _rs_groups.issue(
         truth, window, burn_in, end, plan.origin, (*how, config["seed"]), stream
     )
-
-
-def _issue_row(
-    latent: np.ndarray,
-    row: int,
-    truth: np.ndarray,
-    window: int,
-    plan: Plan,
-    burn_in: int,
-    config: dict[str, Any],
-) -> None:
-    """Replace the emitted window of a latent channel by an issued forecast of
-    ``truth``, sized on its first ``window`` steps."""
-    emitted = slice(burn_in, burn_in + plan.length)
-    latent[row, emitted] = _issue(truth, window, plan, burn_in, config)

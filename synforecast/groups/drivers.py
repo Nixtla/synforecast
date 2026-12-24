@@ -36,7 +36,7 @@ class Response(_EdgePrior):
         max_lead (int): Largest lead in steps; at least 1 with ``p_lead``
             (default: 0).
         p_oscillation (float): Probability that a distributed lag oscillates,
-            damped (default: 0).
+            damped; needs ``p_adstock`` (default: 0).
         oscillation_period (tuple[float, float]): Range of its period in
             steps, log-uniform, at least 2 (default: (6, 48)).
         p_rebound (float): Probability of an opposite rebound after the effect
@@ -79,6 +79,8 @@ class Response(_EdgePrior):
             raise ValueError("modulator_pool must not be empty")
         if self.p_lead > 0 and self.max_lead < 1:
             raise ValueError("p_lead needs max_lead >= 1")
+        if self.p_oscillation > 0 and self.p_adstock == 0:
+            raise ValueError("p_oscillation needs p_adstock, whose decay damps it")
         _check_range("oscillation_period", self.oscillation_period, 2.0, np.inf)
         _check_range("rebound", self.rebound, 0.0, 1.0)
         _check_range("modulation_depth", self.modulation_depth, 0.0, 1.0)
@@ -123,8 +125,9 @@ class Capacity(_Spec):
         p_backlog (float): Probability that demand above the capacity waits
             instead of being lost, so that the target stays at its capacity
             after a peak (default: 0).
-        backlog (tuple[float, float]): Range of the share that waits from one
-            step to the next (default: (0.5, 1)).
+        backlog (tuple[float, float]): Range of the share of what waits that is
+            still there at the next step, also while a :class:`Closure` shuts
+            the target down; the rest gives up (default: (0.5, 1)).
     """
 
     _optional: ClassVar[frozenset[str]] = frozenset({"p_backlog", "backlog"})
@@ -154,9 +157,10 @@ class Link(_EdgePrior):
       or :class:`~synforecast.generators.PriceGenerator` takes part in that
       share of the events of its cause: the flag is on, or the price is
       discounted. Its own settings for when events happen (share, duration,
-      period) are not used. If the cause is not a series of events itself,
-      its highest values are the events (``event_share``), or its lowest for a
-      price.
+      period) are not used. The events of a price are its promotions, not its
+      regular changes. If the cause has no events, its highest values are the
+      events (``event_share``), or its lowest for a price class that is not
+      from this library.
     - Any other covariate gets that share of its variance from its cause, which
       enters through a sampled edge kind, lag and direction, as in
       :class:`Response`. The covariate keeps its own level, variance and
@@ -185,15 +189,17 @@ class Link(_EdgePrior):
             geometric distributed lag (default: 0).
         adstock_decay (tuple[float, float]): Range of its decay (default:
             (0.3, 0.9)).
-        sign (int | None): Direction, 1 or -1. None draws it for a covariate
-            that gets a share of its variance, and is 1 for one that takes part
-            in events: its cause's highest values are the events, with -1 its
-            lowest. What has events itself is followed as it is, whatever the
-            sign (default: None).
+        sign (int | None): Direction, 1 or -1. A covariate that gets a share of
+            its variance rises with its cause, or falls with -1, also if the
+            cause is a series of events; None draws one of the two. For a
+            covariate that takes part in events, the highest values of its cause
+            are the events, or the lowest with -1; None is 1. It joins the
+            events of a cause that has them whatever the sign (default: None).
         event_share (tuple[float, float]): Range of the share of steps that
-            count as events of a cause that is not a series of events. A cause
+            count as events of a cause that has none itself. A cause
             that stays at its highest value for longer has all of those steps
-            as events (default: (0.05, 0.3)).
+            as events. At 0 no step is an event, and at 1 every step is
+            (default: (0.05, 0.3)).
     """
 
     edge_kinds: tuple[EdgeKind, ...] = ("linear", "saturating")
@@ -315,20 +321,14 @@ class SourceSpec(_Driver):
 
     Args:
         series (GeneratorSpec): Dynamics of the cause.
-        response (Response | Closure | None): How the target responds to it, in
-            groups where it does (``p_proxy``, ``p_confounded``); None takes the
-            mechanism's (default: None).
+        response (Response | Closure | Capacity | None): How the target responds
+            to it, in groups where it does (``p_proxy``, ``p_confounded``); None
+            takes the mechanism's (default: None).
         scale (str): The units of that response, as in :class:`DriverSpec`
             (default: 'window').
         sign (int | None): Its direction, as in :class:`DriverSpec`
             (default: None).
     """
-
-    @model_validator(mode="after")
-    def _check(self) -> SourceSpec:
-        if isinstance(self.response, Capacity):
-            raise ValueError("the source cannot be a capacity")
-        return self
 
 
 class FollowerSpec(_Covariate):

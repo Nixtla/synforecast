@@ -12,7 +12,8 @@
   lags, product and gate interactions, geometric distributed lags, effect
   persistence, target AR feedback, additive or multiplicative composition,
   null groups, and an effect strength calibrated on a discarded burn-in
-  window so no later value shapes the effect. Every covariate is known in the
+  window, so that the effect at a step uses no later value of a covariate
+  unless it has a lead. Every covariate is known in the
   future or past-only (`p_known_future`), independently of whether it is
   informative. `FixedRegressionSpec` gives explicit terms for controlled
   tasks. `GroupBatch` returns aligned channel arrays with versioned recipes,
@@ -23,7 +24,7 @@
   `shuffle_covariates()` control that works across lengths;
   `GroupPrior.replay()` rebuilds one group from its recipe, also in later
   releases with the same `RECIPE_VERSION`, and `draw_channel()` any latent
-  channel. `GeneratorSpec` wraps a generator:
+  channel, a linked covariate before it follows its causes. `GeneratorSpec` wraps a generator:
   seed-independent native parameters are cached as a template, constructor
   randomized generators are rebuilt per draw. `probe_suite()` returns fixed
   identity, sum, nonlinear and quadratic covariate-extraction probes with
@@ -82,7 +83,8 @@
     `source`, such as a promotion that shows in a price and in a flag, or
     weather that moves several measurements. A `Link` sets how a covariate
     follows its cause: the share of its events or variance that comes from it,
-    and the shape, lag and direction. Covariates can follow each other
+    and the shape, lag and direction. The events of a price are its promotions.
+    Covariates can follow each other
     (`p_chain`) and have several causes (`n_causes`), and the target can respond
     to a hidden series instead of to the covariates (`p_proxy`) or as well
     (`p_confounded`). Some drivers can stay hidden (`n_hidden`), and covariates
@@ -96,8 +98,9 @@
     group again from its recipe.
   - `Closure` and `Capacity`: covariates that shut the target down or cap it.
     Demand above a capacity is lost, or waits for later steps
-    (`Capacity(p_backlog=...)`), also while the target is shut down. `Term` has the matching `switch` and `capacity`
-    kinds, `lead`, `adstock`, `period` and `backlog`.
+    (`Capacity(p_backlog=...)`), also while the target is shut down; a share
+    of what waits gives up at each step (`backlog`). `Term` has the matching
+    `switch` and `capacity` kinds, `lead`, `adstock`, `period` and `backlog`.
   - `RegressionSpec(p_count=...)`: non-negative targets observed as counts.
   - `ForecastSpec`: known-future covariates that are forecasts rather than the
     realized series, with the size, persistence, growth over the horizon and
@@ -120,7 +123,11 @@
   - `SimulationSpec(simulator=...)`: a target and covariates read off one
     simulated system, so that they, and their forecasts, agree with each other.
     `EnergySimulator` simulates the weather of a site and the load, solar power,
-    wind power or price that follows from it.
+    wind power or price that follows from it. Another domain subclasses
+    `synforecast.groups.Simulator`, at any frequency with steps of the same
+    length, and gives it a `kind` of its own. What a simulator lacks is an
+    error: covariates or supports of a target, variables for distractors, and
+    the `states` that forecast errors enter.
   - Priors for a domain, `retail_prior()` for sales and `energy_prior()` for
     load, solar power, wind power or prices driven by simulated weather, observed
     through consistent forecasts or measurements. They return a complete
@@ -279,8 +286,10 @@
   round-trips through `model_dump`/JSON to an equal spec. Integral floats are
   stored as integers, so `1`, `1.0` and `"1"` are one key and still match a
   `unique_id` upcast to float.
-- A spec's `model_copy(update=...)` validates the update like constructor
-  arguments, so an updated `generator_override` stays read-only and hashable.
+- `model_copy(update=...)` of an augmenter, `GroupPrior`, the specs it takes or
+  a `Support` validates the update like constructor arguments. An updated
+  `generator_override` stays read-only and hashable, and a changed copy equals
+  a newly built spec, with a fingerprint of its own.
 - `SynAugment.augment_single_series` validates `n_augment` (1 to 1000) like
   `FitAndSimulate`; `n_augment=0` used to return an empty list.
 - pandas output of a spec's `apply` and of every `SynAugment` method has a
@@ -288,6 +297,12 @@
 
 ### Fixed
 
+- Native calls no longer hang in a process forked after the parent had made one,
+  such as the workers of a data loader. The threads of the parent do not exist
+  there, and the process now starts its own. This holds for `generate()`,
+  `GroupPrior`, the `DBA` augmenter, feature diagnostics and
+  `MARGenerator.tune_to_features`, with any `n_jobs`; `n_jobs=1` uses the calling
+  thread instead of a pool of one.
 - Variance changepoints skip missing values in their rolling mean and leave
   them missing, instead of spreading NaN through the rest of the series
   (seen on IoTSensor series, whose failures leave gaps).

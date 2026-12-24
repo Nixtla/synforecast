@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 
@@ -9,17 +9,24 @@ use crate::generators::{
 };
 use crate::overlays::{apply_overlays, OverlayPlan};
 
-/// Return a cached rayon `ThreadPool` for the given worker count.
+/// Return a cached rayon `ThreadPool` for the given worker count; 0 is rayon's
+/// default number.
 ///
 /// The pool is created once on first use and reused on subsequent calls with
 /// the same `n_workers` value.  If `n_workers` changes, the old pool is
-/// dropped and a new one is built.
-pub(crate) fn get_or_create_pool(n_workers: usize) -> Result<Arc<rayon::ThreadPool>, String> {
-    static CACHED: Mutex<Option<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+/// dropped and a new one is built, as it is in a forked process.
+fn get_or_create_pool(n_workers: usize) -> Result<Arc<rayon::ThreadPool>, String> {
+    type Cached = (u32, usize, Arc<rayon::ThreadPool>);
+    static CACHED: Mutex<Option<Cached>> = Mutex::new(None);
+    let process = std::process::id();
     let mut guard = CACHED.lock().unwrap();
-    if let Some((w, pool)) = guard.as_ref() {
-        if *w == n_workers {
+    if let Some((owner, w, pool)) = guard.as_ref() {
+        if (*owner, *w) == (process, n_workers) {
             return Ok(Arc::clone(pool));
+        }
+        if *owner != process {
+            // Its threads are not in this process, so nothing can end them
+            std::mem::forget(guard.take());
         }
     }
     let pool = Arc::new(
@@ -28,8 +35,46 @@ pub(crate) fn get_or_create_pool(n_workers: usize) -> Result<Arc<rayon::ThreadPo
             .build()
             .map_err(|e| format!("failed to build rayon thread pool: {e}"))?,
     );
-    *guard = Some((n_workers, Arc::clone(&pool)));
+    *guard = Some((process, n_workers, Arc::clone(&pool)));
     Ok(pool)
+}
+
+/// Run `work`, whose parallel iterators use `n_workers` threads; 0 is the global
+/// pool. Every parallel iterator of the crate must run in here: a `fork`, as data
+/// loaders use, does not copy the threads of a pool, and the child would wait for
+/// them forever. A forked process gets a pool of its own.
+pub(crate) fn in_pool<R: Send>(
+    n_workers: usize,
+    work: impl FnOnce() -> R + Send,
+) -> Result<R, String> {
+    // The process whose threads the global pool has
+    static OWNER: OnceLock<u32> = OnceLock::new();
+    if n_workers == 0 {
+        let process = std::process::id();
+        let nested = rayon::current_thread_index().is_some();
+        if nested || *OWNER.get_or_init(|| process) == process {
+            return Ok(work());
+        }
+    }
+    Ok(get_or_create_pool(n_workers)?.install(work))
+}
+
+/// `work` on every item, in order. One worker is the calling thread itself, and
+/// others are those of [`in_pool`].
+pub(crate) fn map_items<I, T, C>(
+    n_workers: usize,
+    items: Vec<I>,
+    work: impl Fn(I) -> T + Send + Sync,
+) -> Result<C, String>
+where
+    I: Send,
+    T: Send,
+    C: FromIterator<T> + FromParallelIterator<T> + Send,
+{
+    if n_workers == 1 {
+        return Ok(items.into_iter().map(work).collect());
+    }
+    in_pool(n_workers, || items.into_par_iter().map(work).collect())
 }
 
 // Generator type IDs — must match Python-side _GEN_TYPE_MAP
@@ -65,6 +110,9 @@ pub const GEN_EVENT: i32 = 32;
 pub const GEN_STEP: i32 = 33;
 pub const GEN_PRICE: i32 = 34;
 pub const GEN_SCHEDULE: i32 = 35;
+/// The promotions of a [`GEN_PRICE`] series with the same parameters, seed and
+/// events. Not a generator of its own: only `synforecast.groups` asks for it.
+pub const GEN_PROMOTIONS: i32 = 1034;
 
 /// Per-series result returned from batch generation.
 #[derive(Debug)]
@@ -140,7 +188,7 @@ pub(crate) fn dispatch_with_events(
     seed: u64,
     shared: Option<SharedEvents>,
 ) -> Result<(), String> {
-    if shared.is_some() && !matches!(gen_type, GEN_EVENT | GEN_PRICE) {
+    if shared.is_some() && !matches!(gen_type, GEN_EVENT | GEN_PRICE | GEN_PROMOTIONS) {
         return Err("only the event and price generators take shared events".into());
     }
     match gen_type {
@@ -373,7 +421,7 @@ pub(crate) fn dispatch_with_events(
                 seed,
             );
         }
-        GEN_PRICE => {
+        GEN_PRICE | GEN_PROMOTIONS => {
             // sp: [price_lo, price_hi, change_rate_lo, change_rate_hi,
             //      change_std, promo_share_lo, promo_share_hi,
             //      promo_duration_lo, promo_duration_hi, discount_lo,
@@ -389,7 +437,11 @@ pub(crate) fn dispatch_with_events(
                 discount: (sp[9], sp[10]),
                 decimals: sp[11] as i32,
             };
-            covariates::price(out, &ranges, shared, seed);
+            if gen_type == GEN_PRICE {
+                covariates::price(out, &ranges, shared, seed);
+            } else {
+                covariates::promotions(out, &ranges, shared, seed);
+            }
         }
         GEN_SCHEDULE => {
             // sp: [period, segments_lo, segments_hi, peak_lo, peak_hi,
@@ -672,10 +724,7 @@ fn finish_series(mut values: Vec<f64>, plan: &OverlayPlan, seeds: [u64; 3]) -> S
 /// safe to generate in parallel. Pattern injection is applied per-series inside
 /// the rayon scope.
 ///
-/// When `n_workers > 0`, a cached rayon thread pool with that many threads is
-/// used (created once, reused on subsequent calls with the same count).
-/// When `n_workers == 0`, the global rayon pool is used (defaults to all
-/// available cores).
+/// `n_workers` as in [`map_items`].
 ///
 /// # Errors
 ///
@@ -703,30 +752,20 @@ pub fn generate_batch(
         plan.check_length(longest.max(0) as usize)?;
     }
 
-    let work = || {
-        lengths
-            .par_iter()
-            .zip(gen_seeds.par_iter())
-            .zip(pi_seeds.par_chunks(3))
-            .map(|((&len, &gen_seed), pi_chunk)| {
-                let l = len as usize;
-                let mut values = vec![0.0f64; l];
-
-                dispatch_generator(gen_type, &mut values, scalar_params, array_params, gen_seed)?;
-                Ok(finish_series(
-                    values,
-                    plan,
-                    [pi_chunk[0], pi_chunk[1], pi_chunk[2]],
-                ))
-            })
-            .collect()
-    };
-
-    if n_workers > 0 {
-        get_or_create_pool(n_workers)?.install(work)
-    } else {
-        work()
-    }
+    let tasks: Vec<_> = lengths
+        .iter()
+        .zip(gen_seeds)
+        .zip(pi_seeds.chunks(3))
+        .collect();
+    map_items(n_workers, tasks, |((&len, &gen_seed), pi_chunk)| {
+        let mut values = vec![0.0f64; len as usize];
+        dispatch_generator(gen_type, &mut values, scalar_params, array_params, gen_seed)?;
+        Ok(finish_series(
+            values,
+            plan,
+            [pi_chunk[0], pi_chunk[1], pi_chunk[2]],
+        ))
+    })?
 }
 
 /// Generate series from multiple generators in parallel via rayon.
@@ -734,9 +773,7 @@ pub fn generate_batch(
 /// Flattens all series from all generators into one rayon work pool so that
 /// work-stealing balances heterogeneous generator workloads naturally.
 ///
-/// When `n_workers > 0`, a cached rayon thread pool with that many threads is
-/// used (see `get_or_create_pool`). When `n_workers == 0`, the global rayon
-/// pool is used (defaults to all available cores).
+/// `n_workers` as in [`map_items`].
 ///
 /// # Errors
 ///
@@ -760,44 +797,33 @@ pub fn generate_multi_batch(
         }
     }
 
-    let work = || {
-        tasks
-            .into_par_iter()
-            .map(|(gi, si)| {
-                let spec = &specs[gi];
-                let len = spec.lengths[si] as usize;
-                let mut values = vec![0.0f64; len];
+    let flat_results: Result<Vec<_>, String> = map_items(n_workers, tasks, |(gi, si)| {
+        let spec = &specs[gi];
+        let len = spec.lengths[si] as usize;
+        let mut values = vec![0.0f64; len];
 
-                dispatch_generator(
-                    spec.gen_type,
-                    &mut values,
-                    &spec.scalar_params,
-                    &spec.array_params,
-                    spec.gen_seeds[si],
-                )?;
+        dispatch_generator(
+            spec.gen_type,
+            &mut values,
+            &spec.scalar_params,
+            &spec.array_params,
+            spec.gen_seeds[si],
+        )?;
 
-                let seeds = [
-                    spec.pi_seeds[si * 3],
-                    spec.pi_seeds[si * 3 + 1],
-                    spec.pi_seeds[si * 3 + 2],
-                ];
-                Ok((gi, si, finish_series(values, &spec.plan, seeds)))
-            })
-            .collect::<Result<Vec<_>, String>>()
-    };
-
-    let flat_results = if n_workers > 0 {
-        get_or_create_pool(n_workers)?.install(work)?
-    } else {
-        work()?
-    };
+        let seeds = [
+            spec.pi_seeds[si * 3],
+            spec.pi_seeds[si * 3 + 1],
+            spec.pi_seeds[si * 3 + 2],
+        ];
+        Ok((gi, si, finish_series(values, &spec.plan, seeds)))
+    })?;
 
     // Regroup by generator index, pre-allocating each inner Vec
     let mut grouped: Vec<Vec<(usize, SeriesResult)>> = specs
         .iter()
         .map(|s| Vec::with_capacity(s.lengths.len()))
         .collect();
-    for (gi, si, result) in flat_results {
+    for (gi, si, result) in flat_results? {
         grouped[gi].push((si, result));
     }
     // Sort each group by series index and extract results
@@ -814,6 +840,18 @@ pub fn generate_multi_batch(
 mod tests {
     use super::*;
     use crate::overlays::{AnomalyPlan, ChangepointPlan, MissingPlan};
+
+    #[test]
+    fn one_worker_is_the_calling_thread() {
+        let here = std::thread::current().id();
+        let work = |i: usize| (i, std::thread::current().id() == here);
+        let one: Vec<_> = map_items(1, vec![1, 2, 3], work).unwrap();
+        assert_eq!(one, [(1, true), (2, true), (3, true)]);
+        for n_workers in [0, 2] {
+            let many: Vec<_> = map_items(n_workers, vec![1, 2, 3], work).unwrap();
+            assert_eq!(many, [(1, false), (2, false), (3, false)]);
+        }
+    }
 
     #[test]
     fn test_generate_batch_random_walk() {

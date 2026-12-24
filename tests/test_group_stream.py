@@ -10,14 +10,14 @@ from synforecast.groups.base import _log_uniform, _maybe, _Stream
 from tests.helpers import assert_distribution, assert_mean
 
 EXPECTED = (
-    0.16418540751178423,
-    3.2571280033058976,
-    9,
-    -3,
-    [1, 0, 2, 3],
+    0.2629444056359247,
+    3.487059361566344,
+    2,
+    -1,
+    [3, 1, 0, 2],
     # Its logarithm and cosine round differently from one platform to another
-    pytest.approx(-0.46579496535361564, rel=1e-14, abs=0.0),
-    6737705417552867328,
+    pytest.approx(-1.5470390992001268, rel=1e-14, abs=0.0),
+    7276125783634200222,
 )
 
 

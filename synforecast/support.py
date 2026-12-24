@@ -5,12 +5,13 @@ from typing import Any, Literal, get_args
 
 import numpy as np
 from pydantic import (
-    BaseModel,
     ConfigDict,
     Field,
     model_serializer,
     model_validator,
 )
+
+from synforecast._spec import CheckedCopy
 
 SupportName = Literal["real", "nonnegative", "fraction", "count", "binary"]
 
@@ -19,7 +20,7 @@ SupportName = Literal["real", "nonnegative", "fraction", "count", "binary"]
 _TOLERANCE = 16 * float(np.finfo(np.float64).eps)
 
 
-class Support(BaseModel):
+class Support(CheckedCopy):
     """The values a series can take: bounds, and the step of its grid.
 
     Args:
@@ -74,6 +75,12 @@ class Support(BaseModel):
     def nonnegative(self) -> bool:
         """Whether every value is at least 0."""
         return self.low is not None and self.low >= 0
+
+    @property
+    def is_binary(self) -> bool:
+        """Whether the values are 0 and 1. Compares the fields: on pydantic 2.0
+        two equal supports differ once one has cached a property."""
+        return (self.low, self.high, self.step) == (0, 1, 1)
 
     @property
     def bounds(self) -> tuple[float, float]:

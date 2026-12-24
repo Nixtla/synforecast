@@ -2,7 +2,6 @@ use crate::augmentation as algorithms;
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use rayon::prelude::*;
 use std::sync::Mutex;
 
 type PyDecomposition = (Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>);
@@ -158,34 +157,21 @@ fn mar_features_batch(
             "invalid MAR feature batch dimensions or lengths",
         ));
     }
-    let work = || {
-        (0..scalars.len())
-            .into_par_iter()
-            .map(|i| {
-                lengths
-                    .iter()
-                    .zip(&seeds[i])
-                    .map(|(&length, &seed)| {
-                        let mut values = vec![0.0; length];
-                        crate::generators::mar::mar(&mut values, &scalars[i], &arrays[i], seed)
-                            .ok()?;
-                        let (entropy, trend, seasonal, acf) =
-                            algorithms::compute_features(&values, period).ok()?;
-                        Some([entropy, trend, seasonal, acf])
-                    })
-                    .collect::<Option<Vec<_>>>()
+    let score = |i: usize| {
+        lengths
+            .iter()
+            .zip(&seeds[i])
+            .map(|(&length, &seed)| {
+                let mut values = vec![0.0; length];
+                crate::generators::mar::mar(&mut values, &scalars[i], &arrays[i], seed).ok()?;
+                let (entropy, trend, seasonal, acf) =
+                    algorithms::compute_features(&values, period).ok()?;
+                Some([entropy, trend, seasonal, acf])
             })
-            .collect()
+            .collect::<Option<Vec<_>>>()
     };
-    py.detach(|| {
-        if n_workers == 0 {
-            Ok(work())
-        } else {
-            Ok(crate::batch::get_or_create_pool(n_workers)
-                .map_err(PyValueError::new_err)?
-                .install(work))
-        }
-    })
+    py.detach(|| crate::batch::map_items(n_workers, (0..scalars.len()).collect(), score))
+        .map_err(PyValueError::new_err)
 }
 
 #[pyfunction]
@@ -249,14 +235,9 @@ fn compute_feature_set_batch(
         .map(|&offset| usize::try_from(offset))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| PyValueError::new_err("offsets must be non-negative"))?;
-    let work = || algorithms::compute_feature_set_batch(&values, &offsets, period, window_size);
     let rows = py
         .detach(|| {
-            if n_workers == 0 {
-                work()
-            } else {
-                crate::batch::get_or_create_pool(n_workers)?.install(work)
-            }
+            algorithms::compute_feature_set_batch(&values, &offsets, period, window_size, n_workers)
         })
         .map_err(PyValueError::new_err)?;
     Ok(PyArray1::from_vec(py, rows).into())

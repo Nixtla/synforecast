@@ -12,6 +12,7 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use crate::batch::{in_pool, map_items};
 use crate::{fft, rng::SfRng};
 
 pub type Decomposition = (Vec<f64>, Vec<f64>, Vec<f64>);
@@ -197,15 +198,15 @@ pub fn nearest_dtw_neighbors(
     const CHUNK_SIZE: usize = 4096;
     let mut pairs = Vec::with_capacity(CHUNK_SIZE);
     let mut evaluate = |pairs: &[(usize, usize)]| -> Result<(), String> {
-        let distances = pairs
-            .par_iter()
-            .map(|&(i, j)| {
-                let (a, b) = (&series[i], &series[j]);
-                let band = ((window_fraction * a.len().max(b.len()) as f64).ceil() as usize)
-                    .max(a.len().abs_diff(b.len()) + 1);
-                dtw_distance(a, b, Some(band))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let distance = |&(i, j): &(usize, usize)| {
+            let (a, b) = (&series[i], &series[j]);
+            let band = ((window_fraction * a.len().max(b.len()) as f64).ceil() as usize)
+                .max(a.len().abs_diff(b.len()) + 1);
+            dtw_distance(a, b, Some(band))
+        };
+        let distances: Result<Vec<_>, String> =
+            in_pool(0, || pairs.par_iter().map(distance).collect())?;
+        let distances = distances?;
         for (&(i, j), distance) in pairs.iter().zip(distances) {
             for (source, index) in [(i, j), (j, i)] {
                 let heap = &mut nearest[source];
@@ -274,7 +275,7 @@ fn alignment_paths(
     for chunk in series.chunks(8) {
         let align = |values: &&[f64]| dtw_alignment(center, values, band).map(|(_, path)| path);
         let results: Result<Vec<_>, _> = if parallel {
-            chunk.par_iter().map(align).collect()
+            in_pool(0, || chunk.par_iter().map(align).collect())?
         } else {
             chunk.iter().map(align).collect()
         };
@@ -343,33 +344,32 @@ pub fn dba_barycenters(
     for iteration in 0..n_iterations {
         for (group, weight_group) in centers.chunks_mut(8).zip(weights.chunks(8)) {
             check()?;
-            group
-                .par_iter_mut()
-                .zip(weight_group.par_iter())
-                .try_for_each(|(center, row)| -> Result<(), String> {
-                    let next;
-                    let paths = if iteration == 0 {
-                        &initial
-                    } else {
-                        next = alignment_paths(center, &series, band, weights.len() == 1)?;
-                        &next
-                    };
-                    let mut sums = vec![0.0; center.len()];
-                    let mut totals = vec![0.0; center.len()];
-                    // Keep accumulation order independent of worker scheduling.
-                    for ((values, path), weight) in series.iter().zip(paths).zip(row) {
-                        for &(i, j) in path {
-                            sums[i] += weight * values[j];
-                            totals[i] += weight;
-                        }
+            let refine = |(center, row): (&mut Vec<f64>, &Vec<f64>)| -> Result<(), String> {
+                let next;
+                let paths = if iteration == 0 {
+                    &initial
+                } else {
+                    next = alignment_paths(center, &series, band, weights.len() == 1)?;
+                    &next
+                };
+                let mut sums = vec![0.0; center.len()];
+                let mut totals = vec![0.0; center.len()];
+                // Keep accumulation order independent of worker scheduling.
+                for ((values, path), weight) in series.iter().zip(paths).zip(row) {
+                    for &(i, j) in path {
+                        sums[i] += weight * values[j];
+                        totals[i] += weight;
                     }
-                    for i in 0..center.len() {
-                        if totals[i] > 0.0 {
-                            center[i] = sums[i] / totals[i];
-                        }
+                }
+                for i in 0..center.len() {
+                    if totals[i] > 0.0 {
+                        center[i] = sums[i] / totals[i];
                     }
-                    Ok(())
-                })?;
+                }
+                Ok(())
+            };
+            let copies = group.par_iter_mut().zip(weight_group.par_iter());
+            in_pool(0, || copies.try_for_each(refine))??;
         }
     }
     check()?;
@@ -733,6 +733,7 @@ pub fn compute_feature_set_batch(
     offsets: &[usize],
     period: Option<usize>,
     window_size: Option<usize>,
+    n_workers: usize,
 ) -> Result<Vec<f64>, String> {
     if offsets.len() < 2
         || offsets[0] != 0
@@ -744,16 +745,13 @@ pub fn compute_feature_set_batch(
     let n_series = offsets.len() - 1;
     let mut order: Vec<usize> = (0..n_series).collect();
     order.sort_by_key(|&i| offsets[i + 1] - offsets[i]);
-    let rows = order
-        .par_iter()
-        .map(|&i| {
-            compute_feature_set(&values[offsets[i]..offsets[i + 1]], period, window_size)
-                .map(|row| (i, row))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let rows: Result<Vec<_>, String> = map_items(n_workers, order, |i| {
+        compute_feature_set(&values[offsets[i]..offsets[i + 1]], period, window_size)
+            .map(|row| (i, row))
+    })?;
     let width = FEATURE_SET_SIZE;
     let mut output = vec![0.0; n_series * width];
-    for (i, row) in rows {
+    for (i, row) in rows? {
         output[i * width..(i + 1) * width].copy_from_slice(&row);
     }
     Ok(output)
@@ -954,7 +952,7 @@ mod tests {
             offsets.push(offsets.last().unwrap() + values.len());
         }
         let flat: Vec<f64> = series.concat();
-        let rows = compute_feature_set_batch(&flat, &offsets, Some(4), None).unwrap();
+        let rows = compute_feature_set_batch(&flat, &offsets, Some(4), None, 0).unwrap();
         for (i, values) in series.iter().enumerate() {
             let expected = compute_feature_set(values, Some(4), None).unwrap();
             let actual = &rows[i * FEATURE_SET_SIZE..(i + 1) * FEATURE_SET_SIZE];
@@ -962,8 +960,8 @@ mod tests {
                 assert!(a == e || (a.is_nan() && e.is_nan()));
             }
         }
-        assert!(compute_feature_set_batch(&flat, &[0, 3], None, None).is_err());
-        assert!(compute_feature_set_batch(&flat, &[0, 0, flat.len()], None, None).is_err());
+        assert!(compute_feature_set_batch(&flat, &[0, 3], None, None, 0).is_err());
+        assert!(compute_feature_set_batch(&flat, &[0, 0, flat.len()], None, None, 0).is_err());
     }
 
     #[test]

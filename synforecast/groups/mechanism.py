@@ -4,24 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
+from synforecast._numeric import MAX_ABS
 from synforecast.groups.base import _Spec
+from synforecast.groups.sampling import Draft, draw_plans, overlay_drafts
 from synforecast.groups.series import GeneratorSpec
 from synforecast.support import REAL, Support
 
 if TYPE_CHECKING:
-    from synforecast.groups.compose import Composed
-    from synforecast.groups.links import _LinkPlan
+    from synforecast.groups.given import _GivenBase
+    from synforecast.groups.graph import CausalGraph
     from synforecast.groups.prior import GroupPrior
 
 
 @dataclass(kw_only=True)
 class Plan:
-    """Everything a group needs except its series values. Each mechanism adds
-    its own fields."""
+    """The random choices of a group: all it needs beside the series that are
+    drawn or simulated from them. Each mechanism adds its own fields."""
 
     group_id: int
     attempt: int
@@ -35,14 +37,14 @@ class Plan:
     request_channels: Sequence[int] = ()
     # Series supplied by the caller, by request index: not drawn
     given: dict[int, np.ndarray] = field(default_factory=dict)
-    # Requests that follow others, after the ones they follow
-    links: dict[int, _LinkPlan] = field(default_factory=dict)
-    # Those that follow the target, directly or not: drawn after it is composed
-    downstream: frozenset[int] = frozenset()
+    # What the requests follow, if any follow another
+    graph: CausalGraph | None = None
     # Forecast settings of the covariates that are forecasts, by covariate
     issued: dict[int, dict[str, Any]] = field(default_factory=dict)
     # Steps from the start in which the support holds; None for all
     bounded: int | None = None
+    # The target and its forecasts must stay below this magnitude
+    limit: float = MAX_ABS
     # Record of shared events that were added to the latent series
     shared_overlay: dict[str, Any] | None = None
 
@@ -56,12 +58,13 @@ class Plan:
         """The latent rows whose support is that of the target."""
         return {0}
 
-    def depths(self) -> dict[int, int]:
-        """Links between a request and the source it follows, at most."""
-        out: dict[int, int] = {}
-        for request, link in self.links.items():
-            out[request] = 1 + max(out.get(cause.parent, 0) for cause in link.causes)
-        return out
+    @property
+    def limits(self) -> float | np.ndarray:
+        """The magnitude every emitted channel must stay below."""
+        if self.limit == MAX_ABS:
+            return MAX_ABS
+        rows = self.of_target
+        return np.array([[self.limit if i in rows else MAX_ABS] for i in self.order])
 
 
 class Finished(NamedTuple):
@@ -77,17 +80,11 @@ class Finished(NamedTuple):
 class MechanismSpec(_Spec):
     """How the channels of a group are generated and related.
 
-    :class:`GroupPrior` knows mechanisms only through these methods. A plan
-    holds all random choices of a group; ``finish`` assembles the group from the
-    plan and its series, and says why if it cannot.
+    :class:`GroupPrior` knows mechanisms only through these methods. ``_plan``
+    makes all random choices of a group, ``_draw`` draws the series of many plans
+    in batches, and ``_finish`` assembles a group from its draft, or says why it
+    cannot.
     """
-
-    # Whether targets are regressions composed natively from ``base_row`` and
-    # ``driver_rows``, and whether their effect is calibrated
-    _composes: ClassVar[bool] = False
-    _calibrates: ClassVar[bool] = False
-    # Whether shared events can be added to drawn series before the group is made
-    _draws_series: ClassVar[bool] = True
 
     @property
     def largest_lag(self) -> int:
@@ -111,29 +108,38 @@ class MechanismSpec(_Spec):
         attempt]``."""
         raise NotImplementedError
 
-    def _observe(self, prior: GroupPrior, plan: Any, comp: Composed) -> str | None:
-        """Complete the ``target`` of a composed regression as it is observed, or
-        say why it cannot be."""
-        return None
+    def _draw(
+        self, prior: GroupPrior, seed: int, plans: Sequence[Any], workers: int
+    ) -> list[Draft]:
+        """Everything of the planned groups that is drawn in batches."""
+        drafts = draw_plans(prior, plans, workers)
+        overlay_drafts(prior, seed, drafts)
+        return drafts
 
     def _finish(
-        self,
-        prior: GroupPrior,
-        plan: Any,
-        series: list[np.ndarray],
-        comp: Composed | None,
-        recipes: bool,
-        components: bool,
+        self, prior: GroupPrior, draft: Draft, recipes: bool, components: bool
     ) -> Finished | str:
         raise NotImplementedError
+
+    def _given_bases(
+        self, prior: GroupPrior, series: Sequence[np.ndarray], support: Support | None
+    ) -> list[_GivenBase]:
+        """The ``series`` as the bases of targets (``sample_onto``)."""
+        raise ValueError("sample_onto needs a RegressionSpec mechanism")
+
+    def _covariates(
+        self, prior: GroupPrior, recipe: dict[str, Any]
+    ) -> tuple[dict[int, np.ndarray], list[np.ndarray]]:
+        """The covariates of a group by channel, and its hidden series
+        (``draw_covariates``)."""
+        raise ValueError("only groups of a RegressionSpec have drawn covariates")
 
     def _supports(self, plan: Any) -> list[Support]:
         """The support of every channel, in latent order (before the shuffle)."""
         return [REAL] * len(plan.order)
 
     def _made(self, plan: Any) -> set[int]:
-        """The latent rows that are made from others and can leave their
-        support, before overlays."""
+        """The latent rows that can be outside their support, before overlays."""
         return set(range(len(plan.order)))
 
     def _informative(self, plan: Any) -> set[int] | None:
@@ -144,7 +150,7 @@ class MechanismSpec(_Spec):
     def _request_kinds(self, plan: Any) -> list[str]:
         """'target', 'informative', 'covariate' or 'hidden' for every latent
         series a plan draws (shared events with ``apply_to='drivers'``)."""
-        raise ValueError(f"{type(self).__name__} draws no latent series to overlay")
+        raise NotImplementedError
 
     def _channel_kinds(self, plan: Plan, roles: tuple[str, ...]) -> list[str]:
         """'target', 'informative' or 'covariate' for every emitted channel."""
@@ -160,3 +166,13 @@ class MechanismSpec(_Spec):
             for i in range(len(roles))
         ]
         return [kinds[i] for i in plan.order]
+
+
+def _reject_latent_overlays(prior: GroupPrior) -> None:
+    """Raise if ``prior`` overlays drawn series, for a mechanism without any."""
+    if prior.overlays is not None and prior.overlays.apply_to == "drivers":
+        raise ValueError(
+            "apply_to='drivers' needs drawn latent series (regression, fixed "
+            "or coupled); VARX regressors are internal shocks and a "
+            "simulation draws its own system"
+        )

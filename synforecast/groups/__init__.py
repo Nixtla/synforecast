@@ -13,7 +13,7 @@ mechanism decides how the channels relate:
 - :class:`VARXSpec`: a linear VAR panel of targets driven by regressors, with
   an oracle forecast (:class:`VARXTruth`);
 - :class:`SimulationSpec`: a target and covariates read off one simulated system,
-  which a simulator such as :class:`EnergySimulator` supplies.
+  which a :class:`Simulator` such as :class:`EnergySimulator` supplies.
 
 A mechanism is a method: how channels are generated. How one covariate behaves
 is a property of its driver: its response, links and forecasts. A domain is a
@@ -39,8 +39,10 @@ The modules, from the specs up:
 - ``drivers``: covariates, their responses and links; ``pools``: presets;
 - ``mechanism``: the interface of a mechanism, which turns a random stream into
   a plan and a drawn plan into channels and a recipe; ``regression``,
-  ``fixed``, ``coupled``, ``varx`` and ``simulation`` implement it, with
-  ``links`` and ``compose`` for the first two;
+  ``fixed``, ``coupled``, ``varx`` and ``simulation`` implement it;
+- ``compose``: the base of the first two, whose targets are regressions;
+  ``graph``: what causes what in a group, from which its draws, labels and
+  recipe follow; ``links`` draws one;
 - ``energy``: the simulator of a domain;
 - ``sampling``: batched draws of many plans; ``overlays``: patterns on top;
 - ``containers``: the groups that come out; ``prior``: the public entry
@@ -91,12 +93,19 @@ from synforecast.groups.series import (
     default_driver_pool,
     default_target_pool,
 )
-from synforecast.groups.simulation import SimulationSpec
+from synforecast.groups.simulation import (
+    Clock,
+    SimulationSpec,
+    Simulator,
+    System,
+    SystemResponse,
+)
 from synforecast.groups.terms import Term
 from synforecast.groups.varx import VARXSpec, VARXTruth
 
 __all__ = [
     "Capacity",
+    "Clock",
     "Closure",
     "CoupledSpec",
     "DriverSpec",
@@ -116,7 +125,10 @@ __all__ = [
     "RegressionSpec",
     "Response",
     "SimulationSpec",
+    "Simulator",
     "SourceSpec",
+    "System",
+    "SystemResponse",
     "Term",
     "VARXSpec",
     "VARXTruth",
