@@ -238,8 +238,8 @@ pub fn ar_filter_steady(x: &mut [f64], phi: f64) {
 #[inline]
 fn sum_of(x: &[f64], f: impl Fn(f64) -> f64) -> f64 {
     let mut lanes = [0.0; 8];
-    let blocks = x.chunks_exact(8);
-    let rest: f64 = blocks.remainder().iter().map(|v| f(*v)).sum();
+    let (blocks, rest) = x.as_chunks::<8>();
+    let rest: f64 = rest.iter().map(|v| f(*v)).sum();
     for block in blocks {
         lanes.iter_mut().zip(block).for_each(|(l, v)| *l += f(*v));
     }
