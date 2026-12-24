@@ -4,11 +4,11 @@ Reference for all synthetic time series generators in SynForecast, organized by 
 
 ## Overview
 
-SynForecast provides **32 generators** organized into five categories:
+SynForecast provides **36 generators** organized into five categories:
 - **Statistical** (5): Classical time series models
 - **Stochastic** (13): Stochastic process-based generators
 - **Multivariate** (3): Multi-dimensional time series
-- **Domain-Specific** (7): Industry/application-focused generators
+- **Domain-Specific** (11): Industry/application-focused generators
 - **Pretraining** (4): Diversity-targeted generators for foundation-model corpora
 
 All generators share the same constructor and `generate()` interface. Constructors are keyword-only:
@@ -20,7 +20,7 @@ df = gen.generate(n_series=10)
 
 `generate(n_series, start_id=0, n_jobs=-1)` returns a long-format DataFrame with columns `[unique_id, ds, y]`:
 - `unique_id`: integer categorical series identifier
-- `ds`: `datetime64[ns]` timestamp (or `int64` when `freq` is an integer)
+- `ds`: `datetime64` timestamp, in microseconds with pandas 3 and nanoseconds with pandas 2 (or `int64` when `freq` is an integer)
 - `y`: `float64` value
 
 The output is a pandas DataFrame by default; set `engine` to change the output library.
@@ -48,12 +48,12 @@ below states how far that verification reaches:
 | Status | Generators |
 |--------|------------|
 | Theory-tested (23) | RandomWalk, Seasonal, SARIMA, ETS, INAR, GARCH, OrnsteinUhlenbeck, GeometricBrownianMotion, JumpDiffusion, PoissonProcess, Cyclic, FractionalBrownianMotion, HawkesProcess, StochasticVolatility, RegimeSwitching, ChaoticSystem, BoundedProcess, LevyProcess, Copula, VAR, GaussianProcess, StateSpace, IntermittentDemand |
-| Simulator (5) | IoTSensor, EnergyLoad, DailyActiveUsers, VitalSigns, Clickstream |
+| Simulator (9) | IoTSensor, EnergyLoad, DailyActiveUsers, VitalSigns, Clickstream, Event, Step, Price, Schedule |
 | Procedural (4) | TSI, TCM, KernelSynth (published Chronos recipe), MAR (GRATIS recipe) |
 
 Augmentation strategies are frozen specs (`FitAndSimulate`, `Mixup`,
-`MovingBlockBootstrap`, `DBA`) run with `apply(df, ...)`; `SynAugment` is a
-facade over them. See the [README](README.md#augment-observed-series) for seed
+`MovingBlockBootstrap`, `DBA`, `CovariateEffects`) run with `apply(df, ...)`;
+`SynAugment` is a facade over the first four. See the [README](README.md#augment-observed-series) for seed
 semantics, extra columns and `source_col`. The note below applies to both.
 
 A note on fit-and-simulate: outputs match the source series' mean,
@@ -207,7 +207,7 @@ Defined on `BaseGenerator` (`synforecast/base.py`) and accepted by every generat
 
 `overlays` takes an `OverlayConfig` (from `synforecast` or `synforecast.overlays`) with one optional spec per stage; `None` switches a stage off. Stages run on every series in a fixed order, inside the native kernel on every generation path (native batch, per-series Python path, `SynSet`, and generators with their own generation scheme):
 
-base weight → calendar → waveform → changepoints → anomalies → observation → missing
+base weight → calendar → waveform → changepoints → anomalies → halt → observation → missing
 
 - Relative magnitudes (`scale="relative"`) are in standard deviations of the untouched base series, measured once before any stage.
 - Each stage draws from its own stream of the series' seeds, so switching one stage on never moves another, and no stage advances the generator's own random stream. With every stage off, draws are those of the generator alone.
@@ -219,12 +219,18 @@ from synforecast import Anomalies, Calendar, CalendarCycle, Missing, OverlayConf
 from synforecast.generators import RandomWalkGenerator
 
 gen = RandomWalkGenerator(
-    min_length=24 * 28, max_length=24 * 28, freq="h", seed=1,
+    min_length=24 * 28,
+    max_length=24 * 28,
+    freq="h",
+    seed=1,
     overlays=OverlayConfig(
-        calendar=Calendar(cycles=[
-            CalendarCycle(phase="day", harmonics=3),
-            CalendarCycle(phase="week", profile="levels", weight=0.5),
-        ], amplitude=3.0),
+        calendar=Calendar(
+            cycles=[
+                CalendarCycle(phase="day", harmonics=3),
+                CalendarCycle(phase="week", profile="levels", weight=0.5),
+            ],
+            amplitude=3.0,
+        ),
         anomalies=Anomalies(types=["spike"], fraction=0.01, scale="relative"),
         missing=Missing(rate=0.05),
     ),
@@ -238,6 +244,7 @@ gen = RandomWalkGenerator(
 | `waveform` | `None` | `Waveform`: a sharp-edged template with its period in steps |
 | `changepoints` | `None` | `Changepoints`: structural breaks |
 | `anomalies` | `None` | `Anomalies`: spikes, dips and level shifts |
+| `halt` | `None` | `Halt`: the signal stops and a steady state replaces it |
 | `observation` | `None` | `Observation`: saturation, quantization, sample-and-hold, frozen readings |
 | `missing` | `None` | `Missing`: missing values as NaN |
 
@@ -315,6 +322,19 @@ gen = RandomWalkGenerator(
 | `rate` | `0.1` | Share of missing steps |
 | `block_size` | `3` | Run length for `block` |
 | `seasonal_period` | `7` | Period for `seasonal` |
+
+#### Halt
+
+The signal stops at a random step. Missing values stay missing, and anomaly and changepoint labels inside the steady state are dropped.
+
+| `Halt` field | Default | Description |
+|-----------|---------|-------------|
+| `state` | `"freeze"` | `freeze` repeats the last reading, `level` holds a constant, `calm` holds the recent mean plus noise |
+| `start` | `(0.5, 0.9)` | Range of the relative stop position, drawn uniformly per series |
+| `duration` | `None` | Steps before the signal resumes; `None` lasts to the end of the series |
+| `level` | `0.0` | For `level`: the held value, from the series' minimum (0) to its maximum (1), both taken without the anomaly locations |
+| `noise` | `0.0` | For `calm`: noise in standard deviations of the series entering this stage |
+| `window` | `32` | For `calm`: steps before the stop whose mean is held |
 
 #### Observation
 
@@ -786,6 +806,54 @@ Web traffic with sessions, pageviews, conversions, bounce rates, and bot traffic
 | `bot_fraction` | `0.15` | Fraction of traffic from bots (0-1) |
 | `output_type` | `"sessions"` | Metric: `sessions`, `pageviews`, `conversions`, `bounce_rate` |
 
+### EventGenerator
+
+On/off events: 0 at rest, the event's depth while active. Runs have geometric lengths, or recur with a fixed period. **Applications**: promotions, holidays, closures, maintenance as covariates.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `active_share` | `(0.02, 0.15)` | Range of the share of active steps, drawn per series; unused with `period` |
+| `duration` | `(1, 24)` | Range of the mean event length in steps (>= 1), drawn per series |
+| `depth` | `(1, 1)` | Range of the event size, drawn per event; `(1, 1)` gives a 0/1 flag |
+| `period` | `None` | Recurrence period in steps, at a random phase |
+
+### StepGenerator
+
+Piecewise-constant levels that hold for geometric times, then jump or ramp. **Applications**: setpoints, switched inputs, capacities, staffing levels.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `hold` | `(20, 200)` | Range of the mean hold time in steps (>= 1), drawn per series |
+| `levels` | `"normal"` | Levels: `normal`, `binary`, `walk`, `lognormal` (positive) |
+| `level_std` | `1.0` | Std of the levels, walk steps or log levels |
+| `ramp` | `(1, 1)` | Range of the ramp length in steps; `(1, 1)` jumps |
+
+### PriceGenerator
+
+A listed price: a regular price with rare changes, cut by promotions. **Applications**: retail demand, price elasticity.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `price` | `(1, 100)` | Range of the first regular price, log-uniform |
+| `change_rate` | `(0.002, 0.02)` | Range of the per-step probability of a price change |
+| `change_std` | `0.05` | Std of a change of the log price |
+| `promo_share` | `(0.03, 0.2)` | Range of the share of steps on promotion |
+| `promo_duration` | `(3, 14)` | Range of the mean promotion length in steps |
+| `discount` | `(0.1, 0.4)` | Range of the relative discount, drawn per promotion |
+| `decimals` | `2` | Decimals of the listed price; `None` keeps it unrounded |
+
+### ScheduleGenerator
+
+An integer schedule that repeats every period, with closed segments. **Applications**: staffing, shifts, opening hours.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `period` | `24` | Period in steps |
+| `segments` | `(2, 6)` | Range of the number of segments per period |
+| `peak` | `(1, 12)` | Range of the peak level |
+| `p_closed` | `0.3` | Probability that a segment is closed (0) |
+| `p_change` | `0.3` | Probability that the peak is redrawn once |
+
 ---
 
 ## Pretraining Generators
@@ -950,22 +1018,128 @@ Not a generator: `synforecast.GroupPrior` samples groups of aligned channels,
 each a target or a covariate that is known in the future (`future`) or only up
 to the forecast origin (`past`), and returns the ground truth of every group as
 a versioned recipe. A discarded burn-in window absorbs lags and filters and
-fixes every scale, so the covariate effect at a time step uses no later value;
-the wrapped generators still draw whole latent paths. Generators enter through
+fixes every scale, so the covariate effect at a time step uses no later value,
+except for terms with a lead (`p_lead`), which read their covariate ahead; the
+wrapped generators still draw whole latent paths. Generators enter through
 `GeneratorSpec`; those whose native parameters do not depend on the seed are
 drawn from one cached template, and SARIMA, ETS, GARCH, INAR and StateSpace
 re-sample their constructor-randomized parameters natively per draw.
+`GeneratorSpec(support=...)` declares the values a generator's series can take:
+bounds and a grid (`Support(low=0, step=0.01)` for prices in cents) or a name
+(`"nonnegative"`, `"fraction"`, `"count"`, `"binary"`). Every channel made from
+it keeps them, whatever effects, noise and overlays do; forecasts of it keep the
+bounds but not the grid. A target on a grid is rounded up or down at random, so
+that its expectation stays the composed one: a flag responds through its
+probability.
 
 | Mechanism | Channels |
 |-----------|----------|
 | `RegressionSpec` | One target caused by sampled covariates (linear, saturating, quadratic, square-root, threshold and hinge edges at sampled lags; product and gate interactions; distributed lags; persistence; additive or multiplicative composition) plus distractors from the same pool; 15% null groups and a `p_known_future` role share by default |
 | `FixedRegressionSpec` | An explicit regression on raw driver values; `probe_suite()` builds covariate-extraction probes from it |
-| `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); positive generators are coupled in log space and keep their own zeros; all channels targets, or one target plus covariates |
+| `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); non-negative generators are coupled in log space and keep their own zeros; all channels targets, one target plus covariates, or lead-lag roots as covariates (`targets='followers'`) |
 | `VARXSpec` | A stable VAR panel of targets driven by shared, future-known and past-only AR(1) regressors with known effects; dense, sparse or cluster lag structures; `VARXTruth` gives the oracle forecast |
+| `SimulationSpec` | A target and covariates read off one simulated system, so that they, and the forecasts of the covariates, agree with each other; distractors come from an unrelated system. The `simulator` supplies the domain: `EnergySimulator` has the weather of a site and the load, solar power, wind power or price that follows from it |
+
+The pool of a `RegressionSpec` holds one `DriverSpec` per covariate: its series,
+the target's response to it, and how it is observed. A bare `GeneratorSpec` is a
+driver with every default, and `response`, `p_known_future` and `forecast` of the
+`RegressionSpec` hold for the drivers without their own.
+
+| Setting | Meaning |
+|---------|---------|
+| `response=Response(...)` | Edge kinds, lags and distributed lags; opt-in anticipation (`p_lead`, `max_lead`), damped oscillation (`p_oscillation`), rebound (`p_rebound`), a coefficient that a hidden series moves (`p_modulation`) and effects that differ from event to event (`event_effect_std`) |
+| `response=Closure(...)`, `Capacity(...)` | A flag that shuts the target down, a capacity that caps a non-negative target, where demand above it is lost or waits (`p_backlog`); `constraint_driver_pool()` has both |
+| `scale`, `sign` | Units and direction of the effect. `"unit"` and `"relative"` size the effect of flags and prices without calibration-window statistics: one active event, or a 20% price change, has the effect of one standard deviation of a calibrated driver. A driver with a sign takes no part in interactions |
+| `p_known_future`, `forecast` | Whether it is known in the future, and as a forecast (`ForecastSpec`). Events, prices, setpoints and schedules are set in advance and get a forecast only from a `forecast` of their own |
+| `weight` | How often it is drawn from the pool |
+
+Options of the whole group are `target_forecast`, a known-future forecast of the
+target, and `p_count`, non-negative targets observed as counts.
+
+```python
+from synforecast import (
+    Closure,
+    DriverSpec,
+    FollowerSpec,
+    GeneratorSpec,
+    Link,
+    LinkedDrivers,
+    RegressionSpec,
+    Response,
+)
+from synforecast.generators import EventGenerator, PriceGenerator, SARIMAGenerator
+
+price = GeneratorSpec(generator=PriceGenerator, support="nonnegative")
+flag = GeneratorSpec(generator=EventGenerator, support="binary")
+sales = RegressionSpec(
+    driver_pool=[
+        LinkedDrivers(
+            source=flag,
+            drivers=[
+                FollowerSpec(series=price, scale="relative", sign=-1),
+                FollowerSpec(
+                    series=flag,
+                    scale="unit",
+                    sign=1,
+                    response=Response(p_rebound=0.4, event_effect_std=(0.0, 0.6)),
+                ),
+            ],
+            link=Link(share=(0.6, 1.0)),
+        ),
+        DriverSpec(series=flag, response=Closure(), weight=0.2),
+        GeneratorSpec(generator=SARIMAGenerator),
+    ]
+)
+```
+
+`LinkedDrivers` is a pool entry of several covariates that have a hidden cause in
+common, the `source`. Here it is a promotion: the price drops while the flag is
+on. A `Link` says how a covariate follows its cause: events and prices take part
+in a `share` of its events, and other covariates get that share of their variance
+from it, with a shape, lag and direction. With `p_chain` a covariate follows
+another one instead of the source, and with `n_causes` it follows several. Each
+keeps its own effect, or none if it is drawn as a distractor, so a model has to
+learn how to divide an effect between covariates that move together. The target
+can respond to a hidden series too: instead of to the covariates (`p_proxy`),
+which then predict it without an effect of their own, or as well
+(`p_confounded`), so that a covariate seems to do more or less than it does. With
+`n_hidden` some of the drivers stay hidden between the source and the covariates.
+With `p_consequence` a covariate follows the target instead, as returns follow
+sales: it moves with the target without an effect on it. Use a `FollowerSpec`
+for a covariate with a `link` of its own, and a `SourceSpec` to set how the
+target responds to the source.
+
+The recipe tells these covariates apart. `informative` ones have an effect of
+their own, and are `confounded` if a hidden cause also reaches the target past
+them. Any covariate that causes another series the target responds to is
+`indirect`. Of those without any effect, a `proxy` shares a hidden cause with the
+target, and a `consequence` is caused by it.
+
+`event_driver_pool()` holds events, setpoints, prices and schedules,
+and `linked_driver_pool()` covariates that move together. `GroupPrior(horizon=)`
+draws a forecast origin per group; errors of forecasts grow after it.
+`FixedRegressionSpec`, `CoupledSpec` and `SimulationSpec` take a `forecast` too;
+`VARXSpec` does not, because its oracle needs the realized regressors.
+`GroupPrior.sample_onto(series, seed)` puts sampled covariate effects on given
+series, and `CovariateEffects` does so for a DataFrame; non-negative series and
+series of whole numbers stay so. The effect is sized on
+the first observed values before the forecast origin, after any constant start.
+
+A mechanism is a method, and responses, links and forecasts are properties of
+covariates. A domain is a choice of both, so it is a preset that returns a
+complete `GroupPrior`, with a frequency, lengths and a horizon to match. Keyword
+arguments replace its fields, as in `retail_prior(horizon=(14, 14))`.
+
+| Preset | Groups |
+|--------|--------|
+| `retail_prior(period=7)` | Daily sales, mostly counts, that respond to prices, promotions, recurring events and closures |
+| `energy_prior(freq="h", targets=...)` | Electricity load, solar power, wind power or prices that follow from the simulated weather of one site. The covariates, and their forecasts, agree with each other. The mechanism is `SimulationSpec(simulator=EnergySimulator())`, because adding effects to a base series cannot give nights without sun, power curves or price spikes |
 
 Sampling is batched for pretraining throughput: one `sample()` call plans its
 groups in Python, draws every channel of every group in one parallel native
-call, and composes every regression target in a second one. Results depend only
+call, and composes every regression target in another. Linked covariates are
+matched to their causes in between, one step of the chain at a time for all
+groups together, and consequences of the target after it. Results depend only
 on `(seed, group_id)`, never on the batch size or `n_jobs`. Use `n_jobs=1`
 inside data-loader worker processes, `recipes=False` to keep only replayable
 provenance, and `to_padded()` for dense training arrays with target and
@@ -1029,6 +1203,10 @@ scripts in `benchmarks/`; benchmark results are not API guarantees.
 | DailyActiveUsers | Domain | Product | User engagement |
 | VitalSigns | Domain | Healthcare | Patient monitoring |
 | Clickstream | Domain | Web Analytics | Sessions, conversions |
+| Event | Domain | Covariates | Promotions, closures, recurring events |
+| Step | Domain | Covariates | Setpoints, capacities, ramps |
+| Price | Domain | Retail covariates | Rare changes, promotions |
+| Schedule | Domain | Covariates | Repeating integer levels, closed segments |
 | TSI | Pretraining | Foundation models | Randomized trend/seasonal/irregular composition |
 | TCM | Pretraining | Foundation models | Random causal graphs, nonlinear lead-lag structure |
 | KernelSynth | Pretraining | Foundation models | GP samples from randomly composed kernels (Chronos recipe) |
@@ -1054,7 +1232,7 @@ generator = RegimeSwitchingGenerator(
 df = generator.generate(n_series=10)
 
 # df is a pandas DataFrame (default engine) in long format with columns:
-#   unique_id (integer categorical), ds (datetime64[ns]), y (float64)
+#   unique_id (integer categorical), ds (datetime64), y (float64)
 ```
 
 See the [`nbs/docs/generators`](https://github.com/Nixtla/synforecast/tree/main/nbs/docs/generators)

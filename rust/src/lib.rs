@@ -20,6 +20,7 @@ pub mod linalg;
 pub mod overlays;
 pub mod pattern_injection;
 pub mod rng;
+pub mod support;
 
 #[pymodule]
 fn _lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -33,6 +34,7 @@ fn _lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     bindings::volatility::register(m)?;
     bindings::multivariate::register(m)?;
     bindings::domain::register(m)?;
+    bindings::covariates::register(m)?;
     bindings::batch::register(m)?;
     bindings::groups::register(m)?;
     Ok(())

@@ -573,6 +573,18 @@ class batch:
         n_workers: int = 0,
     ) -> list[list[dict[str, npt.NDArray]]]: ...
 
+# (parent, kind, lag, param, adstock, sign, weight, event_share)
+_Cause = tuple[
+    npt.NDArray[np.float64],
+    int | None,
+    int,
+    float | None,
+    float | None,
+    float,
+    float,
+    float,
+]
+
 class groups:
     @staticmethod
     def draw_series(
@@ -587,6 +599,8 @@ class groups:
             tuple[int, npt.NDArray[np.float64], list[npt.NDArray[np.float64]]] | None
         ]
         | None = None,
+        events: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None = None,
+        supports: list[tuple[float, float, float]] | None = None,
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8], list[str]]: ...
     @staticmethod
     def sample_params(
@@ -612,15 +626,55 @@ class groups:
         coef: npt.NDArray[np.float64],
         param: npt.NDArray[np.float64],
         adstock: npt.NDArray[np.float64],
+        lead: npt.NDArray[np.int64],
+        period: npt.NDArray[np.float64],
+        modulator: npt.NDArray[np.int64],
+        depth: npt.NDArray[np.float64],
+        event_std: npt.NDArray[np.float64],
+        event_seed: npt.NDArray[np.uint64],
+        backlog: npt.NDArray[np.float64],
+        driver_scale: npt.NDArray[np.uint8],
         persistence: npt.NDArray[np.float64],
         target_ar: npt.NDArray[np.float64],
         composition: npt.NDArray[np.int32],
         share: npt.NDArray[np.float64],
         log_std: npt.NDArray[np.float64],
+        supports: list[tuple[float, float, float]],
+        seeds: npt.NDArray[np.uint64],
+        bounded: npt.NDArray[np.int64],
+        tail: npt.NDArray[np.int64],
         burn_in: int,
         calibrate: bool,
         n_workers: int = 0,
     ) -> tuple[npt.NDArray, ...]: ...
+    @staticmethod
+    def follow(
+        followers: list[
+            tuple[
+                npt.NDArray[np.float64],
+                list[_Cause],
+                float,
+                int,
+                tuple[float, float, float],
+            ]
+        ],
+        n_workers: int,
+    ) -> list[npt.NDArray[np.float64] | None]: ...
+    @staticmethod
+    def linked_events(
+        links: list[tuple[list[_Cause], int, int]],
+        n_workers: int,
+    ) -> npt.NDArray[np.float64]: ...
+    @staticmethod
+    def issue(
+        truth: npt.NDArray[np.float64],
+        window: int,
+        start: int,
+        end: int,
+        origin: int | None,
+        how: tuple[float, float, float, float, float, int],
+        stream: int,
+    ) -> npt.NDArray[np.float64]: ...
     @staticmethod
     def ar_columns(
         x: npt.NDArray[np.float64],
@@ -634,6 +688,24 @@ class groups:
         n: int,
         lags: npt.NDArray[np.float64],
         p: int,
+    ) -> npt.NDArray[np.float64]: ...
+
+class covariates:
+    @staticmethod
+    def event(
+        length: int, params: list[float], seed: int
+    ) -> npt.NDArray[np.float64]: ...
+    @staticmethod
+    def step(
+        length: int, params: list[float], seed: int
+    ) -> npt.NDArray[np.float64]: ...
+    @staticmethod
+    def price(
+        length: int, params: list[float], seed: int
+    ) -> npt.NDArray[np.float64]: ...
+    @staticmethod
+    def schedule(
+        length: int, params: list[float], seed: int
     ) -> npt.NDArray[np.float64]: ...
 
 class distributions:

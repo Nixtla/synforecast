@@ -8,6 +8,7 @@ from synforecast.generators.cyclic import CyclicGenerator
 from synforecast.generators.daily_active_users import DailyActiveUsersGenerator
 from synforecast.generators.energy_load import EnergyLoadGenerator
 from synforecast.generators.ets import ETSGenerator
+from synforecast.generators.event import EventGenerator
 from synforecast.generators.fractional_brownian_motion import (
     FractionalBrownianMotionGenerator,
 )
@@ -26,11 +27,14 @@ from synforecast.generators.levy_process import LevyProcessGenerator
 from synforecast.generators.mar import MARGenerator
 from synforecast.generators.ornstein_uhlenbeck import OrnsteinUhlenbeckGenerator
 from synforecast.generators.poisson_process import PoissonProcessGenerator
+from synforecast.generators.price import PriceGenerator
 from synforecast.generators.random_walk import RandomWalkGenerator
 from synforecast.generators.regime_switching import RegimeSwitchingGenerator
 from synforecast.generators.sarima import SARIMAGenerator
+from synforecast.generators.schedule import ScheduleGenerator
 from synforecast.generators.seasonal import SeasonalGenerator
 from synforecast.generators.state_space import StateSpaceGenerator
+from synforecast.generators.step import StepGenerator
 from synforecast.generators.stochastic_volatility import StochasticVolatilityGenerator
 from synforecast.generators.tcm import TCMGenerator
 from synforecast.generators.tsi import TSIGenerator
@@ -70,6 +74,10 @@ __all__ = [
     "DailyActiveUsersGenerator",
     "VitalSignsGenerator",
     "ClickstreamGenerator",
+    "EventGenerator",
+    "StepGenerator",
+    "PriceGenerator",
+    "ScheduleGenerator",
     # Composition / causal (foundation-model pretraining)
     "TSIGenerator",
     "TCMGenerator",

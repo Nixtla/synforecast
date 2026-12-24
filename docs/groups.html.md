@@ -1,17 +1,35 @@
 ---
 title: Covariate Groups
-description: Grouped targets and covariates with known structure: regression priors, coupled channels, VARX panels and covariate-extraction probes
+description: Grouped targets and covariates with known structure: regression priors, coupled channels, VARX panels, domain priors and covariate-extraction probes
 ---
 
 ::: synforecast.groups.GroupPrior
     options:
       members:
         - sample
+        - sample_onto
         - replay
         - draw_channel
+        - draw_covariates
         - fingerprint
 
 ::: synforecast.groups.RegressionSpec
+
+::: synforecast.groups.DriverSpec
+
+::: synforecast.groups.LinkedDrivers
+
+::: synforecast.groups.SourceSpec
+
+::: synforecast.groups.FollowerSpec
+
+::: synforecast.groups.Link
+
+::: synforecast.groups.Response
+
+::: synforecast.groups.Closure
+
+::: synforecast.groups.Capacity
 
 ::: synforecast.groups.FixedRegressionSpec
 
@@ -19,12 +37,19 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.VARXSpec
 
+::: synforecast.groups.SimulationSpec
+
+::: synforecast.groups.EnergySimulator
+
+::: synforecast.groups.ForecastSpec
+
 ::: synforecast.groups.GroupOverlaySpec
 
 ::: synforecast.groups.ObservationSpec
     options:
       members:
         - plan
+        - cuts
 
 ::: synforecast.groups.VARXTruth
     options:
@@ -38,9 +63,26 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.GeneratorSpec
 
+::: synforecast.support.Support
+    options:
+      members:
+        - project
+        - round_randomly
+        - contains
+
 ::: synforecast.groups.default_target_pool
 
 ::: synforecast.groups.default_driver_pool
+
+::: synforecast.groups.event_driver_pool
+
+::: synforecast.groups.constraint_driver_pool
+
+::: synforecast.groups.linked_driver_pool
+
+::: synforecast.groups.retail_prior
+
+::: synforecast.groups.energy_prior
 
 ::: synforecast.groups.GroupBatch
     options:

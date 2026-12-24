@@ -5,7 +5,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import narwhals.stable.v2 as nw
 import numpy as np
@@ -88,6 +88,10 @@ _GEN_TYPE_MAP: dict[str, int] = {
     "TCMGenerator": 29,
     "MARGenerator": 30,
     "KernelSynthGenerator": 31,
+    "EventGenerator": 32,
+    "StepGenerator": 33,
+    "PriceGenerator": 34,
+    "ScheduleGenerator": 35,
 }
 
 
@@ -152,6 +156,9 @@ def _batch_results_to_metadata(
     return all_metadata
 
 
+Nature = Literal["measured", "events", "price", "planned"]
+
+
 class BaseGenerator(BaseModel, ABC):
     """Base class for all time series generators.
 
@@ -185,6 +192,10 @@ class BaseGenerator(BaseModel, ABC):
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+
+    # What the series are to someone who knows the future: measured ones are not
+    # known, events (0 at rest), prices and planned levels are set in advance
+    nature: ClassVar[Nature] = "measured"
 
     # Required fields
     min_length: int = Field(..., gt=0, description="Minimum length of each series")
