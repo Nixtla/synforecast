@@ -187,7 +187,7 @@ Hash of the configuration and ``RECIPE_VERSION``, in every recipe.
 
 ### `RegressionSpec`
 
-Bases: <code>[MechanismSpec](#synforecast.groups.mechanism.MechanismSpec)</code>
+Bases: <code>[ComposedSpec](#synforecast.groups.compose.ComposedSpec)</code>
 
 Random structural regression of one target on sampled covariates.
 
@@ -214,7 +214,9 @@ can still help to predict the target through its links. The recipe marks a
 covariate as ``indirect`` if it causes another series that the target
 responds to, as ``proxy`` if it only shares a hidden cause with the target,
 and as ``consequence`` if the target causes it. An informative covariate is
-``confounded`` if such a hidden cause also reaches the target past it.
+``confounded`` if a hidden cause of it also reaches the target past it,
+directly or through another covariate; the ``terms`` tell which. A covariate
+that is not informative and has none of these marks is a plain distractor.
 
 A forecast of the target (``target_forecast``) carries information about
 its future on purpose: it teaches a model to use such covariates.
@@ -746,63 +748,9 @@ binary support, is a series of events, which last as long as it is not zero.
 Name | Type | Description | Default
 ---- | ---- | ----------- | -------
 `series` | <code>[GeneratorSpec](#synforecast.groups.series.GeneratorSpec)</code> | Dynamics of the cause. | *required*
-`response` | <code>[Response](#synforecast.groups.drivers.Response) \| [Closure](#synforecast.groups.drivers.Closure) \| None</code> | How the target responds to it, in groups where it does (``p_proxy``, ``p_confounded``); None takes the mechanism's (default: None). | *required*
+`response` | <code>[Response](#synforecast.groups.drivers.Response) \| [Closure](#synforecast.groups.drivers.Closure) \| [Capacity](#synforecast.groups.drivers.Capacity) \| None</code> | How the target responds to it, in groups where it does (``p_proxy``, ``p_confounded``); None takes the mechanism's (default: None). | *required*
 `scale` | <code>[str](#str)</code> | The units of that response, as in :class:`DriverSpec` (default: 'window'). | *required*
 `sign` | <code>[int](#int) \| None</code> | Its direction, as in :class:`DriverSpec` (default: None). | *required*
-
-#### `SourceSpec.model_config`
-
-```python
-model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
-```
-
-#### `SourceSpec.model_copy`
-
-```python
-model_copy(*, update=None, deep=False)
-```
-
-Copy the spec, validating ``update`` like constructor arguments.
-
-pydantic's ``model_copy`` skips validation and keeps every value the
-original derived from its fields, such as a cached property.
-
-**Parameters:**
-
-Name | Type | Description | Default
----- | ---- | ----------- | -------
-`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
-`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
-
-**Raises:**
-
-Type | Description
----- | -----------
-<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
-
-#### `SourceSpec.response`
-
-```python
-response: Response | Closure | Capacity | None = None
-```
-
-#### `SourceSpec.scale`
-
-```python
-scale: DriverScale = 'window'
-```
-
-#### `SourceSpec.series`
-
-```python
-series: GeneratorSpec
-```
-
-#### `SourceSpec.sign`
-
-```python
-sign: Literal[-1, 1] | None = None
-```
 
 
 ### `FollowerSpec`
@@ -935,7 +883,7 @@ Name | Type | Description | Default
 `p_adstock` | <code>[float](#float)</code> | Probability that the cause is spread over time by a geometric distributed lag (default: 0). | *required*
 `adstock_decay` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of its decay (default: (0.3, 0.9)). | *required*
 `sign` | <code>[int](#int) \| None</code> | Direction, 1 or -1. None draws it for a covariate that gets a share of its variance, and is 1 for one that takes part in events: its cause's highest values are the events, with -1 its lowest. What has events itself is followed as it is, whatever the sign (default: None). | *required*
-`event_share` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the share of steps that count as events of a cause that is not a series of events. A cause that stays at its highest value for longer has all of those steps as events (default: (0.05, 0.3)). | *required*
+`event_share` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the share of steps that count as events of a cause that is not a series of events. A cause that stays at its highest value for longer has all of those steps as events. At 0 no step is an event, and at 1 every step is (default: (0.05, 0.3)). | *required*
 
 #### `Link.adstock_decay`
 
@@ -1038,7 +986,7 @@ Name | Type | Description | Default
 `adstock_decay` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of its decay (default: (0.3, 0.9)). | *required*
 `p_lead` | <code>[float](#float)</code> | Probability that the target anticipates a known-future covariate, instead of lagging it (default: 0). | *required*
 `max_lead` | <code>[int](#int)</code> | Largest lead in steps; at least 1 with ``p_lead`` (default: 0). | *required*
-`p_oscillation` | <code>[float](#float)</code> | Probability that a distributed lag oscillates, damped (default: 0). | *required*
+`p_oscillation` | <code>[float](#float)</code> | Probability that a distributed lag oscillates, damped; needs ``p_adstock`` (default: 0). | *required*
 `oscillation_period` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of its period in steps, log-uniform, at least 2 (default: (6, 48)). | *required*
 `p_rebound` | <code>[float](#float)</code> | Probability of an opposite rebound after the effect (default: 0). | *required*
 `rebound` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of its size relative to the effect (default: (0.1, 0.5)). | *required*
@@ -1311,7 +1259,7 @@ ratio: tuple[float, float] = (0.6, 1.6)
 
 ### `FixedRegressionSpec`
 
-Bases: <code>[MechanismSpec](#synforecast.groups.mechanism.MechanismSpec)</code>
+Bases: <code>[ComposedSpec](#synforecast.groups.compose.ComposedSpec)</code>
 
 A fully specified regression: explicit drivers, terms and noise.
 
@@ -1985,7 +1933,7 @@ The weather of a site, and the load, solar power, wind power or price that
 follows from it: what :func:`energy_prior` simulates.
 
 One site's cloud cover, temperature and wind are drawn as latent processes on
-the calendar, and one target responds to them:
+its local clock, and one target responds to them:
 
 - ``"load"``: a workday/weekend demand profile raised by heating and
   cooling degrees with thermal inertia, sometimes net of embedded solar;
@@ -2011,13 +1959,13 @@ covariates: dict[str, tuple[str, ...]] = {'load': ('temperature', 'irradiance', 
 #### `EnergySimulator.draw_response`
 
 ```python
-draw_response(target, system, calendar, burn_in, rng, paths)
+draw_response(target, system, clock, burn_in, rng, paths)
 ```
 
 #### `EnergySimulator.draw_system`
 
 ```python
-draw_system(paths, calendar)
+draw_system(paths, clock)
 ```
 
 #### `EnergySimulator.kind`
@@ -2056,13 +2004,22 @@ Type | Description
 ---- | -----------
 <code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
 
+#### `EnergySimulator.step_hours`
+
+```python
+step_hours(freq)
+```
+
+Hours between two steps at ``freq``, which must divide a day.
+
 #### `EnergySimulator.steps_per_day`
 
 ```python
 steps_per_day(freq)
 ```
 
-Steps of a day at ``freq``. Raises if the simulator cannot use it.
+Steps of a day at ``freq``. Raises if it is not a fixed sub-daily
+frequency that divides a day.
 
 #### `EnergySimulator.supports`
 
@@ -2081,6 +2038,100 @@ surroundings: tuple[str, ...] = ('temperature', 'irradiance', 'cloud', 'wind_spe
 ```python
 targets: tuple[EnergyTarget, ...] = get_args(EnergyTarget)
 ```
+
+
+### `Simulator`
+
+Bases: <code>[_Spec](#synforecast.groups.base._Spec)</code>
+
+What a domain supplies to :class:`SimulationSpec`: its variables, a random
+system, and the response of a target to it.
+
+A subclass is all that another domain needs. It gives its field ``kind`` a
+default of its own, which names it in the JSON of a prior and in recipes, and
+implements :meth:`draw_system`, which returns a :class:`System`, and
+:meth:`draw_response`, which returns a :class:`SystemResponse`. Change the
+``kind`` when the draws of a simulator change: recipes of the earlier one
+replay with any simulator of the same ``kind`` and settings.
+
+#### `Simulator.draw_system`
+
+```python
+draw_system(paths, clock)
+```
+
+A random system at the times of ``clock``.
+
+#### `Simulator.draw_response`
+
+```python
+draw_response(target, system, clock, burn_in, rng, paths)
+```
+
+A random response of ``target``, which may be sized on the first
+``burn_in`` steps of the system.
+
+#### `Simulator.step_hours`
+
+```python
+step_hours(freq)
+```
+
+Hours between two steps at ``freq``. Raises if the simulator cannot
+use it: it needs steps of the same length.
+
+
+### `System`
+
+```python
+System(record)
+```
+
+One simulated system. Subclasses are frozen dataclasses: ``states`` names
+the fields with its latent paths, which the errors of a forecast enter, and
+every variable derived from them is a property.
+
+#### `System.record`
+
+```python
+record: dict[str, Any]
+```
+
+#### `System.states`
+
+```python
+states: tuple[str, ...] = ()
+```
+
+
+### `SystemResponse`
+
+How a target follows from a :class:`System`.
+
+#### `SystemResponse.read`
+
+```python
+read(variable, system)
+```
+
+A covariate: a variable of the system unless a subclass has others.
+
+
+### `Clock`
+
+```python
+Clock(step_hours, hour, day, weekday, day_of_year)
+```
+
+Local time of a system at every step of a path.
+
+#### `Clock.per_step`
+
+```python
+per_step(hourly_phi)
+```
+
+AR coefficient per step of a coefficient given per hour.
 
 
 ### `ForecastSpec`
