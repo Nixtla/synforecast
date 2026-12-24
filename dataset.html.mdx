@@ -92,7 +92,7 @@ Series IDs are unique across all generators. With 2 generators and
 
 ### `BaseAugmenter`
 
-Bases: <code>[BaseModel](#pydantic.BaseModel)</code>, <code>[ABC](#abc.ABC)</code>
+Bases: <code>[CheckedCopy](#synforecast._spec.CheckedCopy)</code>, <code>[ABC](#abc.ABC)</code>
 
 Base class for augmentation strategies.
 
@@ -160,8 +160,8 @@ model_copy(*, update=None, deep=False)
 
 Copy the spec, validating ``update`` like constructor arguments.
 
-pydantic's ``model_copy`` skips validation, which would store an
-updated ``generator_override`` as a plain, mutable dict.
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
 
 **Parameters:**
 
