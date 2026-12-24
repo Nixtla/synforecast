@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 
 from synforecast._numeric import MAX_ABS, MIN_STD
+from synforecast.groups.containers import Group
 from synforecast.support import Support
 
 
@@ -111,3 +112,27 @@ def _rescale_truth(recipe: dict[str, Any], unit: float, additive: bool) -> None:
         else term
         for term in recipe["terms"]
     ]
+
+
+def _in_given_units(group: Group, base: _GivenBase, recipes: bool) -> Group:
+    """A group composed onto ``base`` in the units of the given series, with its
+    gaps."""
+    unit = base.unit
+    values = np.array(group.values)
+    for entry in group.recipe["channels"]:
+        if entry["kind"] in ("target", "target_forecast"):
+            values[entry["channel"]] *= unit
+    values[group.target_index, ~base.observed] = np.nan
+    parts = group.components
+    additive = group.recipe["composition"] == "additive"
+    if parts is not None:
+        parts = {
+            "base": parts["base"] * unit,
+            "effect": parts["effect"] * (unit if additive else 1.0),
+        }
+    recipe = {**group.recipe, "base": "given"}
+    _rescale_truth(recipe, unit, additive)
+    if not recipes:
+        kept = ("version", "prior", "seed", "group_id", "attempt", "mechanism", "base")
+        recipe = {k: recipe[k] for k in kept}
+    return replace(group, values=values, recipe=recipe, components=parts)

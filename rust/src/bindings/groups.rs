@@ -472,10 +472,24 @@ pub fn compose_batch<'py>(
     )
 }
 
+/// A copy of a series. NumPy checks every borrowed array against all others that
+/// share its memory, as the series of a batch do, so holding one borrow per series
+/// takes time quadratic in their number.
+pub struct Series(Vec<f64>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Series {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let array: PyReadonlyArray1<'py, f64> = obj.extract()?;
+        Ok(Self(array.as_array().to_vec()))
+    }
+}
+
 /// ``(parent, kind, lag, param, adstock, sign, weight, event_share)`` of a cause.
 /// ``kind`` is the code of an edge, or ``None`` for events taken as they are.
-type CauseArgs<'py> = (
-    PyReadonlyArray1<'py, f64>,
+type CauseArgs = (
+    Series,
     Option<u8>,
     usize,
     Option<f64>,
@@ -485,11 +499,7 @@ type CauseArgs<'py> = (
     f64,
 );
 
-fn extract_link<'a>(
-    args: &'a [CauseArgs<'_>],
-    t_len: usize,
-    known: usize,
-) -> PyResult<groups::Link<'a>> {
+fn extract_link(args: &[CauseArgs], t_len: usize, known: usize) -> PyResult<groups::Link<'_>> {
     if !(1..=t_len).contains(&known) {
         return Err(PyValueError::new_err("known must be in [1, length]"));
     }
@@ -497,7 +507,7 @@ fn extract_link<'a>(
         .iter()
         .map(
             |(parent, kind, lag, param, adstock, sign, weight, event_share)| {
-                let parent = parent.as_slice()?;
+                let parent = parent.0.as_slice();
                 if parent.len() != t_len {
                     return Err(PyValueError::new_err(
                         "a cause must have the length of the series",
@@ -551,13 +561,7 @@ fn extract_link<'a>(
 }
 
 /// ``(own, causes, share, known, support)`` of a series that follows others.
-type FollowerArgs<'py> = (
-    PyReadonlyArray1<'py, f64>,
-    Vec<CauseArgs<'py>>,
-    f64,
-    usize,
-    SupportArgs,
-);
+type FollowerArgs = (Series, Vec<CauseArgs>, f64, usize, SupportArgs);
 
 /// Every series with a ``share`` of its variance taken from its causes (see
 /// ``groups::follow``), each as ``(parent, kind, lag, param, adstock, sign,
@@ -566,7 +570,7 @@ type FollowerArgs<'py> = (
 #[pyfunction]
 pub fn follow<'py>(
     py: Python<'py>,
-    followers: Vec<FollowerArgs<'py>>,
+    followers: Vec<FollowerArgs>,
     n_workers: usize,
 ) -> PyResult<Vec<Option<Bound<'py, PyArray1<f64>>>>> {
     let inputs = followers
@@ -575,7 +579,7 @@ pub fn follow<'py>(
             if !(0.0..=1.0).contains(share) {
                 return Err(PyValueError::new_err("share must be in [0, 1]"));
             }
-            let own = own.as_slice()?;
+            let own = own.0.as_slice();
             Ok(groups::Follower {
                 own,
                 link: extract_link(causes, own.len(), *known)?,
@@ -598,7 +602,7 @@ pub fn follow<'py>(
 #[pyfunction]
 pub fn linked_events<'py>(
     py: Python<'py>,
-    links: Vec<(Vec<CauseArgs<'py>>, usize, usize)>,
+    links: Vec<(Vec<CauseArgs>, usize, usize)>,
     n_workers: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let lengths: Vec<usize> = links.iter().map(|l| l.1).collect();

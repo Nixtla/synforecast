@@ -8,9 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from synforecast._numeric import MAX_ABS
 from synforecast.groups.base import _ok, _Stream
-from synforecast.groups.mechanism import Plan
 
 if TYPE_CHECKING:
+    from synforecast.groups.mechanism import Plan
     from synforecast.groups.prior import GroupPrior
 
 # Stream tags: group overlays draw from (seed, group_id, attempt, _OVERLAY_STREAM, ...), observation plans from (seed, group_id, _OBSERVATION_STREAM)

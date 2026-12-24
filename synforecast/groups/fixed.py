@@ -8,12 +8,13 @@ from pydantic import Field, model_validator
 
 from synforecast.groups.base import Role, _ok, _Stream
 from synforecast.groups.compose import (
-    Composed,
     ComposedPlan,
+    ComposedSpec,
     _term_records,
 )
 from synforecast.groups.forecasts import ForecastSpec, _draw_forecasts, _issue_row
-from synforecast.groups.mechanism import Finished, MechanismSpec
+from synforecast.groups.mechanism import Finished
+from synforecast.groups.sampling import Draft
 from synforecast.groups.series import GeneratorSpec
 from synforecast.groups.terms import Term, _TermPlan
 from synforecast.support import REAL, Support
@@ -40,7 +41,7 @@ class _FixedPlan(ComposedPlan):
         return series[: len(self.specs)]
 
 
-class FixedRegressionSpec(MechanismSpec):
+class FixedRegressionSpec(ComposedSpec):
     """A fully specified regression: explicit drivers, terms and noise.
 
     The target is
@@ -70,8 +71,6 @@ class FixedRegressionSpec(MechanismSpec):
     """
 
     _optional: ClassVar[frozenset[str]] = frozenset({"forecast"})
-
-    _composes: ClassVar[bool] = True
 
     kind: Literal["fixed"] = "fixed"
     drivers: tuple[GeneratorSpec, ...]
@@ -152,15 +151,10 @@ class FixedRegressionSpec(MechanismSpec):
         )
 
     def _finish(
-        self,
-        prior: GroupPrior,
-        plan: _FixedPlan,
-        series: list[np.ndarray],
-        comp: Composed | None,
-        recipes: bool,
-        components: bool,
+        self, prior: GroupPrior, draft: Draft, recipes: bool, components: bool
     ) -> Finished | str:
-        assert comp is not None
+        plan, series, comp = draft.plan, draft.series, draft.composed
+        assert isinstance(plan, _FixedPlan) and comp is not None
         b = prior.burn_in
         n_drv = len(plan.specs)
         latent = np.vstack([comp.target[None], *[s[None] for s in series[:n_drv]]])

@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import replace
 from operator import index
 from typing import Any, ClassVar, Literal
 
@@ -20,16 +19,14 @@ from synforecast.groups.base import (
 from synforecast.groups.containers import Group, GroupBatch, ObservationSpec
 from synforecast.groups.coupled import CoupledSpec
 from synforecast.groups.fixed import FixedRegressionSpec
-from synforecast.groups.given import _given_base, _GivenBase, _rescale_truth
+from synforecast.groups.given import _GivenBase, _in_given_units
 from synforecast.groups.mechanism import Plan
 from synforecast.groups.overlays import (
     GroupOverlaySpec,
     overlay_emitted,
 )
-from synforecast.groups.regression import (
-    RegressionSpec,
-)
-from synforecast.groups.sampling import draw_groups, draw_plans
+from synforecast.groups.regression import RegressionSpec
+from synforecast.groups.sampling import draw_plans
 from synforecast.groups.series import (
     GeneratorSpec,
     _resolve,
@@ -42,6 +39,9 @@ from synforecast.support import Support, SupportName
 Mechanism = (
     RegressionSpec | FixedRegressionSpec | CoupledSpec | VARXSpec | SimulationSpec
 )
+
+# Groups that are planned, drawn and finished together
+_GROUPS_AT_ONCE = 1024
 
 
 class GroupPrior(_Spec):
@@ -162,16 +162,6 @@ class GroupPrior(_Spec):
         if self.burn_in - self._tail < 16:
             raise ValueError(
                 f"burn_in must be at least 16 more than the largest lead ({self._tail})"
-            )
-        if (
-            self.overlays is not None
-            and self.overlays.apply_to == "drivers"
-            and not self.mechanism._draws_series
-        ):
-            raise ValueError(
-                "apply_to='drivers' needs drawn latent series (regression, fixed "
-                "or coupled); VARX regressors are internal shocks and a "
-                "simulation draws its own system"
             )
         if self.horizon is not None and not (
             1 <= self.horizon[0] <= self.horizon[1] < lo
@@ -314,56 +304,20 @@ class GroupPrior(_Spec):
         record ``base = 'given'``, and :meth:`replay` rejects them because
         they do not hold the series.
         """
-        if not isinstance(self.mechanism, RegressionSpec):
-            raise ValueError("sample_onto needs a RegressionSpec mechanism")
-        ids = list(range(start_group, start_group + len(series)))
         support = (
             None if support is None else Support.model_validate(Support.named(support))
         )
-        bases = {}
-        for i, values in enumerate(series):
-            base = _given_base(values, self.horizon, self.burn_in, support)
-            if isinstance(base, str):
-                raise ValueError(f"series {i} needs {base}")
-            bases[start_group + i] = base
-        groups = []
-        for group, base in zip(
-            self._sample_ids(seed, ids, n_jobs, True, components, bases),
-            bases.values(),
-            strict=True,
-        ):
-            unit = base.unit
-            values = np.array(group.values)
-            for entry in group.recipe["channels"]:
-                if entry["kind"] in ("target", "target_forecast"):
-                    values[entry["channel"]] *= unit
-            values[group.target_index, ~base.observed] = np.nan
-            parts = group.components
-            additive = group.recipe["composition"] == "additive"
-            if parts is not None:
-                parts = {
-                    "base": parts["base"] * unit,
-                    "effect": parts["effect"] * (unit if additive else 1.0),
-                }
-            recipe = {**group.recipe, "base": "given"}
-            _rescale_truth(recipe, unit, additive)
-            if not recipes:
-                recipe = {
-                    k: recipe[k]
-                    for k in (
-                        "version",
-                        "prior",
-                        "seed",
-                        "group_id",
-                        "attempt",
-                        "mechanism",
-                        "base",
-                    )
-                }
-            groups.append(
-                replace(group, values=values, recipe=recipe, components=parts)
-            )
-        return GroupBatch(tuple(groups), self._time_dtype)
+        bases = self.mechanism._given_bases(self, series, support)
+        ids = list(range(start_group, start_group + len(series)))
+        given = dict(zip(ids, bases, strict=True))
+        groups = self._sample_ids(seed, ids, n_jobs, True, components, given)
+        return GroupBatch(
+            tuple(
+                _in_given_units(group, base, recipes)
+                for group, base in zip(groups, bases, strict=True)
+            ),
+            self._time_dtype,
+        )
 
     def replay(self, recipe: dict, *, components: bool = False) -> Group:
         """Rebuild the group a recipe describes, with its full recipe; the
@@ -435,21 +389,7 @@ class GroupPrior(_Spec):
         without a channel of its own.
         """
         self._check_recipe(recipe)
-        mech = self.mechanism
-        if not isinstance(mech, RegressionSpec):
-            raise ValueError("only groups of a RegressionSpec have drawn covariates")
-        key = [recipe["seed"], recipe["group_id"], recipe["attempt"]]
-        plan = mech._plan(self, key)
-        (draft,) = draw_groups(self, recipe["seed"], [plan], 1)
-        if draft.error is not None:
-            raise ValueError(draft.error)
-        series = draft.series
-        stop = self.burn_in + plan.length
-        emitted, hidden = plan.linked_requests()
-        return (
-            {c: series[request][:stop] for request, c in emitted.items() if request},
-            [series[request][:stop] for request in hidden],
-        )
+        return self.mechanism._covariates(self, recipe)
 
     def _source(self, spec: GeneratorSpec) -> _Source:
         source = self._sources.get(spec._key)
@@ -472,6 +412,24 @@ class GroupPrior(_Spec):
         if seed < 0 or (ids and ids[0] < 0):
             raise ValueError("seed and start_group must be >= 0")
         workers = 0 if n_jobs == -1 else max(int(n_jobs), 1)
+        groups: list[Group] = []
+        # What is drawn of a group takes several times the memory of the group
+        for start in range(0, len(ids), _GROUPS_AT_ONCE):
+            batch = ids[start : start + _GROUPS_AT_ONCE]
+            groups += self._sample_batch(
+                seed, batch, workers, recipes, components, bases
+            )
+        return groups
+
+    def _sample_batch(
+        self,
+        seed: int,
+        ids: list[int],
+        workers: int,
+        recipes: bool,
+        components: bool,
+        bases: dict[int, _GivenBase] | None,
+    ) -> list[Group]:
         pending = dict.fromkeys(ids, 0)
         failures: dict[int, list[str]] = {gid: [] for gid in ids}
         done: dict[int, Group] = {}
@@ -488,7 +446,7 @@ class GroupPrior(_Spec):
                 except _DRAW_ERRORS as exc:
                     fail(gid, attempt, f"plan: {exc}")
 
-            for draft in draw_groups(self, seed, plans, workers):
+            for draft in mech._draw(self, seed, plans, workers):
                 plan = draft.plan
                 gid, attempt = plan.group_id, plan.attempt
                 if draft.error is not None:
@@ -498,9 +456,7 @@ class GroupPrior(_Spec):
                     fail(gid, attempt, "generator noise fallback")
                     continue
                 try:
-                    result = mech._finish(
-                        self, plan, draft.series, draft.composed, recipes, components
-                    )
+                    result = mech._finish(self, draft, recipes, components)
                 except _DRAW_ERRORS as exc:
                     result = f"finish: {exc}"
                 if isinstance(result, str):

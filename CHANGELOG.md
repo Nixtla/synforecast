@@ -62,7 +62,9 @@
   - `SimulationSpec(simulator=...)`: a target and covariates read off one
     simulated system, so that they, and their forecasts, agree with each other.
     `EnergySimulator` simulates the weather of a site and the load, solar power,
-    wind power or price that follows from it.
+    wind power or price that follows from it. Another domain subclasses
+    `synforecast.groups.Simulator`, at any frequency with steps of the same
+    length, and gives it a `kind` of its own.
   - Priors for a domain, `retail_prior()` for sales and `energy_prior()` for
     load, solar power, wind power or prices driven by simulated weather, observed
     through consistent forecasts or measurements. They return a complete
@@ -118,7 +120,7 @@
   `shuffle_covariates()` control that works across lengths;
   `GroupPrior.replay()` rebuilds one group from its recipe, also in later
   releases with the same `RECIPE_VERSION`, and `draw_channel()` any latent
-  channel. `GeneratorSpec` wraps a generator:
+  channel, a linked covariate before it follows its causes. `GeneratorSpec` wraps a generator:
   seed-independent native parameters are cached as a template, constructor
   randomized generators are rebuilt per draw. `probe_suite()` returns fixed
   identity, sum, nonlinear and quadratic covariate-extraction probes with

@@ -19,11 +19,17 @@ import numpy as np
 from synforecast import (
     CoupledSpec,
     FixedRegressionSpec,
+    GeneratorSpec,
     GroupPrior,
     RegressionSpec,
     VARXSpec,
+    constraint_driver_pool,
+    energy_prior,
+    linked_driver_pool,
     probe_suite,
+    retail_prior,
 )
+from synforecast.generators import PoissonProcessGenerator
 
 RTOL = 1e-9
 
@@ -54,6 +60,20 @@ def reference_priors() -> dict[str, GroupPrior]:
         ),
         "varx/int": GroupPrior(mechanism=VARXSpec(), length=(64, 64), freq=1),
     }
+    linked = RegressionSpec(driver_pool=linked_driver_pool(), n_covariates=(3, 6))
+    priors["linked"] = GroupPrior(mechanism=linked, length=(64, 200), horizon=(8, 24))
+    priors["constraints"] = GroupPrior(
+        mechanism=RegressionSpec(
+            target_pool=[
+                GeneratorSpec(generator=PoissonProcessGenerator, support="count")
+            ],
+            driver_pool=constraint_driver_pool(),
+        ),
+        length=(100, 100),
+    )
+    priors["retail"] = retail_prior()
+    for target in ("load", "solar", "wind", "price"):
+        priors[f"energy/{target}"] = energy_prior(targets=[target])
     for name in ("sum/phi0.3/past/d2/smooth", "nonlinear/phi0.0/future/d0/iid"):
         priors[f"probe/{name}"] = probes[name]
     assert all(

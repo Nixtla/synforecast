@@ -41,6 +41,25 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.EnergySimulator
 
+::: synforecast.groups.Simulator
+    options:
+      members:
+        - draw_system
+        - draw_response
+        - step_hours
+
+::: synforecast.groups.System
+
+::: synforecast.groups.SystemResponse
+    options:
+      members:
+        - read
+
+::: synforecast.groups.Clock
+    options:
+      members:
+        - per_step
+
 ::: synforecast.groups.ForecastSpec
 
 ::: synforecast.groups.GroupOverlaySpec

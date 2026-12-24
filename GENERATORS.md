@@ -1038,7 +1038,7 @@ probability.
 | `FixedRegressionSpec` | An explicit regression on raw driver values; `probe_suite()` builds covariate-extraction probes from it |
 | `CoupledSpec` | Related channels from one base generator: `mixing` (instantaneous correlation through the Cholesky factor of `(1-s)I + sQ`) and causal `leadlag` (lagged, noisy copies); non-negative generators are coupled in log space and keep their own zeros; all channels targets, one target plus covariates, or lead-lag roots as covariates (`targets='followers'`) |
 | `VARXSpec` | A stable VAR panel of targets driven by shared, future-known and past-only AR(1) regressors with known effects; dense, sparse or cluster lag structures; `VARXTruth` gives the oracle forecast |
-| `SimulationSpec` | A target and covariates read off one simulated system, so that they, and the forecasts of the covariates, agree with each other; distractors come from an unrelated system. The `simulator` supplies the domain: `EnergySimulator` has the weather of a site and the load, solar power, wind power or price that follows from it |
+| `SimulationSpec` | A target and covariates read off one simulated system, so that they, and the forecasts of the covariates, agree with each other; distractors come from an unrelated system. The `simulator` supplies the domain: `EnergySimulator` has the weather of a site and the load, solar power, wind power or price that follows from it. For another domain, subclass `synforecast.groups.Simulator` with a `kind` of its own |
 
 The pool of a `RegressionSpec` holds one `DriverSpec` per covariate: its series,
 the target's response to it, and how it is observed. A bare `GeneratorSpec` is a
@@ -1111,9 +1111,10 @@ target responds to the source.
 
 The recipe tells these covariates apart. `informative` ones have an effect of
 their own, and are `confounded` if a hidden cause also reaches the target past
-them. Any covariate that causes another series the target responds to is
-`indirect`. Of those without any effect, a `proxy` shares a hidden cause with the
-target, and a `consequence` is caused by it.
+them, directly or through another covariate. Any covariate that causes another
+series the target responds to is `indirect`. Of those without any effect, a
+`proxy` shares a hidden cause with the target, and a `consequence` is caused by
+it. One without an effect or a label is a plain distractor.
 
 `event_driver_pool()` holds events, setpoints, prices and schedules,
 and `linked_driver_pool()` covariates that move together. `GroupPrior(horizon=)`

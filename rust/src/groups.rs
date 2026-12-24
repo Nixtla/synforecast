@@ -467,6 +467,14 @@ impl Cause<'_> {
             }
             return;
         };
+        // Ties at the threshold below would leave some steps at 0, and drop some at 1
+        if self.event_share <= 0.0 {
+            return;
+        }
+        if self.event_share >= 1.0 {
+            active.fill(1.0);
+            return;
+        }
         let x = self.signal(edge, known);
         if x.iter().all(|v| *v == 0.0) {
             return;
@@ -1207,24 +1215,28 @@ mod tests {
     fn unmet_demand_waits() {
         let base = [5.0, 5.0, 1.0, 1.0, 1.0, 1.0];
         let capacity = [3.0; 6];
-        let run = |backlog: f64, high: f64| {
+        let run = |backlog: f64| {
             let terms = [Term {
                 backlog,
                 ..term(KIND_CAPACITY)
             }];
-            let input = ComposeInput {
-                support: Support { high, ..REAL },
-                ..fixed(&base, &capacity, &terms)
-            };
-            compose(&input, 1, false).y
+            compose(&fixed(&base, &capacity, &terms), 1, false).y
         };
-        let none = f64::INFINITY;
-        assert_eq!(run(0.0, none), vec![3.0, 3.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(run(0.0), vec![3.0, 3.0, 1.0, 1.0, 1.0, 1.0]);
         // Everything that waits is served in the end.
-        assert_eq!(run(1.0, none), vec![3.0, 3.0, 3.0, 3.0, 1.0, 1.0]);
+        assert_eq!(run(1.0), vec![3.0, 3.0, 3.0, 3.0, 1.0, 1.0]);
         // Half of what waits gives up at every step.
-        assert_eq!(run(0.5, none), vec![3.0, 3.0, 2.5, 1.0, 1.0, 1.0]);
-        assert!(run(1.0, 2.0).iter().all(|v| *v <= 2.0));
+        assert_eq!(run(0.5), vec![3.0, 3.0, 2.5, 1.0, 1.0, 1.0]);
+        // Nor does what waits take the target past its upper bound.
+        let terms = [Term {
+            backlog: 1.0,
+            ..term(KIND_CAPACITY)
+        }];
+        let input = ComposeInput {
+            support: Support { high: 2.0, ..REAL },
+            ..fixed(&[2.0, 2.0, 0.0, 0.0], &[1.0, 3.0, 3.0, 3.0], &terms)
+        };
+        assert_eq!(compose(&input, 1, false).y, vec![1.0, 2.0, 1.0, 0.0]);
     }
 
     #[test]
@@ -1538,6 +1550,27 @@ mod tests {
         let long = events(vec![cause(&ramp, Some(half), 0.1)], 10);
         assert_eq!(long, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(events(vec![cause(&[2.0; 10], edge(), 0.2)], 10), [0.0; 10]);
+    }
+
+    #[test]
+    fn linked_events_can_be_none_or_all_steps() {
+        let edge = || Some(term(KIND_LINEAR));
+        let flag = [0.0, 1.0, 0.0, 0.0];
+        for parent in [[0.0, 0.0, 1.0, 1.0], [2.0; 4]] {
+            for known in [3, 4] {
+                let run = |share| events(vec![cause(&parent, edge(), share)], known);
+                assert_eq!(run(0.0), [0.0; 4]);
+                assert_eq!(run(1.0), [1.0; 4]);
+            }
+            // The events of other causes stay
+            let causes = vec![cause(&flag, None, 0.0), cause(&parent, edge(), 0.0)];
+            assert_eq!(events(causes, 4), [0.0, 0.0, 1.0, 0.0]);
+        }
+        // Events are taken as they are, whatever the share
+        assert_eq!(
+            events(vec![cause(&flag, None, 1.0)], 4),
+            [0.0, 0.0, 1.0, 0.0]
+        );
     }
 
     #[test]
