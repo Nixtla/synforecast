@@ -310,6 +310,30 @@ log_effect_std: tuple[float, float] = (0.05, 0.7)
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
 
+#### `RegressionSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
+
 #### `RegressionSpec.n_covariates`
 
 ```python
@@ -454,6 +478,30 @@ forecast: ForecastSpec | None = None
 ```python
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
+
+#### `DriverSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
 
 #### `DriverSpec.p_known_future`
 
@@ -605,6 +653,30 @@ link: Link = Field(default_factory=Link)
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
 
+#### `LinkedDrivers.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
+
 #### `LinkedDrivers.n_causes`
 
 ```python
@@ -684,6 +756,30 @@ Name | Type | Description | Default
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
 
+#### `SourceSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
+
 #### `SourceSpec.response`
 
 ```python
@@ -740,6 +836,30 @@ link: Link | None = None
 ```python
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
+
+#### `FollowerSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
 
 #### `FollowerSpec.p_known_future`
 
@@ -855,6 +975,30 @@ max_lag: int = Field(default=0, ge=0)
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
 
+#### `Link.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
+
 #### `Link.p_adstock`
 
 ```python
@@ -961,6 +1105,30 @@ max_lead: int = Field(default=0, ge=0)
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
 
+#### `Response.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
+
 #### `Response.modulation_depth`
 
 ```python
@@ -1046,6 +1214,30 @@ level: tuple[float, float] = (0.0, 0.3)
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
 
+#### `Closure.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
+
 
 ### `Capacity`
 
@@ -1079,6 +1271,30 @@ kind: Literal['capacity'] = 'capacity'
 ```python
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
+
+#### `Capacity.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
 
 #### `Capacity.p_backlog`
 
@@ -1179,6 +1395,30 @@ Largest lead any term reads.
 ```python
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
+
+#### `FixedRegressionSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
 
 #### `FixedRegressionSpec.n_distractors`
 
@@ -1343,6 +1583,30 @@ mixing_strength: tuple[float, float] = (0.2, 0.9)
 ```python
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
+
+#### `CoupledSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
 
 #### `CoupledSpec.n_channels`
 
@@ -1512,6 +1776,30 @@ Largest lead the mechanism can read.
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
 
+#### `VARXSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
+
 #### `VARXSpec.n_clusters`
 
 ```python
@@ -1634,6 +1922,30 @@ log10_scale: tuple[float, float] = (0.0, 4.0)
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
 
+#### `SimulationSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
+
 #### `SimulationSpec.n_covariates`
 
 ```python
@@ -1719,6 +2031,30 @@ kind: Literal['energy'] = 'energy'
 ```python
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
+
+#### `EnergySimulator.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
 
 #### `EnergySimulator.steps_per_day`
 
@@ -1817,6 +2153,30 @@ growth: tuple[float, float] = (0.0, 4.0)
 ```python
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
+
+#### `ForecastSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
 
 #### `ForecastSpec.offset`
 
@@ -2093,7 +2453,8 @@ term order: ``switch`` closes the target while ``x > 0``, keeping the
 share ``coef`` of its distance to the rest level (the lower bound of its
 support, else the calibration-window minimum), and ``capacity`` caps it at
 ``coef * x``. The share ``backlog`` of what a capacity cuts off is not lost
-but adds to the target of the next step. While the target is closed nothing
+but adds to the target of the next step, as far as the capacities before it
+leave room. While the target is closed nothing
 that waits is served, and no more of it joins. Under :class:`RegressionSpec` both
 sides of a capacity are
 relative to their calibration-window means. The recipe's ``reference`` is
@@ -2186,6 +2547,30 @@ Largest lag the term reads.
 ```python
 model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 ```
+
+#### `Term.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
+pydantic's ``model_copy`` skips validation and keeps every value the
+original derived from its fields, such as a cached property.
+
+**Parameters:**
+
+Name | Type | Description | Default
+---- | ---- | ----------- | -------
+`update` | <code>[Mapping](#collections.abc.Mapping)[[str](#str), [Any](#typing.Any)] \| None</code> | Field values to change in the copy. | <code>None</code>
+`deep` | <code>[bool](#bool)</code> | Deep-copy the spec when ``update`` is empty. | <code>False</code>
+
+**Raises:**
+
+Type | Description
+---- | -----------
+<code>[ValidationError](#ValidationError)</code> | If ``update`` holds an invalid value or an unknown field.
 
 #### `Term.param`
 
@@ -2320,6 +2705,14 @@ generators of events and prices can.
 model_config = ConfigDict(frozen=True, extra='forbid', arbitrary_types_allowed=True)
 ```
 
+#### `GeneratorSpec.model_copy`
+
+```python
+model_copy(*, update=None, deep=False)
+```
+
+Copy the spec, validating ``update`` like constructor arguments.
+
 #### `GeneratorSpec.model_post_init`
 
 ```python
@@ -2349,7 +2742,7 @@ support: Support = REAL
 
 ### `Support`
 
-Bases: <code>[BaseModel](#pydantic.BaseModel)</code>
+Bases: <code>[CheckedCopy](#synforecast._spec.CheckedCopy)</code>
 
 The values a series can take: bounds, and the step of its grid.
 
