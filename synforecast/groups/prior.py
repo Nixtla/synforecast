@@ -478,6 +478,7 @@ class GroupPrior(_Spec):
                         continue
                     channels, overlay_record = overlaid
                 self._keep_supports(plan, channels)
+                plan.blank(channels)
                 header = {
                     "version": RECIPE_VERSION,
                     "prior": self.fingerprint,

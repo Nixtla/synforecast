@@ -15,6 +15,7 @@ from synforecast.groups.series import GeneratorSpec
 from synforecast.support import REAL, Support
 
 if TYPE_CHECKING:
+    from synforecast.groups.drivers import Rest
     from synforecast.groups.given import _GivenBase
     from synforecast.groups.graph import CausalGraph
     from synforecast.groups.prior import GroupPrior
@@ -45,6 +46,12 @@ class Plan:
     bounded: int | None = None
     # The target and its forecasts must stay below this magnitude
     limit: float = MAX_ABS
+    # The first step of a target that starts late, and what the latent rows that
+    # start with it hold until then
+    opening: int | None = None
+    before: dict[int, float] = field(default_factory=dict)
+    # Where requests rest until then, for whatever responds to them
+    rests: dict[int, Rest] = field(default_factory=dict)
     # Record of shared events that were added to the latent series
     shared_overlay: dict[str, Any] | None = None
 
@@ -65,6 +72,13 @@ class Plan:
             return MAX_ABS
         rows = self.of_target
         return np.array([[self.limit if i in rows else MAX_ABS] for i in self.order])
+
+    def blank(self, channels: np.ndarray) -> None:
+        """Empty the emitted ``channels`` that start late before the opening, in
+        place."""
+        for row, i in zip(channels, self.order, strict=True):
+            if i in self.before:
+                row[: self.opening] = self.before[i]
 
 
 class Finished(NamedTuple):

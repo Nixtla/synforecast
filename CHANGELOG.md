@@ -43,6 +43,12 @@
     of what waits gives up at each step (`backlog`). `Term` has the matching
     `switch` and `capacity` kinds, `lead`, `adstock`, `period` and `backlog`.
   - `RegressionSpec(p_count=...)`: non-negative targets observed as counts.
+  - `RegressionSpec(late_start=LateStart(...))`: targets that open shortly before
+    the forecast origin, such as a new store. Until then the target is zero or
+    missing, and so are the covariates with `starts_with_target`, whose earlier
+    values have no effect. The strength of the effects does not change, so what
+    is planned after the origin can lie far outside the history. Recipes record
+    the opening under `late_start`.
   - `ForecastSpec`: known-future covariates that are forecasts rather than the
     realized series, with the size, persistence, growth over the horizon and
     bias of their errors. Set as `forecast` of `RegressionSpec`, `DriverSpec`,
@@ -72,12 +78,14 @@
   - Priors for a domain, `retail_prior()` for sales and `energy_prior()` for
     load, solar power, wind power or prices driven by simulated weather, observed
     through consistent forecasts or measurements. They return a complete
-    `GroupPrior`.
+    `GroupPrior`. `retail_prior()` also has the number of items on promotion as a
+    covariate, and `retail_prior(late_start=...)` opens stores late.
 - `GeneratorSpec(support=...)`: the values a generator's series can take, as a
   `Support` (bounds and the step of a grid) or one of `'nonnegative'`,
   `'fraction'`, `'count'` and `'binary'`. `CoupledSpec` takes no binary series,
-  which it cannot couple. Every channel of a `GroupPrior` group made from that generator keeps them after effects, noise
-  and overlays, so counts stay whole numbers and event flags stay 0 or 1.
+  which it cannot couple. Every channel of a `GroupPrior` group made from that
+  generator keeps them after effects, noise and overlays, so counts stay whole
+  numbers and event flags stay 0 or 1.
   Targets on a grid are rounded up or down at random, which keeps their
   expectation; issued forecasts keep the bounds only. `sample_onto()` and
   `CovariateEffects` read the support off each series or take it as `support`.
