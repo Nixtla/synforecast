@@ -15,6 +15,7 @@ from synforecast.groups.series import GeneratorSpec
 from synforecast.support import REAL, Support
 
 if TYPE_CHECKING:
+    from synforecast.groups.drivers import Rest
     from synforecast.groups.given import _GivenBase
     from synforecast.groups.graph import CausalGraph
     from synforecast.groups.prior import GroupPrior
@@ -49,9 +50,8 @@ class Plan:
     # start with it hold until then
     opening: int | None = None
     before: dict[int, float] = field(default_factory=dict)
-    # The value at which requests rest until then, for whatever responds to them;
-    # None for their mean on the calibration window
-    rests: dict[int, float | None] = field(default_factory=dict)
+    # Where requests rest until then, for whatever responds to them
+    rests: dict[int, Rest] = field(default_factory=dict)
     # Record of shared events that were added to the latent series
     shared_overlay: dict[str, Any] | None = None
 

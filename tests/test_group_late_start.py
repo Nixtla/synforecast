@@ -31,6 +31,7 @@ from synforecast.generators import (
     DailyActiveUsersGenerator,
     EventGenerator,
     IntermittentDemandGenerator,
+    PoissonProcessGenerator,
     PriceGenerator,
     SARIMAGenerator,
 )
@@ -50,6 +51,9 @@ SHARE = GeneratorSpec(
 )
 ITEMS = GeneratorSpec(generator=IntermittentDemandGenerator, support="count")
 PRICE = GeneratorSpec(generator=PriceGenerator, support=Support(low=0, step=0.01))
+VISITORS = GeneratorSpec(
+    generator=PoissonProcessGenerator, params={"lambda_rate": 400.0}, support="count"
+)
 ALWAYS = LateStart(p=1.0)
 STARTING = [
     DriverSpec(series=FLAG, scale="unit", starts_with_target=True),
@@ -252,8 +256,9 @@ def test_overlays_leave_the_time_before_the_opening_empty(apply_to) -> None:
         (DriverSpec(series=ITEMS), 0.0),
         (DriverSpec(series=PRICE, scale="relative", sign=-1), None),
         (DriverSpec(series=WHITE), None),
+        (DriverSpec(series=VISITORS), None),
     ],
-    ids=["flag", "items", "price", "measured"],
+    ids=["flag", "items", "price", "measured", "visitors"],
 )
 def test_the_target_matches_its_recipe(driver, neutral) -> None:
     """A lagged effect of a covariate that starts late, computed again from what
@@ -300,6 +305,36 @@ def test_the_target_matches_its_recipe(driver, neutral) -> None:
             rtol=1e-8,
         )
     assert len(lags) > 3 and longer > 3
+
+
+def test_a_covariate_with_a_high_level_does_not_rest_at_zero() -> None:
+    """Zero is many stds below it, which persistence and feedback of the target
+    would carry past the opening: the target stays at the level it has without a
+    late start."""
+    settings = {
+        "driver_pool": [_starting(VISITORS)],
+        "response": Response(edge_kinds=("linear",), max_lag=20, p_adstock=1.0),
+        "n_covariates": (1, 1),
+        "p_null": 0.0,
+        "p_persistence": 1.0,
+        "p_target_ar": 1.0,
+        "p_multiplicative": 1.0,
+        "log_effect_std": (0.7, 0.7),
+    }
+    late = _prior(LateStart(p=1.0, ramp=(0, 0)), **settings)
+    for group in late.sample(60, seed=17, components=True):
+        recipe, opening = group.recipe, group.recipe["late_start"]["opening"]
+        entry = recipe["channels"][1]
+        assert entry["calibration_mean"] > 10 * entry["calibration_std"]
+        assert recipe["composition"] == "multiplicative"
+        (shown,) = (
+            c["before"]
+            for c in recipe["late_start"]["channels"]
+            if c["channel"] == entry["channel"]
+        )
+        assert shown == "zero" and not group.values[entry["channel"], :opening].any()
+        # At zero the log effect would be 0.7 * mean / std, here at least 7
+        assert np.abs(group.components["effect"]).max() < 5
 
 
 def test_promotions_before_the_opening_never_have_an_effect() -> None:
@@ -447,6 +482,52 @@ def test_a_flag_follows_the_promotions_of_a_late_price(starts) -> None:
     assert compared > 10 and after_flag > 5
 
 
+@pytest.mark.parametrize("decay", [None, 0.9])
+@pytest.mark.parametrize("cause", ["covariate", "target"])
+def test_the_time_before_the_opening_is_no_event(cause, decay) -> None:
+    """A flag that takes the lowest values as events does not take the zeros from
+    before the opening for them, not even late or spread out."""
+    linked = LinkedDrivers(
+        source=WHITE,
+        drivers=(
+            FollowerSpec(series=ITEMS, starts_with_target=True),
+            FollowerSpec(series=SHARE),
+        ),
+        link=Link(
+            share=(1.0, 1.0),
+            max_lag=6,
+            sign=-1,
+            p_adstock=float(decay is not None),
+            adstock_decay=(decay or 0.5, decay or 0.5),
+        ),
+        p_chain=1.0,
+        p_consequence=float(cause == "target"),
+        n_hidden=(0, 0),
+    )
+    prior = _prior(
+        LateStart(p=1.0, max_share=0.95),
+        driver_pool=[linked],
+        n_covariates=(2, 2),
+        n_informative=(1, 1),
+        p_null=0.0,
+    )
+    compared = after = 0
+    for group in prior.sample(200, seed=16):
+        opening = group.recipe["late_start"]["opening"]
+        target, *entries = group.recipe["channels"]
+        parents = [target] if cause == "target" else entries
+        (flag,) = (e for e in entries if e["spec"] == SHARE.describe())
+        (link,) = flag["link"]["causes"]
+        parent = [e for e in parents if e["channel"] == link.get("channel")]
+        if not parent or parent[0] is flag:
+            continue
+        on = group.values[flag["channel"]] > 0
+        assert not on[: opening + link["lag"]].any()
+        compared += 1
+        after += on.any()
+    assert compared > 20 and after > 5
+
+
 def test_nothing_waits_for_a_capacity_when_the_target_opens() -> None:
     """Demand from before the opening is not served after it, also when every
     covariate has a history of its own."""
@@ -484,6 +565,49 @@ def test_effects_are_as_strong_as_without_a_late_start() -> None:
         if not a.recipe["attempt"]:
             for name in ("effect_scale", "effect_center", "calibration", "terms"):
                 assert a.recipe[name] == b.recipe[name]
+
+
+@pytest.mark.parametrize(
+    ("follower", "share"), [(WHITE, 0.8), (FLAG, 1.0)], ids=["measured", "flag"]
+)
+@pytest.mark.parametrize("p_missing", [0.0, 1.0])
+def test_what_follows_a_late_target_does_so_as_without_a_late_start(
+    follower, share, p_missing
+) -> None:
+    """The empty history of the target sets neither the scale nor the events of the
+    series that follow it: they are the same once they read the open target."""
+    linked = LinkedDrivers(
+        source=WHITE,
+        drivers=(follower, follower),
+        link=Link(
+            share=(share, share), edge_kinds=("linear",), max_lag=6, p_adstock=0.0
+        ),
+        p_consequence=1.0,
+    )
+    settings = {
+        "driver_pool": [linked],
+        "n_covariates": (2, 2),
+        "n_informative": (1, 1),
+        "p_null": 0.0,
+    }
+    start = LateStart(p=1.0, ramp=(0, 0), p_missing=p_missing)
+    pairs = zip(
+        _prior(start, **settings).sample(60, seed=18),
+        _prior(None, **settings).sample(60, seed=18),
+        strict=True,
+    )
+    compared = moved = 0
+    for late, plain in pairs:
+        if late.recipe["attempt"] or plain.recipe["attempt"]:
+            continue
+        (entry,) = (e for e in late.recipe["channels"] if e.get("consequence"))
+        (cause,) = entry["link"]["causes"]
+        first = late.recipe["late_start"]["opening"] + cause["lag"]
+        a, b = (g.values[entry["channel"]] for g in (late, plain))
+        np.testing.assert_allclose(a[first:], b[first:], rtol=1e-9, atol=1e-9)
+        compared += first < late.length
+        moved += not np.allclose(a[:first], b[:first])
+    assert compared > 40 and moved > 20
 
 
 def test_counts_keep_their_level_and_ramp_up() -> None:

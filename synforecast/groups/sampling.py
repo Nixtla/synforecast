@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 # A plan's index and one of its requests
 _Slot = tuple[int, int]
+# Zero is a usual value of a series whose mean is at most this many stds above it
+_USUAL_STDS = 3.0
 
 
 @dataclass
@@ -143,9 +145,11 @@ def _rest(prior: GroupPrior, draft: Draft, request: int) -> None:
     it."""
     plan, drawn = draft.plan, draft.series[request]
     assert plan.opening is not None
-    b, value = prior.burn_in, plan.rests[request]
+    b, rest = prior.burn_in, plan.rests[request]
+    mean, std = drawn[:b].mean(), drawn[:b].std()
+    at_zero = rest == "zero" or (rest == "usual" and mean <= _USUAL_STDS * std)
     path = np.array(draft.seen.get(request, drawn))
-    path[: b + plan.opening] = drawn[:b].mean() if value is None else value
+    path[: b + plan.opening] = 0.0 if at_zero else mean
     draft.seen[request] = path
     if request in draft.promotions:
         drawn = draft.promotions[request]
@@ -191,7 +195,13 @@ def _follow_wave(
         if draft.drawn:
             series = [draft.drawn.get(r, x) for r, x in enumerate(series)]
         target = None if targets is None else targets[i]
-        seen = (draft.seen, draft.seen_promotions) if late else ()
+        seen: tuple = ()
+        if late:
+            assert plan.opening is not None
+            # The target rests too, if something else is seen of it
+            resting = draft.seen.keys() & {*plan.rests, 0}
+            rests = dict.fromkeys(resting, prior.burn_in + plan.opening)
+            seen = (draft.seen, draft.seen_promotions, rests)
         causes = link.native(series, draft.promotions, target, *seen)
         if spec.joins_events:
             flags.append((i, request))

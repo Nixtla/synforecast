@@ -101,6 +101,8 @@ class Composed:
     factor: float | None = None
     # Steps from the start that statistics of the target may use
     window: int = 0
+    # The ``target`` before it was emptied until its opening, if it was
+    drawn: np.ndarray | None = None
 
     @property
     def expected(self) -> np.ndarray:
@@ -301,7 +303,9 @@ def _draw_consequences(
         assert draft.composed is not None
         # The steps that only leads read have no target
         stop = prior.burn_in + draft.plan.length
-        target = np.array(draft.composed.target)
+        # Scales come from the target as it was drawn, not from an empty history
+        drawn = draft.composed.drawn
+        target = np.array(draft.composed.target if drawn is None else drawn)
         target[stop:] = target[stop - 1]
         targets.append(target)
         plan = draft.plan

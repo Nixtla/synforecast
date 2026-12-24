@@ -772,6 +772,7 @@ def _open_late(prior: GroupPrior, plan: _RegressionPlan, comp: Composed) -> str 
     b = prior.burn_in
     sells = plan.support.low == 0
     if sells:
+        comp.drawn = comp.target
         comp.y, comp.target = comp.y.copy(), comp.target.copy()
         comp.y[b : b + plan.opening] = comp.target[b : b + plan.opening] = 0.0
     history = slice(plan.opening, plan.origin)

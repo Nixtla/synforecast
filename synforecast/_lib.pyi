@@ -573,10 +573,11 @@ class batch:
         n_workers: int = 0,
     ) -> list[list[dict[str, npt.NDArray]]]: ...
 
-# (parent, seen, kind, lag, param, adstock, sign, weight, event_share)
+# (parent, seen, rests, kind, lag, param, adstock, sign, weight, event_share)
 _Cause = tuple[
     npt.NDArray[np.float64],
     npt.NDArray[np.float64] | None,
+    int,
     int | None,
     int,
     float | None,

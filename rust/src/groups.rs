@@ -456,6 +456,9 @@ pub struct Cause<'a> {
     pub parent: &'a [f64],
     /// What the follower sees instead of it, on those scales.
     pub seen: Option<&'a [f64]>,
+    /// Steps from the start in which what is `seen` rests at one value, which
+    /// are no events.
+    pub rests: usize,
     /// The edge, with its lag, distributed lag and direction, through which the
     /// standardized cause enters; `None` takes part in its events as they are.
     pub edge: Option<Term>,
@@ -504,8 +507,13 @@ impl Cause<'_> {
         if self.event_share <= 0.0 {
             return;
         }
+        // The first step that reads the cause after its rest
+        let start = match self.rests {
+            0 => 0,
+            rests => (rests + self.lag).min(active.len()),
+        };
         if self.event_share >= 1.0 {
-            active.fill(1.0);
+            active[start..].fill(1.0);
             return;
         }
         let (x, seen) = self.signal(edge, known);
@@ -518,8 +526,18 @@ impl Cause<'_> {
         let bar = *first.select_nth_unstable_by(rank, f64::total_cmp).1;
         // A highest value that lasts longer than the share is all events
         let bar = bar.min(top - 2.0 * TIE) + TIE;
-        for (a, v) in active.iter_mut().zip(seen.as_ref().unwrap_or(&x)) {
-            if *v > bar {
+        let x = seen.as_ref().unwrap_or(&x);
+        // The rest counts as no more than what is just below an event, or it would
+        // bring about events after it through the distributed lag
+        let mut above = if self.rests > 0 {
+            (x[0] - (bar - TIE)).max(0.0)
+        } else {
+            0.0
+        };
+        let decay = edge.adstock.unwrap_or(0.0);
+        for (a, v) in active[start..].iter_mut().zip(&x[start..]) {
+            above *= decay;
+            if *v - above > bar {
                 *a = 1.0;
             }
         }
@@ -1353,6 +1371,7 @@ mod tests {
                 causes: vec![Cause {
                     parent,
                     seen,
+                    rests: 0,
                     edge: Some(edge),
                     lag: 0,
                     weight: 1.0,
@@ -1769,6 +1788,7 @@ mod tests {
         Cause {
             parent,
             seen: None,
+            rests: 0,
             edge,
             lag: 1,
             weight: 1.0,
@@ -1880,6 +1900,39 @@ mod tests {
             follow(&own, &Link { causes, known: 50 }, 0.5, &REAL)
         };
         assert_eq!(run(1.0), run(0.2));
+    }
+
+    /// What rests until step 40 has no events there, however far its rest is above
+    /// the threshold, nor through a lag after it; later events stay.
+    #[test]
+    fn a_cause_at_rest_has_no_events() {
+        let mut parent: Vec<f64> = (0..60).map(|t| [0.0, 3.0, 5.0, 8.0][t % 4]).collect();
+        parent[40..].fill(8.0);
+        parent[50] = 0.0;
+        let mut seen = parent.clone();
+        seen[..40].fill(0.0);
+        let run = |adstock, event_share, rests| {
+            let edge = Term {
+                coef: -1.0,
+                lag: 4,
+                adstock,
+                ..term(KIND_LINEAR)
+            };
+            let cause = Cause {
+                seen: Some(&seen),
+                rests,
+                lag: 4,
+                ..cause(&parent, Some(edge), event_share)
+            };
+            let mut active = vec![0.0; 60];
+            linked_events(&[cause], &mut active, 60);
+            (0..60).filter(|&t| active[t] != 0.0).collect::<Vec<_>>()
+        };
+        assert_eq!(run(None, 0.2, 0), [(0..44).collect(), vec![54]].concat());
+        assert_eq!(run(None, 0.2, 40), [54]);
+        assert!(run(Some(0.9), 0.2, 0).contains(&46));
+        assert!(run(Some(0.9), 0.2, 40).iter().all(|&t| t >= 54));
+        assert_eq!(run(None, 1.0, 40), (44..60).collect::<Vec<_>>());
     }
 
     #[test]

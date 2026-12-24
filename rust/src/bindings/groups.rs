@@ -519,12 +519,14 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Series {
     }
 }
 
-/// ``(parent, seen, kind, lag, param, adstock, sign, weight, event_share)`` of a
-/// cause. ``seen`` is what the follower sees of it, if not the ``parent`` that sets
-/// the scale; ``kind`` the code of an edge, or ``None`` for events taken as they are.
+/// ``(parent, seen, rests, kind, lag, param, adstock, sign, weight, event_share)`` of
+/// a cause. ``seen`` is what the follower sees of it, if not the ``parent`` that sets
+/// the scale, and ``rests`` the number of steps from the start in which that is at
+/// rest; ``kind`` the code of an edge, or ``None`` for events taken as they are.
 type CauseArgs = (
     Series,
     Option<Series>,
+    usize,
     Option<u8>,
     usize,
     Option<f64>,
@@ -541,12 +543,17 @@ fn extract_link(args: &[CauseArgs], t_len: usize, known: usize) -> PyResult<grou
     let causes = args
         .iter()
         .map(
-            |(parent, seen, kind, lag, param, adstock, sign, weight, event_share)| {
+            |(parent, seen, rests, kind, lag, param, adstock, sign, weight, event_share)| {
                 let parent = parent.0.as_slice();
                 let seen = seen.as_ref().map(|x| x.0.as_slice());
                 if parent.len() != t_len || seen.is_some_and(|x| x.len() != t_len) {
                     return Err(PyValueError::new_err(
                         "a cause must have the length of the series",
+                    ));
+                }
+                if *rests > seen.map_or(0, <[f64]>::len) {
+                    return Err(PyValueError::new_err(
+                        "only what is seen of a cause can rest, for at most its length",
                     ));
                 }
                 if kind.is_some_and(|k| !groups::is_edge(k)) {
@@ -586,6 +593,7 @@ fn extract_link(args: &[CauseArgs], t_len: usize, known: usize) -> PyResult<grou
                 Ok(groups::Cause {
                     parent,
                     seen,
+                    rests: *rests,
                     edge,
                     lag: *lag,
                     weight: *weight,
@@ -601,8 +609,8 @@ fn extract_link(args: &[CauseArgs], t_len: usize, known: usize) -> PyResult<grou
 type FollowerArgs = (Series, Vec<CauseArgs>, f64, usize, SupportArgs);
 
 /// Every series with a ``share`` of its variance taken from its causes (see
-/// ``groups::follow``), each as ``(parent, seen, kind, lag, param, adstock,
-/// sign, weight, event_share)`` and scaled on the first ``known`` steps; ``None`` for
+/// ``groups::follow``), each as ``(parent, seen, rests, kind, lag, param,
+/// adstock, sign, weight, event_share)`` and scaled on the first ``known`` steps; ``None`` for
 /// one that is not finite or too large.
 #[pyfunction]
 pub fn follow<'py>(

@@ -12,6 +12,10 @@ from synforecast.groups.terms import EdgeKind, _EdgePrior
 
 DriverScale = Literal["window", "unit", "relative"]
 _SCALE_CODES = {k: i for i, k in enumerate(get_args(DriverScale))}
+# Where a covariate rests until a target that starts late opens, for whatever
+# responds to it: at zero, at its mean on the calibration window, or at zero only if
+# that is a usual value of it, and at its mean otherwise
+Rest = Literal["zero", "mean", "usual"]
 # Edges that vanish at rest: the only ones sampled for unit and relative drivers
 _REST_KINDS = frozenset({"linear", "saturating"})
 
@@ -223,16 +227,24 @@ class LateStart(_Spec):
     Their history shows little of how they respond to covariates, and what is
     planned after the origin can lie far outside it. The strength of the effects
     is that of any other target: it is set on the calibration window, which
-    comes before the opening and is never shown. Nothing that happens there
-    has an effect after the opening.
+    comes before the opening and is never shown.
 
     A non-negative target is zero before its opening, or missing. Any other
     target is missing there: only its records start late. The demand itself
     runs on unseen before the opening, but none of it waits for a
     :class:`Capacity`. Covariates with ``starts_with_target`` are empty until then
     too, and that is what the target and the covariates that follow them respond
-    to, so no earlier promotion has an effect after the opening. The other
-    covariates keep their history.
+    to, so none of their earlier promotions has an effect after the opening. With
+    ``scale='window'``, one whose mean is more than three stds above zero on the
+    calibration window, such as a number of visitors, is at that mean for them
+    instead: zero would be an extreme value of it, not the absence of an effect.
+    The other covariates keep their history, and with it their effect.
+
+    The hidden ``source`` of :class:`LinkedDrivers` cannot start with the target.
+    Where the target responds to it (``p_proxy``, ``p_confounded``), its events
+    from before the opening can still have an effect afterwards, through a lag, a
+    distributed lag, a rebound or persistence, while the covariates that start
+    with the target show none of them.
 
     A group in which nothing is sold between the opening and the origin is
     redrawn, so slightly fewer than ``p`` of the groups start late if demand is
@@ -319,15 +331,19 @@ class _Covariate(_Driver):
         return 0.0 if rests and series.generator.nature != "price" else np.nan
 
     @property
-    def neutral(self) -> float | None:
-        """The value the target responds to as if the covariate were not there;
-        None for its mean on the calibration window."""
-        at_rest = self.scale == "unit" or (
-            self.scale == "window"
-            and self.before_opening == 0
-            and not isinstance(self.response, Capacity)
-        )
-        return 0.0 if at_rest else None
+    def neutral(self) -> Rest:
+        """Where the target responds to it as if the covariate were not there."""
+        if self.scale == "unit":
+            return "zero"
+        if (
+            self.scale == "relative"
+            or self.before_opening != 0
+            or isinstance(self.response, Capacity)
+        ):
+            return "mean"
+        # Zero is far outside the values of a series with a high level
+        events = self.series.is_events or isinstance(self.response, Closure)
+        return "zero" if events else "usual"
 
 
 class DriverSpec(_Covariate):
@@ -403,6 +419,9 @@ class SourceSpec(_Driver):
             (default: 'window').
         sign (int | None): Its direction, as in :class:`DriverSpec`
             (default: None).
+
+    It always has a full history, also when the target starts late (see
+    :class:`LateStart`).
     """
 
 
