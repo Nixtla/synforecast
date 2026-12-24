@@ -14,6 +14,7 @@ from typing import Any, get_args
 from synforecast.groups.drivers import (
     DriverSpec,
     FollowerSpec,
+    LateStart,
     Link,
     LinkedDrivers,
     Response,
@@ -32,14 +33,17 @@ _CENTS = Support(low=0, step=0.01)
 _WEATHER_FORECAST = ForecastSpec(error=(0.05, 0.6))
 
 
-def retail_prior(period: int = 7, **settings: Any) -> GroupPrior:
+def retail_prior(
+    period: int = 7, *, late_start: LateStart | None = None, **settings: Any
+) -> GroupPrior:
     """Sales driven by price and promotions.
 
     Non-negative demand responds multiplicatively to a price (a higher price
     that lasts always lowers it, also net of a rebound), promotion flags of
     varying depth and recurring events, without interactions between them.
     A promotion usually shows in the price and in its flags at once
-    (:class:`LinkedDrivers`), and some work better than others.
+    (:class:`LinkedDrivers`), and some work better than others. Other groups
+    have the number of items on promotion instead, whose effect saturates.
     Effects may anticipate a known event and rebound after it, closures stop
     sales, and most targets are observed as counts.
 
@@ -50,6 +54,10 @@ def retail_prior(period: int = 7, **settings: Any) -> GroupPrior:
         period (int): Steps of the shortest calendar cycle (default: 7, for
             daily data). Lengths and horizons are multiples of it; set ``freq``
             to match.
+        late_start (LateStart | None): Stores or products that open shortly
+            before the forecast origin. Prices, promotions and the numbers of
+            items on promotion start with them, and recurring events and closures
+            do not (default: None).
         **settings: :class:`GroupPrior` fields to replace.
 
     Example:
@@ -66,16 +74,59 @@ def retail_prior(period: int = 7, **settings: Any) -> GroupPrior:
         return GeneratorSpec(generator=g.EventGenerator, params=params, support=support)
 
     price = GeneratorSpec(generator=g.PriceGenerator, support=_CENTS)
+    response = Response(
+        edge_kinds=("linear", "saturating"),
+        max_lag=0,
+        p_lead=0.15,
+        max_lead=3,
+        p_rebound=0.4,
+        event_effect_std=(0.0, 0.6),
+    )
     promotion = LinkedDrivers(
         source=flag(active_share=(0.05, 0.3), duration=(1.0, 7.0)),
         drivers=(
-            FollowerSpec(series=price, scale="relative", sign=-1),
-            FollowerSpec(series=flag(), scale="unit", sign=1),
-            FollowerSpec(series=flag(FRACTION, depth=(0.2, 1.0)), scale="unit", sign=1),
+            FollowerSpec(
+                series=price, scale="relative", sign=-1, starts_with_target=True
+            ),
+            FollowerSpec(series=flag(), scale="unit", sign=1, starts_with_target=True),
+            FollowerSpec(
+                series=flag(FRACTION, depth=(0.2, 1.0)),
+                scale="unit",
+                sign=1,
+                starts_with_target=True,
+            ),
         ),
         link=Link(share=(0.6, 1.0)),
         weight=2.0,
     )
+    # On the scale of its own window: ten items are many for one store only
+    items = [
+        DriverSpec(
+            series=GeneratorSpec(
+                generator=g.IntermittentDemandGenerator,
+                params={
+                    "demand_distribution": "negative_binomial",
+                    "demand_mean": 20.0,
+                    "demand_std": 30.0,
+                    **pattern,
+                },
+                support=COUNT,
+            ),
+            response=response.model_copy(
+                update={"edge_kinds": ("saturating",), "event_effect_std": (0.0, 0.0)}
+            ),
+            sign=1,
+            starts_with_target=True,
+        )
+        for pattern in (
+            {"demand_probability": 0.3},
+            {
+                "demand_probability": 0.1,
+                "intermittent_pattern": "clustered",
+                "cluster_size": period,
+            },
+        )
+    ]
     recurring = DriverSpec(
         series=flag(period=4 * period, duration=(1.0, 3.0)), scale="unit"
     )
@@ -86,20 +137,14 @@ def retail_prior(period: int = 7, **settings: Any) -> GroupPrior:
             GeneratorSpec(generator=g.DailyActiveUsersGenerator, support=NONNEGATIVE),
         ),
         # Only the closure: a store has no known capacity
-        driver_pool=(promotion, recurring, constraint_driver_pool()[0]),
-        response=Response(
-            edge_kinds=("linear", "saturating"),
-            max_lag=0,
-            p_lead=0.15,
-            max_lead=3,
-            p_rebound=0.4,
-            event_effect_std=(0.0, 0.6),
-        ),
+        driver_pool=(promotion, *items, recurring, constraint_driver_pool()[0]),
+        response=response,
         p_known_future=0.9,
         p_multiplicative=1.0,
         log_effect_std=(0.1, 0.7),
         p_interaction=0.0,
         p_count=0.7,
+        late_start=late_start,
     )
     fields: dict[str, Any] = {
         "mechanism": mechanism,

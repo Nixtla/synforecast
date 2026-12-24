@@ -433,7 +433,10 @@ fn term_values(term: &Term, z: &[f64], raw: &[f64], t_len: usize) -> Vec<f64> {
 
 /// One cause of a linked series.
 pub struct Cause<'a> {
+    /// Every scale comes from this path.
     pub parent: &'a [f64],
+    /// What the follower sees instead of it, on those scales.
+    pub seen: Option<&'a [f64]>,
     /// The edge, with its lag, distributed lag and direction, through which the
     /// standardized cause enters; `None` takes part in its events as they are.
     pub edge: Option<Term>,
@@ -446,14 +449,25 @@ pub struct Cause<'a> {
 }
 
 impl Cause<'_> {
-    /// What a follower sees of the cause: zero mean and unit variance over the
-    /// first `known` steps, or all zeros if it is constant there.
-    fn signal(&self, edge: &Term, known: usize) -> Vec<f64> {
-        let mut z = self.parent.to_vec();
-        standardize(&mut z, known);
-        let mut out = term_values(edge, &z, &z, z.len());
-        standardize(&mut out, known);
-        out
+    /// The cause through its edge: zero mean and unit variance over the first
+    /// `known` steps, or all zeros if it is constant there. Then the same of
+    /// `seen`, if there is one.
+    fn signal(&self, edge: &Term, known: usize) -> (Vec<f64>, Option<Vec<f64>>) {
+        let read = |x: &[f64], by: Option<(f64, f64)>| {
+            let mut z = x.to_vec();
+            rescale(&mut z, by);
+            term_values(edge, &z, &z, z.len())
+        };
+        let by = scale_of(self.parent, known);
+        let mut out = read(self.parent, by);
+        let of_out = scale_of(&out, known);
+        rescale(&mut out, of_out);
+        let seen = self.seen.map(|x| {
+            let mut out = read(x, by);
+            rescale(&mut out, of_out);
+            out
+        });
+        (out, seen)
     }
 
     /// Mark the steps of `active` in which the cause has an event, by its first
@@ -461,21 +475,21 @@ impl Cause<'_> {
     fn mark_events(&self, active: &mut [f64], known: usize) {
         let Some(edge) = &self.edge else {
             for (t, a) in active.iter_mut().enumerate() {
-                if lagged(self.parent, t, self.lag) != 0.0 {
+                if lagged(self.seen.unwrap_or(self.parent), t, self.lag) != 0.0 {
                     *a = 1.0;
                 }
             }
             return;
         };
-        let x = self.signal(edge, known);
+        let (x, seen) = self.signal(edge, known);
         if x.iter().all(|v| *v == 0.0) {
             return;
         }
-        let mut seen = x[..known].to_vec();
-        let top = seen.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut first = x[..known].to_vec();
+        let top = first.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let rank = ((known - 1) as f64 * (1.0 - self.event_share)) as usize;
-        let bar = *seen.select_nth_unstable_by(rank, f64::total_cmp).1;
-        for (a, v) in active.iter_mut().zip(&x) {
+        let bar = *first.select_nth_unstable_by(rank, f64::total_cmp).1;
+        for (a, v) in active.iter_mut().zip(seen.as_ref().unwrap_or(&x)) {
             // A highest value that lasts longer than the share is all events
             if *v > bar || (bar == top && *v == top) {
                 *a = 1.0;
@@ -522,14 +536,21 @@ pub fn linked_events_batch(
 pub fn follow(own: &[f64], link: &Link, share: f64, support: &Support) -> Vec<f64> {
     let (known, in_logs) = (link.known, support.in_logs());
     let mut signal = vec![0.0; own.len()];
+    let late = link.causes.iter().any(|c| c.seen.is_some());
+    let mut seen = late.then(|| signal.clone());
     for cause in &link.causes {
         let Some(edge) = &cause.edge else { continue };
         let gain = cause.weight.sqrt();
-        for (s, v) in signal.iter_mut().zip(cause.signal(edge, known)) {
-            *s += gain * v;
+        let add = |sum: &mut [f64], x: &[f64]| {
+            sum.iter_mut().zip(x).for_each(|(s, v)| *s += gain * v);
+        };
+        let (all, changed) = cause.signal(edge, known);
+        add(&mut signal, &all);
+        if let Some(seen) = seen.as_mut() {
+            add(seen, changed.as_ref().unwrap_or(&all));
         }
     }
-    standardize(&mut signal, known);
+    let by = scale_of(&signal, known);
     let mut out = own.to_vec();
     let sizes: Vec<f64> = if in_logs {
         let positive = own[..known].iter().filter(|v| **v > 0.0);
@@ -538,9 +559,11 @@ pub fn follow(own: &[f64], link: &Link, share: f64, support: &Support) -> Vec<f6
         own[..known].to_vec()
     };
     let (level, scale) = (mean(&sizes), std(&sizes));
-    if scale < MIN_STD || signal.iter().all(|v| *v == 0.0) {
+    if scale < MIN_STD || by.is_none() {
         return out;
     }
+    let mut signal = seen.unwrap_or(signal);
+    rescale(&mut signal, by);
     let (kept, taken) = ((1.0 - share).sqrt(), share.sqrt() * scale);
     let blend = |x: f64, s: f64| level + kept * (x - level) + taken * s;
     if !in_logs {
@@ -640,14 +663,17 @@ pub fn issue(
         .collect()
 }
 
-/// Zero mean and unit variance over the first `known` steps, in place; zeros if
-/// `x` is constant there.
-fn standardize(x: &mut [f64], known: usize) {
+/// Mean and std over the first `known` steps; `None` if `x` is constant there.
+fn scale_of(x: &[f64], known: usize) -> Option<(f64, f64)> {
     let (m, s) = (mean(&x[..known]), std(&x[..known]));
-    if s < MIN_STD {
-        x.fill(0.0);
-    } else {
-        x.iter_mut().for_each(|v| *v = (*v - m) / s);
+    (s >= MIN_STD).then_some((m, s))
+}
+
+/// Relative to a mean, in units of a std, in place; zeros without them.
+fn rescale(x: &mut [f64], by: Option<(f64, f64)>) {
+    match by {
+        Some((m, s)) => x.iter_mut().for_each(|v| *v = (*v - m) / s),
+        None => x.fill(0.0),
     }
 }
 
@@ -666,6 +692,13 @@ pub struct ComposeInput<'a> {
     pub log_std: f64,
     /// Scale mode of every driver row; empty means [`SCALE_WINDOW`].
     pub driver_scale: &'a [u8],
+    /// What the target sees of every driver row after the burn-in, if that is
+    /// not the row itself: one that rested until a target that starts late did.
+    /// The statistics are those of the row. Empty if there is none.
+    pub seen: &'a [Option<&'a [f64]>],
+    /// First step of a target that starts late, at which nothing waits for a
+    /// capacity yet; 0 for any other.
+    pub opening: usize,
     /// The values of the target: the composition is clipped to the bounds, a
     /// target bounded below rests there while closed, and what is observed is
     /// on the grid.
@@ -709,17 +742,27 @@ pub struct ComposeOutput {
 /// expressed relative to their calibration-window means. The share `backlog` of
 /// what a capacity cuts off waits, and adds to the next step. While a switch
 /// closes the target, whatever its place, nothing that waits is served or joins.
-fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -> Vec<f64> {
+/// Returns the reference of every rule; with `known` they are given.
+fn apply_rules(
+    input: &ComposeInput,
+    drivers: &[f64],
+    y: &mut [f64],
+    b: usize,
+    calibrate: bool,
+    known: Option<&[f64]>,
+) -> Vec<f64> {
     let t_len = y.len();
-    let row = |term: &Term| &input.drivers[term.driver * t_len..(term.driver + 1) * t_len];
+    let row = |term: &Term| &drivers[term.driver * t_len..(term.driver + 1) * t_len];
     let is_switch = |t: &&Term| t.kind == KIND_SWITCH && t.coef < 1.0;
     let switches: Vec<&Term> = input.terms.iter().filter(is_switch).collect();
     let closed = |term: &Term, t: usize| shifted(row(term), t, term.lag, term.lead) > 0.0;
     let mut reference = vec![f64::NAN; input.terms.len()];
-    for (r, term) in reference.iter_mut().zip(input.terms) {
+    for (i, (r, term)) in reference.iter_mut().zip(input.terms).enumerate() {
         match term.kind {
             KIND_SWITCH => {
-                let rest = if input.support.low.is_finite() {
+                let rest = if let Some(known) = known {
+                    known[i]
+                } else if input.support.low.is_finite() {
                     input.support.low
                 } else if !calibrate {
                     0.0
@@ -736,7 +779,12 @@ fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -
             KIND_CAPACITY => {
                 let x = row(term);
                 let mut units = term.coef;
-                if calibrate {
+                if let Some(known) = known {
+                    units = known[i];
+                    if units.is_nan() {
+                        continue;
+                    }
+                } else if calibrate {
                     let (my, mx) = (mean(&y[..b]), mean(&x[..b]));
                     if my < MIN_STD || mx < MIN_STD {
                         continue;
@@ -745,6 +793,9 @@ fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -
                 }
                 let mut waiting = 0.0;
                 for (t, v) in y.iter_mut().enumerate() {
+                    if t == input.opening {
+                        waiting = 0.0;
+                    }
                     // Neither the cap nor what waits moves the target past its bounds
                     let (low, high) = if t < input.bounded {
                         (input.support.low, input.support.high)
@@ -819,28 +870,34 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
         input.drivers.to_vec()
     };
 
-    let mut effect = vec![0.0; t_len];
-    let mut unit_effect: Option<Vec<f64>> = None;
-    let mut calibrated_terms = 0usize;
-    for term in input.terms.iter().filter(|t| !t.is_rule()) {
-        let v = term_values(term, &z, input.drivers, t_len);
-        let unit = calibrate
-            && (mode(term.driver) != SCALE_WINDOW
-                || term.partner.is_some_and(|p| mode(p) != SCALE_WINDOW));
-        let sum = if unit {
-            unit_effect.get_or_insert_with(|| vec![0.0; t_len])
-        } else {
-            calibrated_terms += 1;
-            &mut effect
-        };
-        sum.iter_mut().zip(&v).for_each(|(e, x)| *e += x);
-    }
-    ar_filter_steady(&mut effect, input.persistence);
-    if let Some(u) = unit_effect.as_mut() {
-        ar_filter_steady(u, input.persistence);
-        // Unit gain, so persistence spreads an event without inflating it.
-        u.iter_mut().for_each(|v| *v *= 1.0 - input.persistence);
-    }
+    // Sums of the terms that are calibrated and of those that are not, and the
+    // number of the former, for drivers as terms read them and as drawn.
+    let sum_terms = |z: &[f64], raw: &[f64]| -> (Vec<f64>, Option<Vec<f64>>, usize) {
+        let mut effect = vec![0.0; t_len];
+        let mut unit_effect: Option<Vec<f64>> = None;
+        let mut calibrated_terms = 0usize;
+        for term in input.terms.iter().filter(|t| !t.is_rule()) {
+            let v = term_values(term, z, raw, t_len);
+            let unit = calibrate
+                && (mode(term.driver) != SCALE_WINDOW
+                    || term.partner.is_some_and(|p| mode(p) != SCALE_WINDOW));
+            let sum = if unit {
+                unit_effect.get_or_insert_with(|| vec![0.0; t_len])
+            } else {
+                calibrated_terms += 1;
+                &mut effect
+            };
+            sum.iter_mut().zip(&v).for_each(|(e, x)| *e += x);
+        }
+        ar_filter_steady(&mut effect, input.persistence);
+        if let Some(u) = unit_effect.as_mut() {
+            ar_filter_steady(u, input.persistence);
+            // Unit gain, so persistence spreads an event without inflating it.
+            u.iter_mut().for_each(|v| *v *= 1.0 - input.persistence);
+        }
+        (effect, unit_effect, calibrated_terms)
+    };
+    let (mut effect, unit_effect, calibrated_terms) = sum_terms(&z, input.drivers);
 
     let (center, effect_std, base_calibration) = if calibrate {
         let center = mean(&effect[..eb]);
@@ -863,8 +920,31 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
         (0.0, 1.0, CAL_FIXED)
     };
 
-    // Returns (target, applied effect, scale, calibration) for one composition.
-    let compose_with = |composition: i32| -> (Vec<f64>, Vec<f64>, f64, i32) {
+    // The same for the drivers as they are seen.
+    let resting = input.seen.iter().any(Option::is_some).then(|| {
+        let (mut z, mut raw) = (z.clone(), input.drivers.to_vec());
+        for (i, seen) in input.seen.iter().enumerate() {
+            let Some(seen) = seen else { continue };
+            let row = i * t_len..(i + 1) * t_len;
+            raw[row.clone()].copy_from_slice(seen);
+            // Neutral for a row that is not standardized
+            let (m, s) = (cal_mean[i], cal_std[i]);
+            z[row]
+                .iter_mut()
+                .zip(*seen)
+                .for_each(|(z, v)| *z = (v - m) / s);
+        }
+        let (mut effect, unit_effect, _) = sum_terms(&z, &raw);
+        effect.iter_mut().for_each(|v| *v -= center);
+        (effect, unit_effect, raw)
+    });
+
+    // Returns (target, applied effect, scale, calibration) for one composition of
+    // the summed terms.
+    let compose_with = |composition: i32,
+                        effect: &[f64],
+                        unit_effect: &Option<Vec<f64>>|
+     -> (Vec<f64>, Vec<f64>, f64, i32) {
         let mut calibration = base_calibration;
         let scale = if !calibrate {
             1.0
@@ -881,7 +961,7 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
             (input.share / (1.0 - input.share)).sqrt() * base_std / effect_std
         };
         let mut applied: Vec<f64> = effect.iter().map(|e| scale * e).collect();
-        if let Some(u) = &unit_effect {
+        if let Some(u) = unit_effect {
             let unit_scale = scale * effect_std;
             applied
                 .iter_mut()
@@ -916,16 +996,34 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
         (y, applied, scale, calibration)
     };
 
+    // The calibration window as it was drawn, and from there on what follows a
+    // history in which the drivers were as they are seen.
+    let compose_all = |composition: i32| {
+        let (mut y, mut applied, scale, calibration) =
+            compose_with(composition, &effect, &unit_effect);
+        let late = resting.as_ref().map(|(effect, unit_effect, _)| {
+            let (late, seen, _, _) = compose_with(composition, effect, unit_effect);
+            applied[b..].copy_from_slice(&seen[b..]);
+            y[b..].copy_from_slice(&late[b..]);
+            late
+        });
+        (y, applied, scale, calibration, late)
+    };
+
     let mut composition = input.composition;
-    let (mut y, mut applied, mut scale, mut calibration) = compose_with(composition);
+    let (mut y, mut applied, mut scale, mut calibration, mut late) = compose_all(composition);
     let mut good =
         ok(&y[b..end]) && (composition != COMP_MULTIPLICATIVE || multiplier_ok(&applied[b..end]));
     if !good && composition == COMP_MULTIPLICATIVE {
         composition = COMP_ADDITIVE;
-        (y, applied, scale, calibration) = compose_with(composition);
+        (y, applied, scale, calibration, late) = compose_all(composition);
         good = ok(&y[b..end]);
     }
-    let rule_reference = apply_rules(input, &mut y, eb, calibrate);
+    let rule_reference = apply_rules(input, input.drivers, &mut y, eb, calibrate, None);
+    if let (Some(late), Some((_, _, raw))) = (late.as_mut(), resting.as_ref()) {
+        apply_rules(input, raw, late, eb, calibrate, Some(&rule_reference));
+        y[b..].copy_from_slice(&late[b..]);
+    }
     good = good && ok(&y[b..end]);
 
     let realized = if composition == COMP_MULTIPLICATIVE {
@@ -1054,6 +1152,8 @@ mod tests {
             share: 0.5,
             log_std: 0.2,
             driver_scale: &[],
+            seen: &[],
+            opening: 0,
             support: REAL,
             seed: 0,
             bounded: usize::MAX,
@@ -1116,6 +1216,122 @@ mod tests {
             true,
         );
         assert!((raw.effect[4] - raw.effect[0] - up).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_late_target_never_sees_its_drivers_move_before_the_opening() {
+        let (t_len, b, opening) = (60, 20, 23);
+        let base: Vec<f64> = (0..t_len).map(|t| 5.0 + (t as f64).sin()).collect();
+        let slow = Term {
+            lag: 7,
+            adstock: Some(0.9),
+            ..term(KIND_LINEAR)
+        };
+        let waits = Term {
+            driver: 1,
+            coef: 0.9,
+            backlog: 1.0,
+            ..term(KIND_CAPACITY)
+        };
+        let terms = [slow, waits];
+        let run = |event: f64, late: bool| {
+            let mut drivers = vec![0.0; t_len];
+            drivers[opening..opening + 2].fill(1.0);
+            let seen = drivers.clone();
+            let seen = [late.then_some(&seen[..]), None];
+            drivers[b - 12..b].fill(event);
+            drivers.extend(vec![1.0; t_len]);
+            let input = ComposeInput {
+                persistence: 0.5,
+                target_ar: 0.5,
+                driver_scale: &[SCALE_UNIT, SCALE_WINDOW],
+                seen: &seen,
+                opening,
+                ..fixed(&base, &drivers, &terms)
+            };
+            compose(&input, b, true)
+        };
+        let (never, before) = (run(0.0, true), run(1.0, true));
+        assert_eq!(never.effect[b..], before.effect[b..]);
+        assert!(before.effect[b..opening + 7].iter().all(|v| *v == 0.0));
+        assert!(before.effect[opening + 7] > 0.0);
+        // The window itself keeps its events, for the statistics
+        assert_ne!(never.effect[..b], before.effect[..b]);
+        // As it was drawn, the event is still felt
+        assert!(run(1.0, false).effect[opening] > 0.0);
+        // A capacity is sized on the window; what waits there does not come along
+        let units = |out: &ComposeOutput| out.rule_reference[1];
+        assert!(before.y[b..].iter().all(|v| *v <= units(&before) + 1e-12));
+    }
+
+    #[test]
+    fn nothing_waits_when_a_late_target_opens() {
+        let (t_len, b, opening) = (40, 10, 20);
+        let base = vec![10.0; t_len];
+        // Too little for the demand until the opening, and plenty from there on
+        let mut drivers = vec![4.0; t_len];
+        drivers[opening..].fill(100.0);
+        let terms = [Term {
+            backlog: 1.0,
+            ..term(KIND_CAPACITY)
+        }];
+        let run = |opening: usize, calibrate: bool| {
+            let input = ComposeInput {
+                opening,
+                ..fixed(&base, &drivers, &terms)
+            };
+            compose(&input, b, calibrate)
+        };
+        assert!(run(0, false).y[opening] > 10.0);
+        let late = run(opening, false);
+        assert_eq!(late.y[..opening], run(0, false).y[..opening]);
+        assert!(late.y[opening..].iter().all(|v| *v == 10.0));
+        // The size of the capacity still comes from the calibration window
+        let (late, always) = (run(opening, true), run(0, true));
+        assert_eq!(late.rule_reference, always.rule_reference);
+    }
+
+    #[test]
+    fn a_follower_sees_its_cause_on_the_scale_of_its_whole_path() {
+        let parent: Vec<f64> = (0..80).map(|i| (f64::from(i) * 0.7).sin()).collect();
+        let own: Vec<f64> = (0..80).map(|i| (f64::from(i) * 1.3).cos()).collect();
+        let edge = Term {
+            lag: 2,
+            adstock: Some(0.8),
+            ..term(KIND_LINEAR)
+        };
+        let mut rested = parent.clone();
+        rested[..40].fill(0.0);
+        let run = |parent: &[f64], seen: Option<&[f64]>| {
+            let link = Link {
+                causes: vec![Cause {
+                    parent,
+                    seen,
+                    edge: Some(edge),
+                    lag: 0,
+                    weight: 1.0,
+                    event_share: 0.2,
+                }],
+                known: 60,
+            };
+            let mut active = vec![0.0; own.len()];
+            linked_events(&link.causes, &mut active, link.known);
+            (follow(&own, &link, 0.5, &REAL), active)
+        };
+        let plain = run(&parent, None);
+        assert_eq!(run(&parent, Some(&parent)), plain);
+        let late = run(&parent, Some(&rested));
+        // At rest the own path is all there is
+        let steps = 1..40;
+        let gain = 0.5_f64.sqrt();
+        for t in steps {
+            let moved = (late.0[t] - late.0[0]) - gain * (own[t] - own[0]);
+            assert!(moved.abs() < 1e-12);
+        }
+        assert!(late.1[..40].iter().all(|a| *a == 0.0));
+        // The effect of what came before the rest ends wears off
+        assert!((late.0[42] - plain.0[42]).abs() > 1e-3);
+        assert!((late.0[79] - plain.0[79]).abs() < 1e-3);
     }
 
     #[test]
@@ -1453,6 +1669,7 @@ mod tests {
     fn cause(parent: &[f64], edge: Option<Term>, event_share: f64) -> Cause<'_> {
         Cause {
             parent,
+            seen: None,
             edge,
             lag: 1,
             weight: 1.0,
@@ -1476,7 +1693,8 @@ mod tests {
         assert!((mean(&all) - mean(&own)).abs() < 1e-12);
         assert!((std(&all) - std(&own)).abs() < 1e-12);
         let mut z = parent.clone();
-        standardize(&mut z, 400);
+        let by = scale_of(&z, 400);
+        rescale(&mut z, by);
         let expected = |t: usize| mean(&own) + std(&own) * z[t];
         assert!((0..400).all(|t| (all[t] - expected(t)).abs() < 1e-12));
         // A constant cause has nothing to follow
@@ -1594,6 +1812,8 @@ mod tests {
                     share: 0.6,
                     log_std: 0.2,
                     driver_scale: &[],
+                    seen: &[],
+                    opening: 0,
                     support: REAL,
                     seed: 0,
                     bounded: usize::MAX,
@@ -1646,6 +1866,8 @@ mod tests {
                     share: 0.6,
                     log_std: 0.2,
                     driver_scale: &[],
+                    seen: &[],
+                    opening: 0,
                     support: REAL,
                     seed: 0,
                     bounded: usize::MAX,

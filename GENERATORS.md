@@ -1100,6 +1100,13 @@ them. Any covariate that causes another series the target responds to is
 `indirect`. Of those without any effect, a `proxy` shares a hidden cause with the
 target, and a `consequence` is caused by it.
 
+With `RegressionSpec(late_start=LateStart(p=0.1))` some targets open shortly
+before the forecast origin, as a new store does. Until then the target is zero or
+missing, and so are the covariates with `starts_with_target`: promotions start
+with the store, the weather does not. Their effect is as strong as ever, but the
+history shows little of it, and the plans after the origin can lie far outside
+it. This needs a `horizon`.
+
 `event_driver_pool()` holds events, setpoints, prices and schedules,
 and `linked_driver_pool()` covariates that move together. `GroupPrior(horizon=)`
 draws a forecast origin per group; errors of forecasts grow after it.
@@ -1117,7 +1124,7 @@ arguments replace its fields, as in `retail_prior(horizon=(14, 14))`.
 
 | Preset | Groups |
 |--------|--------|
-| `retail_prior(period=7)` | Daily sales, mostly counts, that respond to prices, promotions, recurring events and closures |
+| `retail_prior(period=7)` | Daily sales, mostly counts, that respond to prices, promotions, the number of items on promotion, recurring events and closures. `late_start=LateStart()` adds stores that open late |
 | `energy_prior(freq="h", targets=...)` | Electricity load, solar power, wind power or prices that follow from the simulated weather of one site. The covariates, and their forecasts, agree with each other. The mechanism is `SimulationSpec(simulator=EnergySimulator())`, because adding effects to a base series cannot give nights without sun, power curves or price spikes |
 
 Sampling is batched for pretraining throughput: one `sample()` call plans its

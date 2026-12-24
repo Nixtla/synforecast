@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple
 
@@ -45,11 +45,16 @@ class _LinkPlan(NamedTuple):
     share: float
     causes: tuple[_CausePlan, ...]
 
-    def native(self, series: Sequence[Any]) -> list[tuple]:
-        """The causes as the native kernels take them, given all ``series``."""
+    def native(
+        self, series: Sequence[Any], seen: Mapping[int, Any] | None = None
+    ) -> list[tuple]:
+        """The causes as the native kernels take them, given all ``series`` and,
+        by request, what is ``seen`` instead of them."""
+        seen = seen or {}
         return [
             (
                 series[c.parent],
+                seen.get(c.parent),
                 None if c.kind is None else _KIND_CODES[c.kind],
                 c.lag,
                 c.param,

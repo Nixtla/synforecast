@@ -210,6 +210,55 @@ class Link(_EdgePrior):
         return self
 
 
+class LateStart(_Spec):
+    """Targets that start shortly before the forecast origin: a new store, or a
+    new product.
+
+    Their history shows little of how they respond to covariates, and what is
+    planned after the origin can lie far outside it. The strength of the effects
+    is that of any other target: it is set on the calibration window, which
+    comes before the opening and is never shown. Nothing that happens there
+    has an effect after the opening.
+
+    A non-negative target is zero before its opening, or missing. Any other
+    target is missing there: only its records start late. The demand itself
+    runs on unseen before the opening, but none of it waits for a
+    :class:`Capacity`. Covariates with ``starts_with_target`` are empty until then
+    too, and that is what the target and the covariates that follow them respond
+    to, so no earlier promotion has an effect after the opening. The other
+    covariates keep their history.
+
+    A group in which nothing is sold between the opening and the origin is
+    redrawn, so slightly fewer than ``p`` of the groups start late if demand is
+    sparse. Needs a prior with a ``horizon``.
+
+    Args:
+        p (float): Probability that a target starts late (default: 0.1).
+        min_steps (int): Fewest steps between the opening and the origin
+            (default: 1).
+        max_share (float): Most of them, as a share of the history. The number
+            is log-uniform in between; a history too short for ``min_steps``
+            does not start late (default: 0.5).
+        ramp (tuple[int, int]): Inclusive range of the number of steps before a
+            non-negative target is at its full level, which it approaches in
+            equal parts (default: (0, 8)).
+        p_missing (float): Probability that a non-negative target is missing
+            before the opening, instead of zero (default: 0.3).
+    """
+
+    p: float = Field(default=0.1, ge=0.0, le=1.0)
+    min_steps: int = Field(default=1, ge=1)
+    max_share: float = Field(default=0.5, gt=0.0, lt=1.0)
+    ramp: tuple[int, int] = (0, 8)
+    p_missing: float = Field(default=0.3, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _check(self) -> LateStart:
+        if not 0 <= self.ramp[0] <= self.ramp[1]:
+            raise ValueError("ramp must satisfy 0 <= low <= high")
+        return self
+
+
 class _Driver(_Spec):
     """A series the target can respond to."""
 
@@ -248,10 +297,31 @@ class _Covariate(_Driver):
     _optional: ClassVar[frozenset[str]] = _Driver._optional | {
         "p_known_future",
         "forecast",
+        "starts_with_target",
     }
 
     p_known_future: float | None = Field(default=None, ge=0.0, le=1.0)
     forecast: ForecastSpec | None = None
+    starts_with_target: bool = False
+
+    @property
+    def before_opening(self) -> float:
+        """What the covariate holds before a target starts that it starts with:
+        nothing is on promotion, but there is no price yet."""
+        series = self.series
+        rests = series.is_events or series.support.low == 0
+        return 0.0 if rests and series.generator.nature != "price" else np.nan
+
+    @property
+    def neutral(self) -> float | None:
+        """The value the target responds to as if the covariate were not there;
+        None for its mean on the calibration window."""
+        at_rest = self.scale == "unit" or (
+            self.scale == "window"
+            and self.before_opening == 0
+            and not isinstance(self.response, Capacity)
+        )
+        return 0.0 if at_rest else None
 
 
 class DriverSpec(_Covariate):
@@ -287,6 +357,11 @@ class DriverSpec(_Covariate):
             known in the future. None takes the mechanism's, unless the series
             is set in advance (see :class:`ForecastSpec`) or the covariate is a
             closure or capacity (default: None).
+        starts_with_target (bool): Whether the covariate starts with a target
+            that starts late (:class:`LateStart`), as the promotions of a store
+            do, or has a full history, as the weather does. Until then events
+            and series with a lower bound of zero are zero, and prices and other
+            series are missing (default: False).
         weight (float): Chance of being drawn relative to the other entries of
             the pool (default: 1).
 
@@ -337,8 +412,8 @@ class FollowerSpec(_Covariate):
     Args:
         series (GeneratorSpec): Dynamics of its own. Events need an
             :class:`~synforecast.generators.EventGenerator`.
-        response, scale, sign, p_known_future, forecast: As in
-            :class:`DriverSpec`.
+        response, scale, sign, p_known_future, forecast, starts_with_target:
+            As in :class:`DriverSpec`.
         link (Link | None): How the covariate follows its cause; None takes the
             ``link`` of its :class:`LinkedDrivers` (default: None).
     """

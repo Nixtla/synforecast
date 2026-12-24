@@ -52,7 +52,7 @@ class ComposedPlan(Plan):
         """The target's base, given the drawn ``series``."""
         raise NotImplementedError
 
-    def driver_rows(self, series: list[np.ndarray]) -> list[np.ndarray]:
+    def driver_rows(self, series: list[Any]) -> list[Any]:
         """The rows that the terms refer to."""
         raise NotImplementedError
 
@@ -109,20 +109,23 @@ class Composed:
 
 def compose(
     plans: Sequence[ComposedPlan],
-    series: list[list[Any]],
+    series: Sequence[list[Any]],
+    seen: Sequence[dict[int, np.ndarray]] | None = None,
     *,
     burn_in: int,
     tail: int,
     calibrate: bool,
     workers: int,
 ) -> list[Composed]:
-    """Compose every regression target in one native call."""
+    """Compose every regression target in one native call. ``seen`` holds, by
+    request, what a target that starts late sees instead of its ``series``."""
     if not plans:
         return []
     base, drivers, n_drivers, term_counts = [], [], [], []
     cols: dict[str, list] = defaultdict(list)
     per_group: dict[str, list] = defaultdict(list)
-    for plan, ser in zip(plans, series, strict=True):
+    seen = [{}] * len(plans) if seen is None else seen
+    for plan, ser, late in zip(plans, series, seen, strict=True):
         base.append(plan.base_row(ser))
         rows = plan.driver_rows(ser)
         drivers += rows
@@ -146,6 +149,10 @@ def compose(
             cols["event_seed"].append(varies["seed"])
             cols["backlog"].append(t.backlog)
         cols["scale"].extend(plan.scales or [0] * len(rows))
+        changed = [late.get(request) for request in range(len(ser))]
+        cols["seen"].extend(plan.driver_rows(changed) if late else [None] * len(rows))
+        start = 0 if plan.opening is None else burn_in + plan.opening
+        per_group["opening"].append(start)
         for key in ("persistence", "target_ar", "share", "log_std", "composition"):
             per_group[key].append(getattr(plan, key))
         per_group["support"].append(plan.support.native)
@@ -175,6 +182,8 @@ def compose(
         np.asarray(cols["event_seed"], dtype=np.uint64),
         np.asarray(cols["backlog"], dtype=np.float64),
         np.asarray(cols["scale"], dtype=np.uint8),
+        cols["seen"],
+        np.asarray(per_group["opening"], dtype=np.int64),
         np.asarray(per_group["persistence"], dtype=np.float64),
         np.asarray(per_group["target_ar"], dtype=np.float64),
         np.asarray(per_group["composition"], dtype=np.int32),

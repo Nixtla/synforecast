@@ -43,6 +43,13 @@ class Plan:
     issued: dict[int, dict[str, Any]] = field(default_factory=dict)
     # Steps from the start in which the support holds; None for all
     bounded: int | None = None
+    # The first step of a target that starts late, and what the latent rows that
+    # start with it hold until then
+    opening: int | None = None
+    before: dict[int, float] = field(default_factory=dict)
+    # The value at which requests rest until then, for whatever responds to them;
+    # None for their mean on the calibration window
+    rests: dict[int, float | None] = field(default_factory=dict)
     # Record of shared events that were added to the latent series
     shared_overlay: dict[str, Any] | None = None
 
@@ -55,6 +62,13 @@ class Plan:
     def of_target(self) -> set[int]:
         """The latent rows whose support is that of the target."""
         return {0}
+
+    def blank(self, channels: np.ndarray) -> None:
+        """Empty the emitted ``channels`` that start late before the opening, in
+        place."""
+        for row, i in zip(channels, self.order, strict=True):
+            if i in self.before:
+                row[: self.opening] = self.before[i]
 
     def depths(self) -> dict[int, int]:
         """Links between a request and the source it follows, at most."""

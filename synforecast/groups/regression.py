@@ -29,6 +29,7 @@ from synforecast.groups.drivers import (
     Capacity,
     Closure,
     DriverSpec,
+    LateStart,
     LinkedDrivers,
     Response,
     _Covariate,
@@ -77,6 +78,7 @@ _MAX_COUNT = 1e7
 _MIN_COUNT_SHARE = 0.1
 _COUNT_SHAPE = (1.0, 50.0)
 _EVENT_STREAM = 0x6576
+_LATE_STREAM = 0x6C73
 
 
 @dataclass(kw_only=True)
@@ -96,6 +98,12 @@ class _RegressionPlan(ComposedPlan):
     target_spec: GeneratorSpec | None
     # Of the target and every covariate
     seeds: list[int]
+    # Steps before a target that starts late is at its level, and the seed of
+    # its rounding on them
+    ramp: int = 0
+    ramp_seed: int = 0
+    # Where a given target is observed
+    observed: np.ndarray | None = None
 
     @property
     def of_target(self) -> set[int]:
@@ -163,7 +171,7 @@ class _RegressionPlan(ComposedPlan):
     def base_row(self, series: list[np.ndarray]) -> np.ndarray:
         return series[0]
 
-    def driver_rows(self, series: list[np.ndarray]) -> list[np.ndarray]:
+    def driver_rows(self, series: list[Any]) -> list[Any]:
         return series[1:]
 
 
@@ -247,10 +255,14 @@ class RegressionSpec(MechanismSpec):
         count_mean (tuple[float, float]): Range of the mean count on the
             calibration window, log-uniform (default: (0.5, 50)). A group
             whose effect leaves almost no demand there is redrawn.
+        late_start (LateStart | None): Targets that start shortly before the
+            forecast origin, with the covariates that have
+            ``starts_with_target``. Needs a prior with a ``horizon``
+            (default: None).
     """
 
     _optional: ClassVar[frozenset[str]] = frozenset(
-        {"forecast", "target_forecast", "p_count", "count_mean"}
+        {"forecast", "target_forecast", "p_count", "count_mean", "late_start"}
     )
 
     _composes: ClassVar[bool] = True
@@ -280,6 +292,7 @@ class RegressionSpec(MechanismSpec):
     log_effect_std: tuple[float, float] = (0.05, 0.7)
     p_count: float = Field(default=0.0, ge=0.0, le=1.0)
     count_mean: tuple[float, float] = (0.5, 50.0)
+    late_start: LateStart | None = None
 
     @field_validator("driver_pool", mode="before")
     @classmethod
@@ -310,6 +323,10 @@ class RegressionSpec(MechanismSpec):
             if not 0 < lo <= hi:
                 raise ValueError(f"{name} must satisfy 0 < low <= high")
         return self
+
+    def _check_prior(self, prior: GroupPrior) -> None:
+        if self.late_start is not None and prior.horizon is None:
+            raise ValueError("late_start needs a prior with a horizon")
 
     def response_of(self, driver: _Driver) -> Response | Closure | Capacity:
         """The response to ``driver``: its own, or the mechanism's."""
@@ -398,6 +415,10 @@ class RegressionSpec(MechanismSpec):
     ) -> _RegressionPlan:
         rng = _Stream(*key)
         frame = prior._frame(key, rng, None if given is None else given.values.shape[0])
+        late = None
+        if self.late_start is not None:
+            late_rng = _Stream(*key, _LATE_STREAM)
+            late = _draw_late_start(self.late_start, frame["origin"], late_rng)
         n_cov = rng.integers(self.n_covariates[0], self.n_covariates[1] + 1)
         is_null = rng.random() < self.p_null
         n_inf = rng.integers(self.n_informative[0], self.n_informative[1] + 1)
@@ -517,8 +538,30 @@ class RegressionSpec(MechanismSpec):
             tail = (0, prior._tail)
             values = given.known_before(frame["origin"])
             path = np.concatenate([window, np.pad(values, tail, mode="edge")])
+        opening: dict[str, Any] = {}
+        if late is not None:
+            of_target = np.nan if late["missing"] or support.low != 0 else 0.0
+            opening = {
+                "opening": late["opening"],
+                "ramp": late["ramp"] if support.low == 0 else 0,
+                "ramp_seed": late["seed"],
+                "before": {
+                    0: of_target,
+                    **{
+                        1 + j: of_target if j == target_forecast else d.before_opening
+                        for j, d in enumerate(drivers)
+                        if j == target_forecast or d.starts_with_target
+                    },
+                },
+                "rests": {
+                    1 + j: d.neutral
+                    for j, d in enumerate([*drivers, *(h.driver for h in hidden)])
+                    if isinstance(d, _Covariate) and d.starts_with_target
+                },
+            }
         return _RegressionPlan(
             **frame,
+            **opening,
             requests=requests,
             request_channels=range(1 + n_cov),
             order=order,
@@ -550,6 +593,7 @@ class RegressionSpec(MechanismSpec):
             exposed=exposed,
             target_spec=target_spec if given is None else None,
             seeds=seeds,
+            observed=None if given is None else given.observed,
         )
 
     def _observe(
@@ -559,12 +603,14 @@ class RegressionSpec(MechanismSpec):
         and the composed one."""
         # Leads bring emitted driver values into the last burn-in steps of the target
         comp.window = prior.burn_in - max((t.lead for t in plan.terms), default=0)
+        if plan.ramp:
+            _ramp_up(prior, plan, comp)
         if plan.count is not None:
             counted = _counts(comp.y, comp.window, plan.count, comp.base)
             if counted is None:
                 return "effect leaves no demand to count on the calibration window"
             comp.target, comp.factor = counted
-        return None
+        return None if plan.opening is None else _open_late(prior, plan, comp)
 
     def _finish(
         self,
@@ -672,6 +718,20 @@ class RegressionSpec(MechanismSpec):
                 recipe["hidden"].append(record)
         if any(plan.scales):
             recipe["unit_effect_scale"] = comp.unit_scale
+        if plan.opening is not None:
+            assert plan.origin is not None
+            recipe["late_start"] = {
+                "opening": plan.opening,
+                "observed": plan.origin - plan.opening,
+                "ramp": plan.ramp,
+                "channels": [
+                    {
+                        "channel": position[row],
+                        "before": "zero" if value == 0 else "missing",
+                    }
+                    for row, value in plan.before.items()
+                ],
+            }
         if factor is not None:
             recipe["count"] = {**plan.count, "factor": factor}
             _rescale_truth(recipe, factor, not multiplicative)
@@ -716,6 +776,55 @@ def _draw_event_effect(
         return None
     rng = _Stream(*stream, _EVENT_STREAM)
     return {"std": rng.uniform(*response.event_effect_std), "seed": rng.seed()}
+
+
+def _draw_late_start(
+    spec: LateStart, origin: int, rng: _Stream
+) -> dict[str, Any] | None:
+    """The opening of a target that starts late, with probability ``spec.p``."""
+    most = int(spec.max_share * origin)
+    if rng.random() >= spec.p or most < spec.min_steps:
+        return None
+    steps = min(most, int(_log_uniform(rng, (spec.min_steps, most + 1))))
+    return {
+        "opening": origin - steps,
+        "ramp": rng.integers(spec.ramp[0], spec.ramp[1] + 1),
+        "missing": rng.random() < spec.p_missing,
+        "seed": rng.seed(),
+    }
+
+
+def _ramp_up(prior: GroupPrior, plan: _RegressionPlan, comp: Composed) -> None:
+    """Let a non-negative target approach its level after the opening."""
+    assert plan.opening is not None
+    start = prior.burn_in + plan.opening
+    level = np.arange(1, plan.ramp + 1) / (plan.ramp + 1)
+    steps = slice(start, min(start + plan.ramp, comp.y.shape[0]))
+    comp.y, comp.target = comp.y.copy(), comp.target.copy()
+    comp.y[steps] *= level[: steps.stop - start]
+    comp.target[steps] = comp.y[steps]
+    # A given target has no grid once it has left the support of its history
+    on_grid = slice(start, max(start, min(steps.stop, plan.bounded_steps)))
+    rng = np.random.default_rng(plan.ramp_seed)
+    comp.target[on_grid] = plan.support.round_randomly(comp.y[on_grid], rng)
+
+
+def _open_late(prior: GroupPrior, plan: _RegressionPlan, comp: Composed) -> str | None:
+    """Empty a non-negative target before its opening, or say that nothing is
+    left of the history."""
+    assert plan.opening is not None and plan.origin is not None
+    b = prior.burn_in
+    sells = plan.support.low == 0
+    if sells:
+        comp.y, comp.target = comp.y.copy(), comp.target.copy()
+        comp.y[b : b + plan.opening] = comp.target[b : b + plan.opening] = 0.0
+    history = slice(plan.opening, plan.origin)
+    seen = comp.target[b : b + plan.length][history]
+    if plan.observed is not None:
+        seen = seen[plan.observed[history]]
+    if not (seen.any() if sells else seen.size):
+        return "nothing observed between the opening and the forecast origin"
+    return None
 
 
 def _draw_count(spec: RegressionSpec, rng: _Stream) -> dict[str, Any] | None:

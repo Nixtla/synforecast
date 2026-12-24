@@ -76,8 +76,9 @@
 - **Interventions** — the same group with one covariate changed, to test whether
   a model learned an effect or a correlation.
 - **Smaller gaps** — covariates that respond to the target and also change it,
-  such as a price that follows demand; covariates whose history starts late; and
-  several forecasts of the same covariate.
+  such as a price that follows demand; covariates whose history starts late while
+  that of the target does not (`LateStart` starts them together); and several
+  forecasts of the same covariate.
 
 ## Evaluation
 
