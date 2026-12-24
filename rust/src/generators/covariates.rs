@@ -269,6 +269,23 @@ pub struct PriceRanges {
 /// `shared` events, those are the promotions, and the share and duration of
 /// the ranges are not used.
 pub fn price(out: &mut [f64], ranges: &PriceRanges, shared: Option<SharedEvents>, seed: u64) {
+    draw_price(out, None, ranges, shared, seed);
+}
+
+/// 1 during the promotions of the [`price`] with the same arguments, else 0. The
+/// listed price does not tell them apart from changes of the regular one.
+pub fn promotions(out: &mut [f64], ranges: &PriceRanges, shared: Option<SharedEvents>, seed: u64) {
+    out.fill(0.0);
+    draw_price(&mut vec![0.0; out.len()], Some(out), ranges, shared, seed);
+}
+
+fn draw_price(
+    out: &mut [f64],
+    mut promoted: Option<&mut [f64]>,
+    ranges: &PriceRanges,
+    shared: Option<SharedEvents>,
+    seed: u64,
+) {
     let mut rng = SfRng::new(seed);
     let n = out.len();
     let level = log_uniform(&mut rng, ranges.price.0, ranges.price.1);
@@ -286,6 +303,9 @@ pub fn price(out: &mut [f64], ranges: &PriceRanges, shared: Option<SharedEvents>
         let cut = uniform(rng, ranges.discount.0, ranges.discount.1);
         if joins {
             out[start..stop].iter_mut().for_each(|v| *v *= 1.0 - cut);
+            if let Some(promoted) = promoted.as_deref_mut() {
+                promoted[start..stop].fill(1.0);
+            }
         }
     };
     match shared {
@@ -497,6 +517,42 @@ mod tests {
         price(&mut out, &ranges, None, 11);
         assert!(out.iter().all(|v| *v == 10.0 || *v == 7.5));
         assert!(out.contains(&7.5) && out.contains(&10.0));
+    }
+
+    #[test]
+    fn promotions_are_the_discounted_steps_of_a_price() {
+        let n = 5000;
+        let active: Vec<f64> = (0..n).map(|t| f64::from(u8::from(t % 50 < 5))).collect();
+        let shared = SharedEvents {
+            active: &active,
+            share: 0.5,
+        };
+        for shared in [None, Some(shared)] {
+            // A cut of nothing leaves the same regular price
+            let run = |cut: f64, share: f64| {
+                let ranges = PriceRanges {
+                    price: (1.0, 100.0),
+                    change_rate: (0.02, 0.02),
+                    change_std: 0.3,
+                    promo_share: (share, share),
+                    promo_duration: (4.0, 8.0),
+                    discount: (cut, cut),
+                    decimals: -1,
+                };
+                let (mut listed, mut promoted) = (vec![0.0; n], vec![2.0; n]);
+                price(&mut listed, &ranges, shared, 9);
+                promotions(&mut promoted, &ranges, shared, 9);
+                (listed, promoted)
+            };
+            let ((listed, promoted), (regular, _)) = (run(0.25, 0.1), run(0.0, 0.1));
+            assert!(promoted.contains(&1.0) && promoted.contains(&0.0));
+            for t in 0..n {
+                assert!((listed[t] / regular[t] - (1.0 - 0.25 * promoted[t])).abs() < 1e-12);
+            }
+            if shared.is_none() {
+                assert!(run(0.25, 0.0).1.iter().all(|v| *v == 0.0));
+            }
+        }
     }
 
     #[test]

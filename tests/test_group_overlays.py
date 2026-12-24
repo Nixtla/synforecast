@@ -25,6 +25,7 @@ from synforecast import (
     VARXTruth,
 )
 from synforecast.generators import SARIMAGenerator
+from synforecast.groups import RECIPE_VERSION
 from synforecast.overlays import (
     Changepoints,
     Halt,
@@ -33,7 +34,7 @@ from synforecast.overlays import (
     native_plan,
     plan_dict,
 )
-from tests._group_reference import digest, reference_priors, same
+from tests import _group_reference as reference
 
 FIXTURES = Path(__file__).parent / "fixtures"
 WHITE = GeneratorSpec(
@@ -91,10 +92,34 @@ def _same(a, b):
     sys.platform != "linux" or platform.machine() != "x86_64",
     reason="the fixture summarizes draws made on linux x86_64",
 )
-def test_no_overlays_draws_as_the_fixture():
-    reference = json.loads((FIXTURES / "group_draws.json").read_text())
-    for name, prior in reference_priors().items():
-        assert same(digest(prior), reference[name]), name
+def test_draws_are_those_of_the_recipe_version():
+    fixture = json.loads(reference.FIXTURE.read_text())
+    assert fixture["recipe_version"] == RECIPE_VERSION, "regenerate the fixture"
+    drawn, pinned = reference.digests(), fixture["digests"]
+    assert drawn.keys() == pinned.keys()
+    changed = [name for name in pinned if not reference.same(drawn[name], pinned[name])]
+    assert not changed, "other draws need another RECIPE_VERSION"
+
+
+def test_the_fixture_only_changes_with_the_recipe_version(monkeypatch, tmp_path):
+    path = tmp_path / "draws.json"
+    draws = {"a": {"stats": [1.0]}, "b": {"stats": [2.0]}}
+    monkeypatch.setattr(reference, "digests", lambda: draws)
+    reference.write(path)
+    # New entries, and draws that differ by rounding, are the same version
+    draws = {"a": {"stats": [1.0 + 1e-13]}, "b": {"stats": [2.0]}, "c": {"stats": [3]}}
+    reference.write(path)
+    draws = {**draws, "b": {"stats": [2.1]}}
+    with pytest.raises(ValueError, match=r"\['b'\].*bump RECIPE_VERSION"):
+        reference.write(path)
+    assert json.loads(path.read_text())["digests"]["b"] == {"stats": [2.0]}
+    reference.write(path, unreleased=True)
+    assert json.loads(path.read_text())["digests"] == draws
+    draws = {**draws, "b": {"stats": [2.2]}}
+    monkeypatch.setattr(reference, "RECIPE_VERSION", RECIPE_VERSION + 1)
+    reference.write(path)
+    written = json.loads(path.read_text())
+    assert written == {"recipe_version": RECIPE_VERSION + 1, "digests": draws}
 
 
 def test_no_overlays_keeps_the_fingerprint_and_recipes():

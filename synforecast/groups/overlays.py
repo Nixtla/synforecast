@@ -229,7 +229,9 @@ def overlay_latent(
     selected = [i for i, k in enumerate(kinds) if _receives(k, spec.shared_channels)]
     out, record = _apply_shared(prior, series, selected, shared, plan.length)
     record["items_are"] = "latent requests"
-    if not all(_ok(out[i]) for i in selected):
+    if not all(
+        _ok(out[i], plan.limit if i in plan.given else MAX_ABS) for i in selected
+    ):
         return "overlaid latent series not finite or too large"
     for i in selected:
         # A given base replaces the draw its request describes
@@ -291,11 +293,7 @@ def overlay_emitted(
             }
         )
     out = np.stack(rows)
-    finite = np.isfinite(out)
-    if (
-        np.isinf(out).any()
-        or not finite.any(axis=1).all()
-        or np.abs(out[finite]).max(initial=0.0) >= MAX_ABS
-    ):
+    # Missing values are fine, but not a channel without any other
+    if np.isnan(out).all(axis=1).any() or (np.abs(out) >= plan.limits).any():
         return "overlaid channels not finite or too large"
     return out, record

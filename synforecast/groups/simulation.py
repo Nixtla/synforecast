@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 import numpy as np
 import pandas as pd
@@ -30,7 +30,7 @@ from synforecast.groups.mechanism import (
     _reject_latent_overlays,
 )
 from synforecast.groups.sampling import Draft
-from synforecast.support import Support
+from synforecast.support import REAL, Support
 
 if TYPE_CHECKING:
     from synforecast.groups.prior import GroupPrior
@@ -52,15 +52,20 @@ def _step_hours(freq: str) -> float | None:
 
 @dataclass(frozen=True)
 class Clock:
-    """Local time of a system at every step of a path."""
+    """Local time of a system at every step of a path.
+
+    Attributes:
+        step_hours (float): Hours between two steps.
+        hour (np.ndarray): Hour of the day, in [0, 24).
+        day (np.ndarray): Whole days since the first step.
+        weekday (np.ndarray): Day of the week; Monday is 0.
+        day_of_year (np.ndarray): In [0, 365).
+    """
 
     step_hours: float
-    # Hour of the day, and days since the first step
     hour: np.ndarray
     day: np.ndarray
-    # Monday is 0
     weekday: np.ndarray
-    # In [0, 365)
     day_of_year: np.ndarray
 
     @classmethod
@@ -92,25 +97,39 @@ class Clock:
 
 @dataclass(frozen=True)
 class System:
-    """One simulated system. Subclasses are frozen dataclasses: ``states`` names
-    the fields with its latent paths, which the errors of a forecast enter, and
-    every variable derived from them is a property."""
+    """One simulated system: its latent paths, and the variables that follow from
+    them. Subclasses are frozen dataclasses with a field per latent path and a
+    property for every variable derived from them.
+
+    Attributes:
+        states (ClassVar[tuple[str, ...]]): Names of the fields with the latent
+            paths. The errors of a forecast enter these, and the derived
+            variables follow. Needed for forecasts.
+        record (dict): The parameters that define the system, for the recipe.
+    """
 
     states: ClassVar[tuple[str, ...]] = ()
-    # The parameters that define the system
     record: dict[str, Any]
 
 
 class SystemResponse:
-    """How a target follows from a :class:`System`."""
+    """How a target follows from a :class:`System`. Subclasses implement
+    :meth:`__call__`.
 
-    # The parameters that define it
+    Attributes:
+        record (dict): The parameters that define the response, for the recipe.
+            Required.
+        support (Support): The values of the target. Required.
+        informative (frozenset[str]): The variables that enter the target, among
+            them the first covariate of the target. Required.
+        relative (bool): Whether the target is a share of some level. Then it gets
+            a random unit, and noise relative to its level instead of its
+            variation (default: True).
+    """
+
     record: dict[str, Any]
-    # The variables that enter it
-    informative: frozenset[str] = frozenset()
     support: Support
-    # Whether it is a share of some level: then the target gets a random unit,
-    # and noise relative to its level instead of its variation
+    informative: frozenset[str] = frozenset()
     relative: bool = True
 
     def __call__(self, system: Any) -> np.ndarray:
@@ -126,22 +145,66 @@ class Simulator(_Spec):
     """What a domain supplies to :class:`SimulationSpec`: its variables, a random
     system, and the response of a target to it.
 
-    A subclass is all that another domain needs. It gives its field ``kind`` a
-    default of its own, which names it in the JSON of a prior and in recipes, and
-    implements :meth:`draw_system`, which returns a :class:`System`, and
-    :meth:`draw_response`, which returns a :class:`SystemResponse`. Change the
-    ``kind`` when the draws of a simulator change: recipes of the earlier one
-    replay with any simulator of the same ``kind`` and settings.
+    A subclass is all that another domain needs. It implements
+    :meth:`draw_system`, which returns a :class:`System`, and
+    :meth:`draw_response`, which returns a :class:`SystemResponse`, and defines
+    the attributes below. Change the ``kind`` when the draws of a simulator change:
+    recipes of the earlier one replay with any simulator of the same ``kind`` and
+    settings.
+
+    Attributes:
+        kind (str): A field whose default is the simulator's own name, in the JSON
+            of a prior and in recipes. Instances cannot change it. Required.
+        targets (tuple[str, ...]): A field with the kinds of target, equally
+            likely. Required.
+        covariates (ClassVar[dict[str, tuple[str, ...]]]): The covariates of every
+            target; the first is always among them, and enters its response.
+            Required.
+        supports (ClassVar[dict[str, Support]]): The values of every variable in
+            ``covariates`` and ``surroundings``. Required.
+        surroundings (ClassVar[tuple[str, ...]]): The variables an unrelated system
+            can add as distractors (default: none).
+
+    Example:
+        >>> from dataclasses import dataclass
+        >>> from typing import ClassVar
+        >>> import numpy as np
+        >>> from synforecast import GroupPrior, SimulationSpec, Support
+        >>> @dataclass(frozen=True)
+        ... class Tank(System):
+        ...     states: ClassVar[tuple[str, ...]] = ("inflow",)
+        ...     inflow: np.ndarray
+        >>> class Level(SystemResponse):
+        ...     informative = frozenset({"inflow"})
+        ...     support = Support()
+        ...     relative = False
+        ...
+        ...     def __init__(self, gain):
+        ...         self.record = {"gain": gain}
+        ...
+        ...     def __call__(self, system):
+        ...         return self.record["gain"] * system.inflow
+        >>> class TankSimulator(Simulator):
+        ...     kind: str = "example tank"
+        ...     targets: tuple[str, ...] = ("level",)
+        ...     covariates: ClassVar = {"level": ("inflow",)}
+        ...     supports: ClassVar = {"inflow": Support()}
+        ...
+        ...     def draw_system(self, rng, clock):
+        ...         return Tank({}, rng.standard_normal(len(clock.hour)))
+        ...
+        ...     def draw_response(self, target, system, clock, burn_in, rng):
+        ...         return Level(gain=float(rng.uniform(1.0, 3.0)))
+        >>> spec = SimulationSpec(simulator=TankSimulator(), n_distractors=(0, 0))
+        >>> GroupPrior(mechanism=spec).sample(2, seed=0)[0].roles.count("target")
+        1
     """
 
     _kinds: ClassVar[dict[str, type[Simulator]]] = {}
 
     kind: str
-    # The covariates of every target; the first is always among them
     covariates: ClassVar[dict[str, tuple[str, ...]]]
-    # The variables an unrelated system can add as distractors
-    surroundings: ClassVar[tuple[str, ...]]
-    # The values every covariate can take
+    surroundings: ClassVar[tuple[str, ...]] = ()
     supports: ClassVar[dict[str, Support]]
 
     targets: tuple[str, ...]
@@ -152,6 +215,9 @@ class Simulator(_Spec):
         kind = cls.model_fields["kind"].default
         if not isinstance(kind, str):
             return  # an abstract simulator
+        for name in ("covariates", "supports"):
+            if not hasattr(cls, name):
+                raise TypeError(f"{cls.__name__} must define {name}")
         known = Simulator._kinds.get(kind, cls)
         # Running the definition of a class again replaces it
         if (known.__module__, known.__qualname__) != (cls.__module__, cls.__qualname__):
@@ -161,12 +227,26 @@ class Simulator(_Spec):
             )
         Simulator._kinds[kind] = cls
 
-    @field_validator("targets")
-    @classmethod
-    def _check_targets(cls, targets: tuple[str, ...]) -> tuple[str, ...]:
-        if not targets:
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        cls = type(self)
+        kind = cls.model_fields["kind"].default
+        if self.kind != kind:
+            raise ValueError(
+                f"the kind of a {cls.__name__} is {kind!r}, not {self.kind!r}: it "
+                "tells JSON and recipes which simulator to use"
+            )
+        if not self.targets:
             raise ValueError("targets must not be empty")
-        return targets
+        if unknown := [t for t in self.targets if not self.covariates.get(t)]:
+            raise ValueError(
+                f"targets {unknown} have no covariates; {cls.__name__} has them for "
+                f"{sorted(self.covariates)}"
+            )
+        read = {name for t in self.targets for name in self.covariates[t]}
+        if missing := sorted((read | set(self.surroundings)) - set(self.supports)):
+            raise ValueError(f"{cls.__name__} has no supports for {missing}")
+        return self
 
     def step_hours(self, freq: str | int) -> float:
         """Hours between two steps at ``freq``. Raises if the simulator cannot
@@ -180,7 +260,7 @@ class Simulator(_Spec):
         return hours
 
     @abstractmethod
-    def draw_system(self, paths: np.random.Generator, clock: Clock) -> System:
+    def draw_system(self, rng: np.random.Generator, clock: Clock) -> System:
         """A random system at the times of ``clock``."""
 
     @abstractmethod
@@ -190,8 +270,7 @@ class Simulator(_Spec):
         system: Any,
         clock: Clock,
         burn_in: int,
-        rng: _Stream,
-        paths: np.random.Generator,
+        rng: np.random.Generator,
     ) -> SystemResponse:
         """A random response of ``target``, which may be sized on the first
         ``burn_in`` steps of the system."""
@@ -206,22 +285,17 @@ class _SimulationPlan(Plan):
     # The group's forecast system, if it has one
     issue: dict[str, Any] | None
     noise_level: float
-    noise: np.ndarray
+    noise_phi: float
+    # The unit of a target that is a share of some level
     scale: float
     utc_offset: int
     season_shift: int
-    system: System
-    unrelated: System | None
-    response: SystemResponse
-
-    @property
-    def informative(self) -> set[int]:
-        """The covariates that enter the target's response."""
-        return {
-            j
-            for j, (name, unrelated) in enumerate(self.layout)
-            if not unrelated and name in self.response.informative
-        }
+    # Of the generator that draws the systems, the response and the noise
+    seed: int
+    # Known once the group is simulated: the support of the target, and the
+    # covariates that enter its response
+    support: Support = REAL
+    informative: set[int] = field(default_factory=set)
 
 
 class SimulationSpec(MechanismSpec):
@@ -292,6 +366,11 @@ class SimulationSpec(MechanismSpec):
             raise ValueError("n_covariates must satisfy 1 <= low <= high")
         if not 0 <= self.n_distractors[0] <= self.n_distractors[1]:
             raise ValueError("n_distractors must satisfy 0 <= low <= high")
+        if self.n_distractors[1] > 0 and not self.simulator.surroundings:
+            raise ValueError(
+                f"{type(self.simulator).__name__} has no surroundings to draw "
+                "distractors from: set n_distractors=(0, 0)"
+            )
         _check_range("noise", self.noise, 0.0, 1.0)
         _check_range("log10_scale", self.log10_scale, -6.0, 7.0)
         return self
@@ -305,7 +384,6 @@ class SimulationSpec(MechanismSpec):
     ) -> _SimulationPlan:
         rng, simulator = _Stream(*key), self.simulator
         frame = prior._frame(key, rng)
-        b, total = prior.burn_in, frame["total"]
         target = simulator.targets[rng.integers(len(simulator.targets))]
         kinds = simulator.covariates[target]
         lo, hi = self.n_covariates
@@ -319,42 +397,31 @@ class SimulationSpec(MechanismSpec):
         roles = [
             "future" if rng.random() < self.p_known_future else "past" for _ in layout
         ]
-        issue = _draw_forecast(self.forecast, _Stream(rng.seed()))
-        noise_level = rng.uniform(*self.noise)
-        scale = float(10.0 ** rng.uniform(*self.log10_scale))
-        utc_offset, season_shift = rng.integers(-11, 13), rng.integers(365)
-        order = rng.permutation(1 + len(layout))
-
-        # The system and the response draw whole paths
-        paths = np.random.default_rng(rng.seed())
-        start = pd.Timestamp(prior._timestamps(1)[0])
-        clock = Clock.build(
-            start.hour + start.minute / 60.0 + start.second / 3600.0 + utc_offset,
-            start.day_of_week,
-            start.day_of_year + season_shift,
-            simulator.step_hours(prior.freq),
-            -b,
-            total,
-        )
-        system = simulator.draw_system(paths, clock)
-        response = simulator.draw_response(target, system, clock, b, rng, paths)
-        phi = clock.per_step(rng.uniform(0.3, 0.9))
-        noise = noise_level * _unit_ar1(paths.standard_normal(total), phi)
         return _SimulationPlan(
             **frame,
-            order=order,
             target=target,
             layout=layout,
             roles=roles,
-            issue=issue,
-            noise_level=noise_level,
-            noise=noise,
-            scale=scale if response.relative else 1.0,
-            utc_offset=utc_offset,
-            season_shift=season_shift,
-            system=system,
-            unrelated=simulator.draw_system(paths, clock) if far else None,
-            response=response,
+            issue=_draw_forecast(self.forecast, _Stream(rng.seed())),
+            noise_level=rng.uniform(*self.noise),
+            noise_phi=rng.uniform(0.3, 0.9),
+            scale=float(10.0 ** rng.uniform(*self.log10_scale)),
+            utc_offset=rng.integers(-11, 13),
+            season_shift=rng.integers(365),
+            order=rng.permutation(1 + len(layout)),
+            seed=rng.seed(),
+        )
+
+    def _clock(self, prior: GroupPrior, plan: _SimulationPlan) -> Clock:
+        start = pd.Timestamp(prior._timestamps(1)[0])
+        hour = start.hour + start.minute / 60.0 + start.second / 3600.0
+        return Clock.build(
+            hour + plan.utc_offset,
+            start.day_of_week,
+            start.day_of_year + plan.season_shift,
+            self.simulator.step_hours(prior.freq),
+            -prior.burn_in,
+            plan.total,
         )
 
     def _finish(
@@ -362,12 +429,46 @@ class SimulationSpec(MechanismSpec):
     ) -> Finished | str:
         plan = draft.plan
         assert isinstance(plan, _SimulationPlan)
-        b, response = prior.burn_in, plan.response
+        b, simulator = prior.burn_in, self.simulator
+        # Simulated here, one group at a time: a batch of systems takes much memory
+        clock, paths = self._clock(prior, plan), np.random.default_rng(plan.seed)
+        system = simulator.draw_system(paths, clock)
+        response = simulator.draw_response(plan.target, system, clock, b, paths)
+        shocks = paths.standard_normal(plan.total)
+        noise = plan.noise_level * _unit_ar1(shocks, clock.per_step(plan.noise_phi))
+        has_far = any(unrelated for _, unrelated in plan.layout)
+        other = simulator.draw_system(paths, clock) if has_far else None
+        first = plan.layout[0][0]
+        if first not in response.informative:
+            raise TypeError(
+                f"{type(response).__name__}.informative must name {first!r}, the first "
+                f"covariate of {plan.target!r}, which always enters the response"
+            )
+        plan.informative = {
+            j
+            for j, (name, unrelated) in enumerate(plan.layout)
+            if not unrelated and name in response.informative
+        }
+        scale = plan.scale if response.relative else 1.0
+        plan.support = response.support.scaled(scale)
 
-        def issued(truth: System | None, stream: int) -> System | None:
-            """The group's forecast system applied to the states of a system."""
-            if plan.issue is None or truth is None:
+        # Whether a covariate shows the future of the unrelated system, of its own
+        shows = {
+            unrelated
+            for (_, unrelated), role in zip(plan.layout, plan.roles, strict=True)
+            if role == "future"
+        }
+
+        def issued(truth: System | None, unrelated: bool, stream: int) -> Any:
+            """The group's forecast system applied to the states of a system, if
+            a covariate shows it."""
+            if plan.issue is None or truth is None or unrelated not in shows:
                 return truth
+            if not truth.states:
+                raise TypeError(
+                    f"{type(truth).__name__} must name its latent paths in states, "
+                    "which the errors of a forecast enter; or set forecast=None"
+                )
             fields: dict[str, Any] = {}
             for k, name in enumerate(truth.states):
                 x = getattr(truth, name)
@@ -376,33 +477,23 @@ class SimulationSpec(MechanismSpec):
             return replace(truth, **fields)
 
         # By role: what is known in the future is the forecast system
-        n_states = len(plan.system.states)
-        own = {"past": plan.system, "future": issued(plan.system, 0)}
-        far = {"past": plan.unrelated, "future": issued(plan.unrelated, n_states)}
-        signal = response(plan.system)
+        own = {"past": system, "future": issued(system, False, 0)}
+        far = {"past": other, "future": issued(other, True, len(system.states))}
+        signal = response(system)
         if response.relative:
-            y = signal * (1.0 + plan.noise) * plan.scale
+            y = signal * (1.0 + noise) * scale
         else:
-            y = signal + plan.noise * _window_stats(signal, b)[1]
-        values = np.stack(
-            [
-                y,
-                *(
-                    response.read(name, (far if unrelated else own)[role])
-                    for (name, unrelated), role in zip(
-                        plan.layout, plan.roles, strict=True
-                    )
-                ),
-            ]
-        )
-        if not _ok(values[:, b:]):
-            return "simulated channels not finite or too large"
+            y = signal + noise * _window_stats(signal, b)[1]
+        latent = [y]
+        for (name, unrelated), role in zip(plan.layout, plan.roles, strict=True):
+            latent.append(response.read(name, (far if unrelated else own)[role]))
         channels, out_roles, position = prior._emit(
-            values, ["target", *plan.roles], plan.order, plan.length
+            latent, ["target", *plan.roles], plan.order, plan.length
         )
+        if not _ok(channels):
+            return "simulated channels not finite or too large"
         if not recipes:
             return Finished(channels, out_roles, {})
-        informative = plan.informative
         entries: list[dict[str, Any]] = [
             {
                 "channel": position[0],
@@ -421,23 +512,23 @@ class SimulationSpec(MechanismSpec):
                     "role": role,
                     "kind": "covariate",
                     "variable": name,
-                    "informative": j in informative,
+                    "informative": j in plan.informative,
                     "system": "unrelated" if unrelated else "target",
                     "observed_as": "forecast" if forecast else "measurement",
                 }
             )
         process = {
             "simulator": self.simulator.kind,
-            "system": plan.system.record,
+            "system": system.record,
             "response": response.record,
             "noise": plan.noise_level,
-            "scale": plan.scale,
+            "scale": scale,
             "utc_offset": plan.utc_offset,
             "season_shift": plan.season_shift,
             "issued": plan.issue,
         }
-        if plan.unrelated is not None:
-            process["unrelated_system"] = plan.unrelated.record
+        if other is not None:
+            process["unrelated_system"] = other.record
         recipe = {
             "length": plan.length,
             "burn_in": b,
@@ -451,7 +542,7 @@ class SimulationSpec(MechanismSpec):
     def _supports(self, plan: _SimulationPlan) -> list[Support]:
         supports = [self.simulator.supports[name] for name, _ in plan.layout]
         return [
-            plan.response.support.scaled(plan.scale),
+            plan.support,
             *(
                 s.continuous if role == "future" and plan.issue is not None else s
                 for s, role in zip(supports, plan.roles, strict=True)

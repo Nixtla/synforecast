@@ -52,7 +52,6 @@ from synforecast.groups import (
     Simulator,
     System,
     SystemResponse,
-    forecasts,
     regression,
 )
 from synforecast.groups import prior as prior_module
@@ -772,14 +771,101 @@ EDGES = {
 }
 
 
-def _standard(x: np.ndarray) -> np.ndarray:
-    return (x - x.mean()) / x.std()
+def _standard(x: np.ndarray, known: int | None = None) -> np.ndarray:
+    seen = x[:known]
+    return (x - seen.mean()) / seen.std() if np.ptp(seen) > 0 else np.zeros(len(x))
 
 
 def _parent(cause: dict) -> tuple[str, int]:
     """What a cause in a recipe follows."""
     kind = "hidden" if "hidden" in cause else "channel"
     return kind, cause[kind]
+
+
+def _lagged(x: np.ndarray, lag: int) -> np.ndarray:
+    return x[np.maximum(np.arange(len(x)) - lag, 0)]
+
+
+def _cause_signal(parent: np.ndarray, cause: dict, known: int) -> np.ndarray:
+    """What a covariate sees of a cause that is not a series of events."""
+    z = _lagged(_standard(parent, known), cause["lag"])
+    x = cause["sign"] * EDGES[cause["kind"]](z, cause.get("param"))
+    decay = cause.get("adstock")
+    if decay is not None:
+        for t in range(1, len(x)):
+            x[t] = decay * x[t - 1] + (1 - decay) * x[t]
+    return _standard(x, known)
+
+
+def _cause_events(parent: np.ndarray, spec: dict, cause: dict, known: int):
+    """The steps in which a cause has an event."""
+    if "kind" not in cause:
+        # Only right for a price without regular changes
+        is_price = spec["generator"].endswith("PriceGenerator")
+        return _lagged(_discounted(parent) if is_price else parent > 0, cause["lag"])
+    x = _cause_signal(parent, cause, known)
+    seen = np.sort(x[:known])
+    high = x > seen[int((known - 1) * (1 - cause["event_share"]))] + 1e-9
+    # A highest value that lasts longer than the share is all events
+    return high if high[:known].any() else x > seen[-1] - 1e-9
+
+
+def _recomputed(prior, group) -> dict[tuple[str, int], np.ndarray]:
+    """The path of every covariate and hidden series, burn-in included, from the
+    recipe and without the native kernels. Of a covariate that takes part in
+    events, 1 while it does; that needs a ``share`` of 1."""
+    total = prior.burn_in + group.length
+    known = total if group.origin is None else prior.burn_in + group.origin
+    waiting = {("channel", e["channel"]): e for e in _drivers(group)}
+    waiting |= {("hidden", k): h for k, h in enumerate(group.recipe["hidden"])}
+    specs = {key: entry["spec"] for key, entry in waiting.items()}
+    paths, out = {}, {}
+    while waiting:
+        key, entry = next(
+            (key, entry)
+            for key, entry in waiting.items()
+            if all(_parent(c) in paths for c in entry.get("link", {}).get("causes", []))
+        )
+        del waiting[key]
+        spec = _spec_of(prior, entry)
+        own = prior.draw_channel(spec, total, entry["seed"])
+        if "link" not in entry:
+            paths[key] = out[key] = own
+            continue
+        share, causes = entry["link"]["share"], entry["link"]["causes"]
+        assert len({_parent(c) for c in causes}) == len(causes)
+        if spec.generator in (EventGenerator, PriceGenerator):
+            assert share == 1.0
+            on = np.zeros(total, dtype=bool)
+            for c in causes:
+                on |= _cause_events(paths[_parent(c)], specs[_parent(c)], c, known)
+            out[key] = on.astype(float)
+            # The sizes of its events are its own, and checked against ``on``
+            channels, hidden = prior.draw_covariates(group.recipe)
+            paths[key] = (channels if key[0] == "channel" else hidden)[key[1]]
+            continue
+        signal = np.zeros(total)
+        for c in causes:
+            weight = c["weight"] if len(causes) > 1 else 1.0
+            signal += np.sqrt(weight) * _cause_signal(paths[_parent(c)], c, known)
+        signal = _standard(signal, known)
+        if not signal.any():
+            paths[key] = out[key] = own
+            continue
+        in_logs = spec.support.nonnegative and spec.support.high is None
+        x, seen = own, own[:known]
+        if in_logs:
+            seen = np.log(seen[seen > 0])
+            x = np.log(np.where(own > 0, own, 1.0))
+        path = seen.mean() + np.sqrt(1 - share) * (x - seen.mean())
+        path += np.sqrt(share) * seen.std() * signal
+        if in_logs:
+            path = np.where(own > 0, np.exp(path), 0.0)
+        if spec.support.step is not None:
+            path = spec.support.step * np.round(path / spec.support.step)
+            path = np.where(own > 0, np.maximum(path, spec.support.step), path)
+        paths[key] = out[key] = path
+    return out
 
 
 def test_recipes_describe_every_link() -> None:
@@ -789,52 +875,74 @@ def test_recipes_describe_every_link() -> None:
     prior, batch = _follow(
         40, link=link, length=300, n_covariates=5, n_hidden=(0, 1), **fields
     )
-    total = prior.burn_in + 300
     seen, lags, n_causes, n_hidden = set(), set(), set(), set()
     for group in batch:
-        hidden, entries = group.recipe["hidden"], _drivers(group)
-        paths = {("hidden", 0): prior.draw_channel(WHITE, total, hidden[0]["seed"])}
-        waiting = {("channel", e["channel"]): e for e in entries}
-        waiting |= {("hidden", k): h for k, h in enumerate(hidden) if k}
-        while waiting:
-            key, entry = next(
-                (key, entry)
-                for key, entry in waiting.items()
-                if all(_parent(c) in paths for c in entry["link"]["causes"])
-            )
-            del waiting[key]
-            signal = np.zeros(total)
-            for cause in entry["link"]["causes"]:
-                parent = paths[_parent(cause)]
-                lag, decay = cause["lag"], cause.get("adstock")
-                z = _standard(parent)[np.maximum(np.arange(total) - lag, 0)]
-                x = cause["sign"] * EDGES[cause["kind"]](z, cause.get("param"))
-                if decay is not None:
-                    for t in range(1, total):
-                        x[t] = decay * x[t - 1] + (1 - decay) * x[t]
-                signal += np.sqrt(cause.get("weight", 1.0)) * _standard(x)
-                seen.add((cause["kind"], decay is None, cause["sign"]))
-                lags.add(lag)
-            causes, share = entry["link"]["causes"], entry["link"]["share"]
-            assert len({_parent(c) for c in causes}) == len(causes)
+        for entry in [*_drivers(group), *group.recipe["hidden"][1:]]:
+            causes = _causes(entry)
             if len(causes) > 1:
                 assert sum(c["weight"] for c in causes) == pytest.approx(1.0)
+            seen |= {(c["kind"], "adstock" in c, c["sign"]) for c in causes}
+            lags |= {c["lag"] for c in causes}
             n_causes.add(len(causes))
-            own = prior.draw_channel(WHITE, total, entry["seed"])
-            path = np.sqrt(1 - share) * _standard(own) + np.sqrt(share) * _standard(
-                signal
-            )
-            paths[key] = own.mean() + own.std() * path
         channels, unseen = _latent(prior, group)
-        for (kind, k), path in paths.items():
+        for (kind, k), path in _recomputed(prior, group).items():
             np.testing.assert_allclose(
                 path[prior.burn_in :],
                 group.values[k] if kind == "channel" else unseen[k],
                 atol=1e-9,
             )
-        n_hidden.add(len(hidden))
+        n_hidden.add(len(group.recipe["hidden"]))
     assert len(seen) == 2 * 2 * len(EDGES) and len(lags) > 10
     assert n_causes == {1, 2, 3} and n_hidden == {1, 2}
+
+
+@pytest.mark.parametrize("horizon", [None, (60, 60)])
+@pytest.mark.parametrize("source", [WHITE, FLAG, COUNTS], ids=["white", "flag", "n"])
+def test_recipes_describe_events_prices_and_counts(source, horizon) -> None:
+    """As above, for every kind of covariate and of cause. With a horizon, every
+    scale and threshold comes from the steps before the origin."""
+    shared = {"max_lag": 9, "edge_kinds": ("linear", "threshold"), "p_adstock": 0.3}
+    joins = Link(share=(1.0, 1.0), event_share=(0.05, 0.3), **shared)
+    follows = Link(share=(0.3, 0.9), **shared)
+    linked = LinkedDrivers(
+        source=source,
+        drivers=[
+            FollowerSpec(series=FLAG, link=joins),
+            FollowerSpec(series=CAMPAIGN.drivers[0].series, link=joins),
+            FollowerSpec(series=COUNTS, link=follows),
+            FollowerSpec(series=WHITE, link=follows),
+        ],
+        p_chain=0.7,
+        n_causes=(1, 2),
+    )
+    prior = _plain(
+        300, horizon, driver_pool=[linked], n_covariates=(4, 4), n_informative=(4, 4)
+    )
+    pairs, lags = set(), set()
+    for group in prior.sample(60, seed=0):
+        paths = _recomputed(prior, group)
+        channels, hidden = prior.draw_covariates(group.recipe)
+        np.testing.assert_array_equal(paths["hidden", 0], hidden[0])
+        names = {("hidden", 0): source.name}
+        names |= {
+            ("channel", e["channel"]): _spec_of(prior, e).name for e in _drivers(group)
+        }
+        for entry in _drivers(group):
+            c, name = entry["channel"], names["channel", entry["channel"]]
+            np.testing.assert_array_equal(channels[c][prior.burn_in :], group.values[c])
+            drawn = channels[c]
+            if name == "EventGenerator":
+                drawn = (drawn > 0).astype(float)
+            elif name == "PriceGenerator" and not paths["channel", c].all():
+                drawn = _discounted(drawn).astype(float)
+            np.testing.assert_allclose(paths["channel", c], drawn, atol=1e-9)
+            pairs |= {(names[_parent(cause)], name) for cause in _causes(entry)}
+            lags |= {cause["lag"] for cause in _causes(entry)}
+    followers = {names["channel", e["channel"]] for e in _drivers(group)}
+    assert len(followers) == 4 and lags == set(range(10))
+    assert pairs >= {(a, b) for a in followers | {source.name} for b in followers} - {
+        (a, a) for a in followers - {source.name}
+    }
 
 
 def test_a_link_keeps_the_support_level_and_zeros_of_a_covariate() -> None:
@@ -961,26 +1069,80 @@ def test_linked_channels_are_reproduced_with_leads() -> None:
             np.testing.assert_array_equal(path, group.values[channel])
 
 
-def test_events_that_follow_a_price_are_its_discounts() -> None:
-    price = CAMPAIGN.drivers[0]
-    link = {"share": (1.0, 1.0), "event_share": (0.5, 0.5)}
-    prior, batch = _follow(
-        source=FLAG, drivers=[price, FLAG], p_chain=1.0, link=link, length=400
+def _price(**params) -> GeneratorSpec:
+    return GeneratorSpec(
+        generator=PriceGenerator,
+        params={"change_std": 0.01, "decimals": None, **params},
+        support="nonnegative",
     )
-    chained = 0
+
+
+def _flag_after(price: GeneratorSpec, **fields):
+    """The path of a price and of a flag that follows it with a lag of 3, burn-in
+    included. The price is the source, or follows it."""
+    fields = {"source": price, "drivers": [FLAG, WHITE], **fields}
+    link = {"share": (1.0, 1.0), "event_share": (0.5, 0.5), "max_lag": 3}
+    prior, batch = _follow(link=link, length=400, n=40, **fields)
     for group in batch:
-        entries = {e["spec"]["generator"].split(".")[-1]: e for e in _drivers(group)}
-        price_entry, flag = entries["PriceGenerator"], entries["EventGenerator"]
-        (cause,) = flag["link"]["causes"]
-        if cause.get("channel") != price_entry["channel"]:
-            continue
-        chained += 1
-        assert cause["sign"] == -1
-        np.testing.assert_array_equal(
-            group.values[flag["channel"]] > 0,
-            _discounted(group.values[price_entry["channel"]]),
-        )
-    assert chained > 3
+        channels, hidden = prior.draw_covariates(group.recipe)
+        paths = {("channel", c): x for c, x in channels.items()}
+        paths |= {("hidden", k): x for k, x in enumerate(hidden)}
+        records = {("channel", e["channel"]): e for e in _drivers(group)}
+        records |= {("hidden", k): h for k, h in enumerate(group.recipe["hidden"])}
+        for entry in _drivers(group):
+            if entry["spec"] != FLAG.describe():
+                continue
+            (cause,) = _causes(entry)
+            if records[_parent(cause)]["spec"] == price.describe():
+                # The promotions as they are: no shape, sign or share of steps
+                assert cause.keys() == {"lag", _parent(cause)[0]}
+                yield paths[_parent(cause)], channels[entry["channel"]], cause["lag"]
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_events_that_follow_a_price_are_its_promotions(chained) -> None:
+    """A discount is at least 10%, a regular change about 1%."""
+    price = _price(change_rate=(0.05, 0.05), promo_share=(0.2, 0.2))
+    fields = {"source": FLAG, "drivers": [price, FLAG], "p_chain": 1.0}
+    seen = []
+    for path, flag, lag in _flag_after(price, **(fields if chained else {})):
+        step = np.diff(np.log(path))
+        assert (np.abs(step) > 1e-4).mean() > (np.abs(step) > 0.05).mean()
+        promoted = _lagged(path, lag)
+        ratio = np.diff(np.log(promoted))
+        on = flag > 0
+        # Two promotions can touch, with a discount each
+        inside = on[1:] & on[:-1]
+        assert (ratio[on[1:] & ~on[:-1]] < -0.05).all()
+        assert (ratio[~on[1:] & on[:-1]] > 0.05).all()
+        assert (np.abs(ratio[~on[1:] & ~on[:-1]]) < 0.05).all()
+        assert (np.abs(ratio[inside]) < 0.05).mean() > 0.5
+        seen.append((on.any() and not on.all(), lag))
+    assert sum(s for s, _ in seen) > 5 and len({lag for _, lag in seen}) == 4
+
+
+def test_a_price_without_promotions_has_no_events() -> None:
+    price = _price(change_rate=(0.2, 0.2), promo_share=(0.0, 0.0))
+    flags = [flag for path, flag, _ in _flag_after(price) if np.ptp(path) > 0]
+    assert len(flags) == 40 and not np.any(flags)
+
+
+class _ForeignPrice(SARIMAGenerator):
+    """A price class whose promotions the library cannot know."""
+
+    nature: ClassVar[str] = "price"
+
+
+def test_the_lowest_values_stand_in_for_the_promotions_of_other_prices() -> None:
+    price = GeneratorSpec(generator=_ForeignPrice, params=WHITE.params)
+    link = {"share": (1.0, 1.0), "event_share": (0.1, 0.1), "sign": 1}
+    prior, batch = _follow(source=price, drivers=[FLAG, FLAG], link=link, n=5)
+    for group in batch:
+        _, (source,) = _latent(prior, group)
+        for entry in _drivers(group):
+            assert _causes(entry)[0]["sign"] == -1
+            on = group.values[entry["channel"]] > 0
+            assert on.any() and source[on].max() < source[~on].min()
 
 
 def test_a_series_moves_with_events() -> None:
@@ -1753,7 +1915,8 @@ def _closed_shop(p_backlog: float) -> GroupPrior:
 
 
 def test_a_queue_outlasts_a_closure() -> None:
-    """What waits is neither sold nor lost while the target is closed."""
+    """What waits is not sold while the target is closed. All of it still waits
+    after that, as the share that does from step to step is 1 here."""
     checked = 0
     pairs = zip(
         _closed_shop(1.0).sample(60, seed=0, components=True),
@@ -2140,14 +2303,14 @@ def test_target_statistics_exclude_steps_a_lead_fills(monkeypatch) -> None:
         target_forecast=ForecastSpec(),
     )
     windows = {"_counts": [], "_issue": []}
-    for module, name in ((regression, "_counts"), (forecasts, "_issue")):
-        original, seen = getattr(module, name), windows[name]
+    for name, seen in windows.items():
+        original = getattr(regression, name)
 
         def spy(x, burn_in, *args, original=original, seen=seen):
             seen.append(burn_in)
             return original(x, burn_in, *args)
 
-        monkeypatch.setattr(module, name, spy)
+        monkeypatch.setattr(regression, name, spy)
     batch = prior.sample(10, seed=0)
     leads = [max(t.get("lead", 0) for t in g.recipe["terms"]) for g in batch]
     assert max(leads) > 0
@@ -2772,9 +2935,12 @@ def test_simulators_can_have_steps_of_days(freq, hours) -> None:
     assert _SlowSimulator().step_hours("90min") == 1.5
     spec = SimulationSpec(simulator=_SlowSimulator(), noise=(0.0, 0.0), forecast=None)
     for group in GroupPrior(mechanism=spec, freq=freq, length=(80, 80)).sample(5, 0):
+        process = group.recipe["process"]
+        day = (process["utc_offset"] + np.arange(80) * hours) // 24
+        season = (1 + process["season_shift"] + day) % 365
+        expected = 3.0 * np.sin(2 * np.pi * season / 365.0)
         y = group.values[group.target_index]
-        # A year of the sine of the season
-        assert np.ptp(y) > (3.0 if hours * 80 > 200 * 24 else 1.0)
+        np.testing.assert_allclose(y, expected, atol=0.2)
 
 
 @pytest.mark.parametrize("freq", ["MS", "4YS", "B", 1])
@@ -2799,6 +2965,109 @@ def test_simulators_have_a_kind_of_their_own() -> None:
     first, second = define(), define()
     spec = SimulationSpec(simulator={"kind": "again"})
     assert first is not second and type(spec.simulator) is second
+
+
+def test_simulators_say_what_they_lack() -> None:
+    def tank(**fields) -> Simulator:
+        """A tank with other class attributes."""
+        name = f"lacks {sorted(fields)}"
+        types = {"kind": str, **dict.fromkeys(fields, ClassVar)}
+        body = {"kind": name, "__module__": __name__, "__annotations__": types}
+        return type(f"_Tank{len(Simulator._kinds)}", (_TankSimulator,), body | fields)
+
+    with pytest.raises(ValidationError, match=r"\['levl'\] have no covariates"):
+        _TankSimulator(targets=("levl",))
+    with pytest.raises(ValidationError, match=r"no supports for \['doubled'\]"):
+        tank(supports={"inflow": Support()})()
+    alone = tank(surroundings=())()
+    with pytest.raises(ValidationError, match="no surroundings"):
+        SimulationSpec(simulator=alone)
+    group = GroupPrior(
+        mechanism=SimulationSpec(simulator=alone, n_distractors=(0, 0))
+    ).sample(1, seed=0)[0]
+    assert group.roles.count("target") == 1
+    # A kind that is not a Literal can be set, but would name another simulator
+    with pytest.raises(ValidationError, match="the kind of a _Tank.* not 'energy'"):
+        type(alone)(kind="energy")
+    with pytest.raises(TypeError, match="must define covariates"):
+
+        class _Empty(Simulator):
+            kind: Literal["empty"] = "empty"
+            targets: tuple[str, ...] = ("level",)
+
+
+class _DrawnSimulator(_TankSimulator):
+    """A tank whose states and response a test chooses."""
+
+    kind: Literal["drawn"] = "drawn"
+    system: ClassVar = None
+    response: ClassVar = _Level
+
+    def draw_system(self, paths, clock) -> System:
+        return type(self).system(paths, len(clock.hour))
+
+    def draw_response(self, *_) -> SystemResponse:
+        return self.response()
+
+
+def _drawn(monkeypatch, system, response=_Level, **fields) -> GroupPrior:
+    monkeypatch.setattr(_DrawnSimulator, "system", staticmethod(system))
+    monkeypatch.setattr(_DrawnSimulator, "response", response)
+    fields = {"p_known_future": 1.0, **fields}
+    spec = SimulationSpec(simulator=_DrawnSimulator(), **fields)
+    return GroupPrior(mechanism=spec, length=(100, 100), horizon=(24, 24))
+
+
+def test_forecasts_need_the_states_of_a_system(monkeypatch) -> None:
+    """Without them a forecast would show the truth and be recorded as one."""
+
+    @dataclass(frozen=True)
+    class _Stateless(_Tank):
+        states: ClassVar[tuple[str, ...]] = ()
+
+    def draw(paths, n) -> _Stateless:
+        return _Stateless({}, paths.standard_normal(n))
+
+    with pytest.raises(TypeError, match="_Stateless must name its latent paths"):
+        _drawn(monkeypatch, draw).sample(1, seed=0)
+    # Nor are they needed where nothing shows a forecast
+    for fields in ({"forecast": None}, {"p_known_future": 0.0}):
+        for group in _drawn(monkeypatch, draw, **fields).sample(5, seed=0):
+            observed = {e.get("observed_as") for e in group.recipe["channels"]}
+            assert "forecast" not in observed
+
+
+def test_a_response_names_the_first_covariate(monkeypatch) -> None:
+    class _Unaware(_Level):
+        informative = frozenset({"doubled"})
+
+    def draw(paths, n) -> _Tank:
+        return _Tank({}, paths.standard_normal(n))
+
+    with pytest.raises(TypeError, match="informative must name 'inflow'"):
+        _drawn(monkeypatch, draw, _Unaware).sample(1, seed=0)
+
+
+@pytest.mark.parametrize(
+    "draw",
+    [
+        lambda paths, n: _Tank({}, paths.poisson(5, n)),
+        lambda paths, n: _Tank({}, paths.standard_normal((n, 3))[:, 1]),
+        lambda paths, n: _Tank({}, paths.standard_normal(n).astype(np.float32)),
+    ],
+    ids=["integers", "strided", "float32"],
+)
+def test_states_can_be_any_array_of_numbers(monkeypatch, draw) -> None:
+    prior = _drawn(monkeypatch, draw)
+    for group in prior.sample(3, seed=0):
+        assert np.isfinite(group.values).all()
+        assert group.recipe["process"]["issued"] is not None
+
+
+def test_simulated_values_that_are_not_finite_are_not_emitted(monkeypatch) -> None:
+    prior = _drawn(monkeypatch, lambda _, n: _Tank({}, np.full(n, np.nan)))
+    with pytest.raises(RuntimeError, match="simulated channels not finite"):
+        prior.sample(1, seed=0)
 
 
 def test_simulators_are_validated() -> None:
@@ -2944,6 +3213,29 @@ def test_additive_non_negative_targets_are_the_floored_composition() -> None:
             group.values[group.target_index], np.maximum(total, 0.0), atol=1e-9
         )
     assert below > 0
+
+
+@pytest.mark.parametrize(
+    ("support", "rest"),
+    [
+        (Support(high=-1), -1.0),
+        (Support(high=5), 0.0),
+        (Support(low=2), 2.0),
+        (Support(low=-3, high=-1), -3.0),
+    ],
+)
+def test_a_closed_target_rests_in_its_support(support, rest) -> None:
+    target = GeneratorSpec(
+        generator=WHITE.generator, params=WHITE.params, support=support
+    )
+    for coef in (0.0, 0.5):
+        closed = Term(kind="switch", driver=0, coef=coef)
+        for group in _fixed([closed], drivers=(FLAG,), target=target).sample(10, 0):
+            x, y = _xy(group)
+            assert support.contains(y)
+            assert group.recipe["terms"][0]["reference"] == rest
+            if coef == 0.0:
+                assert (y[x > 0] == rest).all()
 
 
 @pytest.mark.parametrize("target", [COUNTS, FLAG])
@@ -3140,6 +3432,29 @@ def test_consequences_ignore_values_after_the_origin() -> None:
             assert same or entry["consequence"]
             moved += not same
     assert moved > 40
+
+
+@pytest.mark.parametrize("spike", [1e3, 1e5, 1e9, 1e15])
+def test_a_spike_after_the_origin_does_not_redraw_a_group(spike) -> None:
+    """However large it is, also for covariates that follow the target in logs."""
+    linked = LinkedDrivers(
+        source=WHITE, drivers=[WHITE, FLAG, LEVELS, COUNTS], p_consequence=1.0
+    )
+    pools = {
+        "linked": {"driver_pool": [linked], "n_covariates": (4, 4)},
+        "plain": {"driver_pool": [WHITE, LEVELS], "effect_share": (0.5, 0.5)},
+    }
+    x = 20 + 3 * np.random.default_rng(0).normal(size=300)
+    changed = x.copy()
+    changed[285] = spike
+    for name, fields in pools.items():
+        mechanism = _regression(**{**PLAIN, **fields})
+        prior = GroupPrior(mechanism=mechanism, horizon=(30, 30))
+        a, b = (prior.sample_onto([y] * 40, seed=1) for y in (x, changed))
+        for before, after in zip(a, b, strict=True):
+            assert before.recipe["attempt"] == after.recipe["attempt"], name
+            np.testing.assert_array_equal(before.values[:, :270], after.values[:, :270])
+            assert np.isfinite(after.values).all()
 
 
 @pytest.mark.parametrize("gap", [(165, 175), (150, 170), (169, 171)])

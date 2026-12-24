@@ -844,19 +844,20 @@ def test_covariate_effects_take_every_kind_of_covariate(mechanism):
     mechanism = mechanism.model_copy(update={"p_null": 0.0})
     level = to_pandas(src).astype({"unique_id": str})
     level["y"] += 1.0 - level["y"].min()
-    spec = CovariateEffects(seed=2, n_augment=5, horizon=12, mechanism=mechanism)
+    spec = CovariateEffects(seed=2, n_augment=40, horizon=12, mechanism=mechanism)
     out = to_pandas(spec.apply(level, include_original=False))
     exog = [c for c in out if c.startswith("exog_")]
-    assert len(out) == 5 * len(level) and exog
+    assert len(out) == 40 * len(level) and exog
     assert np.isfinite(out["y"]).all() and (out["y"] >= 0).all()
     assert not np.isinf(out[exog].to_numpy(dtype=float)).any()
-    # The covariates change the series they are added to
+    # The covariates change the series they are added to, except where a forecast of
+    # the target took the place of the only one with an effect
     own = dict(iter(level.groupby("unique_id")["y"]))
     changed = [
         not np.allclose(y, own[uid.rsplit("_cov_", 1)[0]])
         for uid, y in out.groupby(out["unique_id"].astype(str))["y"]
     ]
-    assert np.mean(changed) > 0.5
+    assert np.mean(changed) > 0.35
 
 
 def test_covariate_effects_null_copies_equal_their_source():

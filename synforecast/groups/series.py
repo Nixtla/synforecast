@@ -12,7 +12,7 @@ from pydantic import ConfigDict, Field, PrivateAttr, field_serializer, field_val
 from synforecast._lib import groups as _rs_groups
 from synforecast.base import _GEN_TYPE_MAP, BaseGenerator
 from synforecast.groups.base import _jsonable, _Spec, _Stream
-from synforecast.support import BINARY, COUNT, NONNEGATIVE, REAL, Support
+from synforecast.support import COUNT, NONNEGATIVE, REAL, Support
 
 _RESERVED_PARAMS = frozenset(
     {"min_length", "max_length", "freq", "seed", "engine", "exogenous", "overlays"}
@@ -157,7 +157,7 @@ class GeneratorSpec(_Spec):
     @cached_property
     def is_events(self) -> bool:
         """Whether the series is a series of events, zero at rest."""
-        return self.generator.nature == "events" or self.support == BINARY
+        return self.generator.nature == "events" or self.support.is_binary
 
     @cached_property
     def is_measured(self) -> bool:
@@ -171,6 +171,12 @@ class GeneratorSpec(_Spec):
         generators of events and prices can."""
         nature = self.generator.nature
         return nature in ("events", "price") and _native_type(self.generator) >= 0
+
+    @cached_property
+    def has_promotions(self) -> bool:
+        """Whether the series is a price whose promotions are known, which other
+        series can take part in."""
+        return self.generator.nature == "price" and self.joins_events
 
 
 def default_driver_pool() -> list[GeneratorSpec]:
@@ -224,6 +230,10 @@ def default_modulator_pool() -> list[GeneratorSpec]:
         GeneratorSpec(generator=OrnsteinUhlenbeckGenerator, params=slow),
         GeneratorSpec(generator=StepGenerator, params={"hold": (50.0, 500.0)}),
     ]
+
+
+# Batch type of the promotions of a price, as GEN_PROMOTIONS of rust/src/batch.rs
+_PROMOTIONS = 1034
 
 
 def _native_type(generator: type[BaseGenerator]) -> int:

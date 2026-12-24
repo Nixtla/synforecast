@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
-from random import Random
+from collections.abc import Callable, Iterator, Sequence
+from hashlib import blake2b
+from itertools import chain, count
+from struct import Struct
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -89,8 +91,9 @@ def _calibrated(
     return (x - mean) / std, mean[:, 0], std[:, 0]
 
 
-def _ok(values: np.ndarray) -> bool:
-    return bool(np.isfinite(values).all() and np.abs(values).max(initial=0.0) < MAX_ABS)
+def _ok(values: np.ndarray, limit: float | np.ndarray = MAX_ABS) -> bool:
+    """Whether every value is finite and below ``limit`` in magnitude."""
+    return bool((np.abs(values) < limit).all())
 
 
 def _unit_ar1(shocks: np.ndarray, phi: float) -> np.ndarray:
@@ -106,21 +109,34 @@ def _unit_ar1(shocks: np.ndarray, phi: float) -> np.ndarray:
     return out.reshape(shape)
 
 
+_WORDS = Struct("<8Q")
+
+
+def _uniforms(key: bytes) -> Iterator[list[float]]:
+    """Blocks of numbers in [0, 1): the hashes of ``key`` and a counter."""
+    for block in count():
+        digest = blake2b(key, salt=block.to_bytes(16, "little")).digest()
+        yield [(word >> 11) * 2.0**-53 for word in _WORDS.unpack(digest)]
+
+
 class _Stream:
     """The random choices of one key, made of whole numbers. A group makes a few
-    dozen, each a scalar and many with a key of their own, for which a NumPy
-    generator takes longer to set up than to use. Methods are named as NumPy's;
-    those of the standard library that may change between versions are not used.
+    dozen, each a scalar and many with a key of their own, for which generators
+    with a large state, as those of NumPy and the standard library, take longer to
+    set up than to use. Methods are named as NumPy's.
     """
 
-    __slots__ = ("_rng", "random")
+    __slots__ = ("random",)
+
+    # The next number in [0, 1)
+    random: Callable[[], float]
 
     def __init__(self, *key: int) -> None:
         packed = 1
         for part in key:
             packed = packed << max(64, part.bit_length()) | part
-        self._rng = Random(packed)
-        self.random = self._rng.random
+        message = packed.to_bytes(packed.bit_length() // 8 + 1, "little")
+        self.random = chain.from_iterable(_uniforms(message)).__next__
 
     def uniform(self, low: float, high: float) -> float:
         """A number in [low, high)."""
@@ -152,12 +168,12 @@ class _Stream:
         return [size / total for size in sizes] if total else [1.0 / n] * n
 
     def seed(self) -> int:
-        """A seed for another generator."""
-        return self._rng.getrandbits(63)
+        """A seed of 63 bits for another generator."""
+        return int(self.random() * 2**32) << 31 | int(self.random() * 2**31)
 
     def seeds(self, n: int) -> list[int]:
         """``n`` seeds."""
-        return [self._rng.getrandbits(63) for _ in range(n)]
+        return [self.seed() for _ in range(n)]
 
 
 def _maybe(rng: _Stream, p: float, bounds: tuple[float, float]) -> float | None:

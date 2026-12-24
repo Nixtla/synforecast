@@ -166,6 +166,7 @@ def compose(
         per_group["support"].append(plan.support.native)
         per_group["seed"].append(plan.target_seed)
         per_group["bounded"].append(plan.bounded_steps)
+        per_group["limit"].append(plan.limit)
     lens = [b.shape[0] for b in base]
     t_off = np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
     res = _rs_groups.compose_batch(
@@ -201,6 +202,7 @@ def compose(
         np.asarray(per_group["seed"], dtype=np.uint64),
         np.asarray(per_group["bounded"], dtype=np.int64),
         np.full(len(plans), tail, dtype=np.int64),
+        np.asarray(per_group["limit"], dtype=np.float64),
         burn_in,
         calibrate,
         workers,

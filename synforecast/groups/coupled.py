@@ -13,11 +13,11 @@ from synforecast.groups.base import (
     _ok,
     _Stream,
 )
-from synforecast.groups.forecasts import ForecastSpec, _draw_forecasts, _issue_row
+from synforecast.groups.forecasts import ForecastSpec, _draw_forecasts, _issue
 from synforecast.groups.mechanism import Finished, MechanismSpec, Plan
 from synforecast.groups.sampling import Draft
 from synforecast.groups.series import GeneratorSpec, _pick, default_target_pool
-from synforecast.support import BINARY, Support
+from synforecast.support import Support
 
 if TYPE_CHECKING:
     from synforecast.groups.prior import GroupPrior
@@ -123,7 +123,7 @@ class CoupledSpec(MechanismSpec):
             raise ValueError("base_pool must not be empty")
         if not self.couplings:
             raise ValueError("couplings must not be empty")
-        binary = [spec.name for spec in self.base_pool if spec.support == BINARY]
+        binary = [spec.name for spec in self.base_pool if spec.support.is_binary]
         if binary:
             raise ValueError(
                 "coupling mixes values, which a binary support has none of; got "
@@ -278,13 +278,13 @@ class CoupledSpec(MechanismSpec):
         if logs_coupled and support.step is not None:
             # Zeros are the channel's own
             out = np.where(occurs, np.maximum(out, support.step), out)
-        for j, config in plan.issued.items():
-            _issue_row(out, j, out[j].copy(), b, plan, b, config)
-        if plan.issued and not _ok(out[:, b:]):
-            return "observed channels not finite or too large"
         channels, out_roles, position = prior._emit(
             out, plan.roles, plan.order, plan.length
         )
+        for j, config in plan.issued.items():
+            channels[position[j]] = _issue(out[j], b, plan, b, config)
+        if plan.issued and not _ok(channels):
+            return "observed channels not finite or too large"
         if not recipes:
             return Finished(channels, out_roles, {})
         target = plan.target

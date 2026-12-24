@@ -45,6 +45,9 @@ FLAG = GeneratorSpec(
     params={"active_share": (0.2, 0.2), "duration": (3.0, 3.0)},
     support="binary",
 )
+SHARE = GeneratorSpec(
+    generator=EventGenerator, params={"depth": (0.2, 1.0)}, support="fraction"
+)
 ITEMS = GeneratorSpec(generator=IntermittentDemandGenerator, support="count")
 PRICE = GeneratorSpec(generator=PriceGenerator, support=Support(low=0, step=0.01))
 ALWAYS = LateStart(p=1.0)
@@ -394,6 +397,56 @@ def test_what_follows_a_covariate_sees_it_at_rest_before_the_opening(
     assert waited > 20 and after > 5
 
 
+@pytest.mark.parametrize("starts", [False, True])
+def test_a_flag_follows_the_promotions_of_a_late_price(starts) -> None:
+    """Not its other steps, nor promotions from before the opening. Without
+    ``starts`` the price has a history, but can follow a flag that has none."""
+    price = GeneratorSpec(
+        generator=PriceGenerator,
+        params={"change_rate": (0.0, 0.0), "promo_share": (0.2, 0.2), "decimals": None},
+        support="nonnegative",
+    )
+    linked = LinkedDrivers(
+        source=FLAG,
+        drivers=(
+            FollowerSpec(series=FLAG, starts_with_target=True),
+            FollowerSpec(series=price, scale="relative", starts_with_target=starts),
+            FollowerSpec(series=SHARE),
+        ),
+        link=Link(share=(1.0, 1.0), max_lag=6),
+        p_chain=1.0,
+        n_hidden=(0, 0),
+    )
+    prior = _prior(
+        LateStart(p=1.0, max_share=0.95),
+        driver_pool=[linked],
+        n_covariates=(3, 3),
+        p_null=0.0,
+    )
+    compared = after_flag = 0
+    for group in prior.sample(150, seed=15):
+        opening = group.recipe["late_start"]["opening"]
+        entries = {e["channel"]: e for e in group.recipe["channels"][1:]}
+        for entry in entries.values():
+            (cause,) = entry["link"]["causes"]
+            parent = entries.get(cause.get("channel"))
+            if entry["spec"] != SHARE.describe() or parent is None:
+                continue
+            if parent["spec"] != price.describe():
+                continue
+            on = group.values[entry["channel"]] > 0
+            path, lag = group.values[parent["channel"]], cause["lag"]
+            if starts:
+                assert not on[: opening + lag].any()
+            promoted = path < np.nanmax(path) - 1e-9
+            if on[lag:].all() or not promoted.any():
+                continue
+            np.testing.assert_array_equal(on[lag:], promoted[: path.size - lag])
+            compared += 1
+            after_flag += "channel" in parent["link"]["causes"][0]
+    assert compared > 10 and after_flag > 5
+
+
 def test_nothing_waits_for_a_capacity_when_the_target_opens() -> None:
     """Demand from before the opening is not served after it, also when every
     covariate has a history of its own."""
@@ -443,14 +496,14 @@ def test_counts_keep_their_level_and_ramp_up() -> None:
     }
     late = LateStart(p=1.0, min_steps=30, ramp=(9, 9), p_missing=0.0)
     groups = _prior(late, length=(120, 120), horizon=(10, 10), **settings).sample(
-        300, seed=8, components=True
+        3000, seed=8, components=True
     )
     ratio = np.zeros(20)
     for group in groups:
         y, start = group.values[group.target_index], group.recipe["late_start"]
         assert (y == np.round(y)).all()
         steps = slice(start["opening"], start["opening"] + 20)
-        ratio += y[steps] / group.components["base"][steps] / 300
+        ratio += y[steps] / group.components["base"][steps] / 3000
     expected = np.minimum(np.arange(1, 21) / 10, 1.0)
     np.testing.assert_allclose(ratio, expected, atol=0.05)
 
@@ -525,7 +578,12 @@ def test_the_future_of_a_given_series_does_not_change_its_past() -> None:
 def test_a_given_series_without_recent_sales_says_so() -> None:
     given = np.zeros(120)
     given[:40] = np.arange(40) % 7
-    prior = _prior(LateStart(p=1.0, max_share=0.3), driver_pool=[STARTING[0]])
+    # An additive effect would sell something
+    prior = _prior(
+        LateStart(p=1.0, max_share=0.3),
+        driver_pool=[STARTING[0]],
+        p_multiplicative=1.0,
+    )
     with pytest.raises(RuntimeError, match="between the opening"):
         prior.sample_onto([given], seed=0)
 

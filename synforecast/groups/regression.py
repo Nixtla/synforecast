@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 import numpy as np
 from pydantic import Field, field_validator, model_validator
 
-from synforecast._numeric import MIN_STD
+from synforecast._numeric import MAX_ABS, MIN_STD
 from synforecast.groups.base import (
     _check_range,
     _log_uniform,
@@ -42,7 +42,7 @@ from synforecast.groups.forecasts import (
     ForecastSpec,
     _draw_forecast,
     _draw_issue,
-    _issue_row,
+    _issue,
 )
 from synforecast.groups.given import _given_base, _GivenBase, _rescale_truth
 from synforecast.groups.graph import CausalGraph
@@ -497,6 +497,7 @@ class RegressionSpec(ComposedSpec):
             graph=graph,
             given={} if given is None else {0: path},
             bounded=None if given is None else prior.burn_in + given.bounded,
+            limit=MAX_ABS if given is None else given.limit,
             terms=[*edges, *rules],
             # Counts are drawn from what is composed, which has no grid
             support=support if count is None else support.continuous,
@@ -547,17 +548,19 @@ class RegressionSpec(ComposedSpec):
         if factor is not None and parts is not None:
             parts["base"] *= factor
             parts["effect"] *= 1.0 if multiplicative else factor
-        latent = np.vstack([target[None], *[s[None] for s in series[1 : 1 + n_cov]]])
+        channels, out_roles, position = prior._emit(
+            [target, *series[1 : 1 + n_cov]],
+            ["target", *plan.roles],
+            plan.order,
+            length,
+        )
         for j, config in plan.issued.items():
-            of_target = 1 + j == graph.replaced
-            truth = comp.expected if of_target else series[1 + j]
-            _issue_row(
-                latent, 1 + j, truth, window if of_target else b, plan, b, config
-            )
-        if (plan.issued or factor is not None) and not _ok(latent[:, b : b + length]):
+            truth, sized_on = series[1 + j], b
+            if 1 + j == graph.replaced:
+                truth, sized_on = comp.expected, window
+            channels[position[1 + j]] = _issue(truth, sized_on, plan, b, config)
+        if (plan.issued or factor is not None) and not _ok(channels, plan.limits):
             return "observed channels not finite or too large"
-        roles = ["target", *plan.roles]
-        channels, out_roles, position = prior._emit(latent, roles, plan.order, length)
         if not recipes:
             return Finished(channels, out_roles, {}, parts)
         emitted = plan.channels()
@@ -568,6 +571,7 @@ class RegressionSpec(ComposedSpec):
             if term.kind == "capacity" and not np.isfinite(reference)
         }
         labels, effective = graph.labels(off), plan.informative
+        unshown = graph.unshown
         entries: list[dict[str, Any]] = [
             {
                 "channel": position[0],
@@ -594,7 +598,7 @@ class RegressionSpec(ComposedSpec):
                 entry["scale"] = driver.scale
             entry.update(dict.fromkeys(labels.get(node, ()), True))
             if node in graph.links:
-                entry["link"] = graph.describe(node, emitted)
+                entry["link"] = graph.describe(node, emitted, unshown)
             if node == graph.replaced:
                 entry = {k: entry[k] for k in ("channel", "role", "informative")}
                 entry["kind"] = "target_forecast"
@@ -625,13 +629,13 @@ class RegressionSpec(ComposedSpec):
             "requested_log_std": plan.log_std if multiplicative else None,
             "realized": comp.realized,
         }
-        if unshown := graph.unshown:
+        if unshown:
             recipe["hidden"] = []
             for node in unshown:
                 series_spec, seed = plan.requests[node]
                 record: dict[str, Any] = {"spec": series_spec.describe(), "seed": seed}
                 if node in graph.links:
-                    record["link"] = graph.describe(node, emitted)
+                    record["link"] = graph.describe(node, emitted, unshown)
                 recipe["hidden"].append(record)
         if any(plan.scales):
             recipe["unit_effect_scale"] = comp.unit_scale
@@ -689,7 +693,7 @@ class RegressionSpec(ComposedSpec):
         return out
 
     def _made(self, plan: _RegressionPlan) -> set[int]:
-        return {0, *(1 + j for j in plan.issued)}
+        return {1 + j for j in plan.issued}
 
     def _informative(self, plan: _RegressionPlan) -> set[int]:
         return plan.informative

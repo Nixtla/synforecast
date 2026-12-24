@@ -34,17 +34,26 @@ class Causes(NamedTuple):
     def native(
         self,
         series: Sequence[Any],
+        promotions: Mapping[int, Any],
         target: Any = None,
         seen: Mapping[int, Any] | None = None,
+        seen_promotions: Mapping[int, Any] | None = None,
     ) -> list[tuple]:
         """The causes as the native kernels take them, given the ``series`` of
-        every node, the ``target`` as it is observed and, by node, what is
-        ``seen`` instead of them."""
-        seen = seen or {}
+        every node, the ``promotions`` of prices, the ``target`` as it is
+        observed and, by node, what is ``seen`` instead of the series and of
+        the promotions."""
+        seen, seen_promotions = seen or {}, seen_promotions or {}
+
+        def paths(cause: Cause) -> tuple[Any, Any]:
+            node = cause.parent
+            if cause.kind is None and node in promotions:
+                return promotions[node], seen_promotions.get(node)
+            return series[node] if node else target, seen.get(node)
+
         return [
             (
-                series[c.parent] if c.parent else target,
-                seen.get(c.parent),
+                *paths(c),
                 None if c.kind is None else _KIND_CODES[c.kind],
                 c.lag,
                 c.param,
@@ -87,6 +96,8 @@ class CausalGraph:
     # What the target responds to, and what follows the target, directly or not
     effects: set[int] = field(default_factory=set)
     downstream: set[int] = field(default_factory=set)
+    # The prices whose promotions others take part in
+    promoted: set[int] = field(default_factory=set)
 
     def hide(self, driver: _Driver, hidden: Hidden) -> int:
         """Add a hidden node."""
@@ -102,6 +113,11 @@ class CausalGraph:
         self.depth[node] = 1 + max(self.depth.get(p, 0) for p in parents)
         if any(p == 0 or p in self.downstream for p in parents):
             self.downstream.add(node)
+        self.promoted |= {
+            c.parent
+            for c in link.causes
+            if c.kind is None and self.drivers[c.parent].series.has_promotions
+        }
 
     @property
     def shown(self) -> list[int]:
@@ -151,6 +167,7 @@ class CausalGraph:
             return {}
         effects = self.effects - off
         causes = self.upstream(0, effects)
+        passing = set().union(*(self.upstream(e, effects) for e in effects))
         out: dict[int, list[str]] = {}
         for node in self.shown:
             if node in self.downstream:
@@ -158,7 +175,7 @@ class CausalGraph:
                 continue
             above = self.upstream(node, effects)
             labels = []
-            if any(node in self.upstream(e, effects) for e in effects):
+            if node in passing:
                 labels.append("indirect")
             if node in effects:
                 if above & self.upstream(0, effects, without=node):
@@ -169,10 +186,13 @@ class CausalGraph:
                 out[node] = labels
         return out
 
-    def describe(self, node: int, channels: dict[int, int]) -> dict[str, Any]:
+    def describe(
+        self, node: int, channels: dict[int, int], unshown: list[int]
+    ) -> dict[str, Any]:
         """Recipe entry of the link of ``node``. Every cause is a ``channel`` or,
-        without one, an index of the recipe's ``hidden`` series."""
-        link, unshown = self.links[node], self.unshown
+        without one, an index of the recipe's ``hidden`` series, the ``unshown``
+        ones."""
+        link = self.links[node]
         causes = []
         for cause in link.causes:
             how = {k: v for k, v in cause._asdict().items() if v is not None}

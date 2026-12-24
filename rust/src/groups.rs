@@ -6,9 +6,7 @@
 //! statistics of the first `burn_in` steps (the calibration window), which the
 //! Python side discards, or of the steps before the forecast origin.
 
-use rayon::prelude::*;
-
-use crate::batch::{dispatch_with_events, get_or_create_pool, GEN_KERNEL_SYNTH};
+use crate::batch::{dispatch_with_events, map_items, GEN_KERNEL_SYNTH};
 use crate::generators::covariates::SharedEvents;
 use crate::generators::kernel_synth::kernel_synth_with_status;
 use crate::group_params::{param_seed, randomize, Randomizer};
@@ -20,8 +18,13 @@ const ROUNDING_STREAM: u64 = 0x726F;
 
 /// Emitted values must stay finite and below this magnitude.
 pub const MAX_ABS: f64 = 1e8;
+/// Where a linked series stops after the known steps, with room for a grid.
+const LARGEST_LINKED: f64 = MAX_ABS / 2.0;
 /// Standard deviations below this on the calibration window are degenerate.
 pub const MIN_STD: f64 = 1e-8;
+/// Values of a standardized signal this close are the same: a distributed lag
+/// approaches a level that lasts, and rounding decides whether it gets there.
+const TIE: f64 = 1e-9;
 /// Largest |log multiplier| of a multiplicative effect (ln MAX_ABS); beyond it the composition falls back to additive.
 pub const MAX_LOG_MULTIPLIER: f64 = 18.420_680_743_952_367;
 
@@ -60,14 +63,6 @@ pub const CAL_UNIT: i32 = 5;
 
 pub const COMP_ADDITIVE: i32 = 0;
 pub const COMP_MULTIPLICATIVE: i32 = 1;
-
-fn run<T: Send>(n_workers: usize, work: impl FnOnce() -> T + Send) -> Result<T, String> {
-    if n_workers > 0 {
-        Ok(get_or_create_pool(n_workers)?.install(work))
-    } else {
-        Ok(work())
-    }
-}
 
 /// Zeros for series of the given lengths; an error if they do not fit.
 fn zeros(lengths: &[usize]) -> Result<Vec<f64>, String> {
@@ -206,15 +201,14 @@ pub fn draw_series(
             joined.collect()
         }
     };
-    let chunks = chunks_mut(&mut flat, lengths);
-    let statuses: Vec<DrawStatus> = run(n_workers, || {
-        chunks
-            .into_par_iter()
-            .zip(spec_index.par_iter())
-            .zip(seeds.par_iter())
-            .zip(shared.par_iter())
-            .map(|(((out, &si), &seed), &shared)| draw_one(&specs[si as usize], out, seed, shared))
-            .collect()
+    let requests: Vec<_> = chunks_mut(&mut flat, lengths)
+        .into_iter()
+        .zip(spec_index)
+        .zip(seeds)
+        .zip(shared)
+        .collect();
+    let statuses = map_items(n_workers, requests, |(((out, &si), &seed), shared)| {
+        draw_one(&specs[si as usize], out, seed, shared)
     })?;
     Ok((flat, statuses))
 }
@@ -239,20 +233,40 @@ pub fn ar_filter_steady(x: &mut [f64], phi: f64) {
     ar_filter(x, phi, init);
 }
 
+/// Sum of `f` over `x` in eight lanes, which compilers turn into vector
+/// instructions; they must keep the order of a plain sum.
+#[inline]
+fn sum_of(x: &[f64], f: impl Fn(f64) -> f64) -> f64 {
+    let mut lanes = [0.0; 8];
+    let (blocks, rest) = x.as_chunks::<8>();
+    let rest: f64 = rest.iter().map(|v| f(*v)).sum();
+    for block in blocks {
+        lanes.iter_mut().zip(block).for_each(|(l, v)| *l += f(*v));
+    }
+    lanes.iter().sum::<f64>() + rest
+}
+
 fn mean(x: &[f64]) -> f64 {
     if x.is_empty() {
         return 0.0;
     }
-    x.iter().sum::<f64>() / x.len() as f64
+    sum_of(x, |v| v) / x.len() as f64
 }
 
-/// Population standard deviation (two-pass, as numpy's `std`).
-fn std(x: &[f64]) -> f64 {
+/// Mean and population standard deviation (two-pass, as numpy's `std`).
+fn mean_std(x: &[f64]) -> (f64, f64) {
     if x.is_empty() {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let m = mean(x);
-    (x.iter().map(|v| (v - m) * (v - m)).sum::<f64>() / x.len() as f64).sqrt()
+    (
+        m,
+        (sum_of(x, |v| (v - m) * (v - m)) / x.len() as f64).sqrt(),
+    )
+}
+
+fn std(x: &[f64]) -> f64 {
+    mean_std(x).1
 }
 
 fn var(x: &[f64]) -> f64 {
@@ -261,7 +275,12 @@ fn var(x: &[f64]) -> f64 {
 }
 
 fn ok(x: &[f64]) -> bool {
-    x.iter().all(|v| v.is_finite() && v.abs() < MAX_ABS)
+    within(x, MAX_ABS)
+}
+
+/// Whether every value is finite and below `limit` in magnitude.
+fn within(x: &[f64], limit: f64) -> bool {
+    x.iter().all(|v| v.is_finite() && v.abs() < limit)
 }
 
 /// Whether every applied log multiplier is within [-MAX_LOG_MULTIPLIER, MAX_LOG_MULTIPLIER].
@@ -497,9 +516,10 @@ impl Cause<'_> {
         let top = first.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let rank = ((known - 1) as f64 * (1.0 - self.event_share)) as usize;
         let bar = *first.select_nth_unstable_by(rank, f64::total_cmp).1;
+        // A highest value that lasts longer than the share is all events
+        let bar = bar.min(top - 2.0 * TIE) + TIE;
         for (a, v) in active.iter_mut().zip(seen.as_ref().unwrap_or(&x)) {
-            // A highest value that lasts longer than the share is all events
-            if *v > bar || (bar == top && *v == top) {
+            if *v > bar {
                 *a = 1.0;
             }
         }
@@ -513,7 +533,7 @@ pub fn linked_events(causes: &[Cause], active: &mut [f64], known: usize) {
     causes.iter().for_each(|c| c.mark_events(active, known));
 }
 
-/// The causes of one follower, and the steps their scale comes from.
+/// The causes of a follower, and the steps their scale comes from.
 pub struct Link<'a> {
     pub causes: Vec<Cause<'a>>,
     pub known: usize,
@@ -527,67 +547,78 @@ pub fn linked_events_batch(
 ) -> Result<Vec<f64>, String> {
     let mut flat = zeros(lengths)?;
     let chunks = chunks_mut(&mut flat, lengths);
-    run(n_workers, || {
-        chunks
-            .into_par_iter()
-            .zip(links.par_iter())
-            .for_each(|(active, link)| linked_events(&link.causes, active, link.known));
-    })?;
-    Ok(flat)
+    let links = chunks.into_iter().zip(links).collect();
+    map_items(n_workers, links, |(active, link)| {
+        linked_events(&link.causes, active, link.known);
+    })
+    .map(|()| flat)
 }
 
 /// `own` with a `share` of its variance taken from its causes. It keeps its
 /// mean and, as far as the two are uncorrelated, its variance. A series that is
 /// non-negative without an upper bound follows in logs and keeps its zeros.
 /// Every scale comes from the first `known` steps, so that no step depends on
-/// what follows them; without variation there, `own` stays as it is.
+/// what follows them; without variation there, `own` stays as it is. Nor does a
+/// later step make the path invalid, which would draw all of it again: it stops
+/// at [`LARGEST_LINKED`].
 pub fn follow(own: &[f64], link: &Link, share: f64, support: &Support) -> Vec<f64> {
     let (known, in_logs) = (link.known, support.in_logs());
-    let mut signal = vec![0.0; own.len()];
-    let late = link.causes.iter().any(|c| c.seen.is_some());
-    let mut seen = late.then(|| signal.clone());
-    for cause in &link.causes {
-        let Some(edge) = &cause.edge else { continue };
-        let gain = cause.weight.sqrt();
-        let add = |sum: &mut [f64], x: &[f64]| {
+    let mut signals = link.causes.iter().filter_map(|cause| {
+        let (signal, seen) = cause.signal(cause.edge.as_ref()?, known);
+        Some((cause.weight.sqrt(), signal, seen))
+    });
+    let Some((first, mut signal, mut seen)) = signals.next() else {
+        return own.to_vec();
+    };
+    // The signal of a single cause is standardized as it is
+    if link.causes.len() > 1 {
+        let add = |sum: &mut [f64], gain: f64, x: &[f64]| {
             sum.iter_mut().zip(x).for_each(|(s, v)| *s += gain * v);
         };
-        let (all, changed) = cause.signal(edge, known);
-        add(&mut signal, &all);
-        if let Some(seen) = seen.as_mut() {
-            add(seen, changed.as_ref().unwrap_or(&all));
+        for x in std::iter::once(&mut signal).chain(&mut seen) {
+            x.iter_mut().for_each(|s| *s *= first);
+        }
+        for (gain, other, changed) in signals {
+            if changed.is_some() && seen.is_none() {
+                seen = Some(signal.clone());
+            }
+            if let Some(seen) = seen.as_mut() {
+                add(seen, gain, changed.as_ref().unwrap_or(&other));
+            }
+            add(&mut signal, gain, &other);
+        }
+        let by = scale_of(&signal, known);
+        for x in std::iter::once(&mut signal).chain(&mut seen) {
+            rescale(x, by);
         }
     }
-    let by = scale_of(&signal, known);
-    let mut out = own.to_vec();
-    let sizes: Vec<f64> = if in_logs {
+    let (level, scale) = if in_logs {
         let positive = own[..known].iter().filter(|v| **v > 0.0);
-        positive.map(|v| v.ln()).collect()
+        mean_std(&positive.map(|v| v.ln()).collect::<Vec<_>>())
     } else {
-        own[..known].to_vec()
+        mean_std(&own[..known])
     };
-    let (level, scale) = (mean(&sizes), std(&sizes));
-    if scale < MIN_STD || by.is_none() {
+    let mut out = own.to_vec();
+    if scale < MIN_STD || signal.iter().all(|v| *v == 0.0) {
         return out;
     }
-    let mut signal = seen.unwrap_or(signal);
-    rescale(&mut signal, by);
+    let signal = seen.unwrap_or(signal);
     let (kept, taken) = ((1.0 - share).sqrt(), share.sqrt() * scale);
     let blend = |x: f64, s: f64| level + kept * (x - level) + taken * s;
-    if !in_logs {
-        out.iter_mut()
-            .zip(&signal)
-            .for_each(|(x, &s)| *x = blend(*x, s));
-        support.project(&mut out);
-        return out;
+    for (x, &s) in out.iter_mut().zip(&signal) {
+        if !in_logs {
+            *x = blend(*x, s);
+        } else if *x > 0.0 {
+            *x = blend(x.ln(), s).exp();
+        }
     }
-    let positive = |x: &f64| *x > 0.0;
-    let logs = out.iter_mut().zip(&signal).filter(|(x, _)| positive(x));
-    logs.for_each(|(x, &s)| *x = blend(x.ln(), s).exp());
+    for x in &mut out[known..] {
+        *x = x.clamp(-LARGEST_LINKED, LARGEST_LINKED);
+    }
     support.project(&mut out);
-    if let Some(step) = support.step {
+    if let (true, Some(step)) = (in_logs, support.step) {
         // No positive value becomes a zero
-        let kept = out.iter_mut().zip(own).filter(|(_, own)| positive(own));
+        let kept = out.iter_mut().zip(own).filter(|(_, own)| **own > 0.0);
         kept.for_each(|(x, _)| *x = x.max(step));
     }
     out
@@ -607,11 +638,8 @@ pub fn follow_batch(
     followers: &[Follower],
     n_workers: usize,
 ) -> Result<Vec<Option<Vec<f64>>>, String> {
-    run(n_workers, || {
-        followers
-            .par_iter()
-            .map(|f| Some(follow(f.own, &f.link, f.share, &f.support)).filter(|x| ok(x)))
-            .collect()
+    map_items(n_workers, followers.iter().collect(), |f| {
+        Some(follow(f.own, &f.link, f.share, &f.support)).filter(|x| ok(x))
     })
 }
 
@@ -649,7 +677,7 @@ pub fn issue(
     origin: Option<usize>,
     how: &Issue,
 ) -> Vec<f64> {
-    let (m, mut s) = (mean(&truth[..window]), std(&truth[..window]));
+    let (m, mut s) = mean_std(&truth[..window]);
     if s < MIN_STD {
         s = 1.0;
     }
@@ -673,8 +701,12 @@ pub fn issue(
 
 /// Mean and std over the first `known` steps; `None` if `x` is constant there.
 fn scale_of(x: &[f64], known: usize) -> Option<(f64, f64)> {
-    let (m, s) = (mean(&x[..known]), std(&x[..known]));
-    (s >= MIN_STD).then_some((m, s))
+    let (m, s) = mean_std(&x[..known]);
+    if s < MIN_STD {
+        None
+    } else {
+        Some((m, s))
+    }
 }
 
 /// Relative to a mean, in units of a std, in place; zeros without them.
@@ -717,6 +749,9 @@ pub struct ComposeInput<'a> {
     pub bounded: usize,
     /// Trailing steps drawn for leads and discarded with the burn-in.
     pub tail: usize,
+    /// The target must stay below this magnitude: [`MAX_ABS`], or more for a
+    /// base that is itself larger after the forecast origin.
+    pub limit: f64,
 }
 
 /// Outputs of one group's composition.
@@ -776,7 +811,7 @@ fn apply_rules(
                 } else if input.support.low.is_finite() {
                     input.support.low
                 } else if !calibrate {
-                    0.0
+                    input.support.high.min(0.0)
                 } else {
                     y[..b].iter().copied().fold(f64::INFINITY, f64::min)
                 };
@@ -866,8 +901,7 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
                 continue;
             }
             let row = &mut z[i * t_len..(i + 1) * t_len];
-            let m = mean(&row[..b]);
-            let mut s = std(&row[..b]);
+            let (m, mut s) = mean_std(&row[..b]);
             if mode(i) == SCALE_RELATIVE {
                 s = RELATIVE_UNIT * m.abs();
             }
@@ -1000,9 +1034,9 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
         // Before the rules, whose references then describe the real target. NaN
         // and values past the limit stay, for the check to reject.
         for v in y.iter_mut().take(input.bounded) {
-            if *v < input.support.low && *v > -MAX_ABS {
+            if *v < input.support.low && *v > -input.limit {
                 *v = input.support.low;
-            } else if *v > input.support.high && *v < MAX_ABS {
+            } else if *v > input.support.high && *v < input.limit {
                 *v = input.support.high;
             }
         }
@@ -1025,19 +1059,20 @@ pub fn compose(input: &ComposeInput, burn_in: usize, calibrate: bool) -> Compose
 
     let mut composition = input.composition;
     let (mut y, mut applied, mut scale, mut calibration, mut late) = compose_all(composition);
+    let valid = |y: &[f64]| within(&y[b..end], input.limit);
     let mut good =
-        ok(&y[b..end]) && (composition != COMP_MULTIPLICATIVE || multiplier_ok(&applied[b..end]));
+        valid(&y) && (composition != COMP_MULTIPLICATIVE || multiplier_ok(&applied[b..end]));
     if !good && composition == COMP_MULTIPLICATIVE {
         composition = COMP_ADDITIVE;
         (y, applied, scale, calibration, late) = compose_all(composition);
-        good = ok(&y[b..end]);
+        good = valid(&y);
     }
     let rule_reference = apply_rules(input, input.drivers, &mut y, eb, calibrate, None);
     if let (Some(late), Some((_, _, raw))) = (late.as_mut(), resting.as_ref()) {
         apply_rules(input, raw, late, eb, calibrate, Some(&rule_reference));
         y[b..].copy_from_slice(&late[b..]);
     }
-    good = good && ok(&y[b..end]);
+    good = good && valid(&y);
 
     let realized = if composition == COMP_MULTIPLICATIVE {
         std(&applied[b..end])
@@ -1083,11 +1118,8 @@ pub fn compose_batch(
     calibrate: bool,
     n_workers: usize,
 ) -> Result<Vec<ComposeOutput>, String> {
-    run(n_workers, || {
-        inputs
-            .par_iter()
-            .map(|input| compose(input, burn_in, calibrate))
-            .collect()
+    map_items(n_workers, inputs.iter().collect(), |input| {
+        compose(input, burn_in, calibrate)
     })
 }
 
@@ -1171,6 +1203,7 @@ mod tests {
             seed: 0,
             bounded: usize::MAX,
             tail: 0,
+            limit: MAX_ABS,
         }
     }
 
@@ -1493,6 +1526,38 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_gives_up_while_closed_too() {
+        // Closed to a quarter at steps 2 and 3, one step behind the flag
+        let base = [11.0, 1.0, 1.0, 1.0, 1.0];
+        let drivers = [3.0, 3.0, 3.0, 3.0, 3.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        let terms = [
+            Term {
+                backlog: 0.5,
+                ..term(KIND_CAPACITY)
+            },
+            Term {
+                driver: 1,
+                coef: 0.25,
+                lag: 1,
+                ..term(KIND_SWITCH)
+            },
+        ];
+        let y = compose(&fixed(&base, &drivers, &terms), 1, false).y;
+        // Four wait, then one, a half and a quarter, which is sold on reopening
+        assert_eq!(y, vec![3.0, 3.0, 0.25, 0.25, 1.25]);
+    }
+
+    #[test]
+    fn a_target_can_have_a_limit_of_its_own() {
+        let base = [1.0, 2.0, 1.0, 1e10];
+        let input = fixed(&base, &[], &[]);
+        assert!(!compose(&input, 1, false).ok);
+        let limit = 1e12;
+        let out = compose(&ComposeInput { limit, ..input }, 1, false);
+        assert!(out.ok && out.y == base);
+    }
+
+    #[test]
     fn a_capacity_keeps_the_lower_bound() {
         let terms = [Term {
             backlog: 1.0,
@@ -1751,6 +1816,73 @@ mod tests {
     }
 
     #[test]
+    fn statistics_match_a_plain_sum() {
+        for n in [0, 1, 7, 8, 9, 1153] {
+            let x: Vec<f64> = (0..n).map(|i| 3.0 + (f64::from(i) * 0.7).sin()).collect();
+            let len = f64::from(n.max(1));
+            let m = x.iter().sum::<f64>() / len;
+            let v = x.iter().map(|v| (v - m).powi(2)).sum::<f64>() / len;
+            let (a, b) = mean_std(&x);
+            assert!((a - m).abs() < 1e-12 && (b - v.sqrt()).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_level_that_a_distributed_lag_approaches_is_one_value() {
+        let parent: Vec<f64> = (0..400).map(|t| f64::from(u8::from(t >= 100))).collect();
+        let edge = Term {
+            adstock: Some(0.5),
+            ..term(KIND_LINEAR)
+        };
+        let active = events(vec![cause(&parent, Some(edge), 0.1)], 400);
+        // 0.5^30 is the distance to the level after 30 steps
+        assert!(active[135..].iter().all(|a| *a == 1.0));
+        assert!(active[..120].iter().all(|a| *a == 0.0));
+    }
+
+    #[test]
+    fn a_later_spike_does_not_invalidate_a_linked_series() {
+        let own: Vec<f64> = (0..100).map(|i| 1.0 + f64::from(i % 3)).collect();
+        let parent: Vec<f64> = (0..100).map(|i| f64::from(i % 5)).collect();
+        let mut spike = parent.clone();
+        spike[90] = 1e7;
+        let whole = Support {
+            low: 0.0,
+            high: f64::INFINITY,
+            step: Some(1.0),
+        };
+        for support in [REAL, Support { low: 0.0, ..REAL }, whole] {
+            let run = |parent: &[f64], known: usize| {
+                let follower = Follower {
+                    own: &own,
+                    link: Link {
+                        causes: vec![cause(parent, Some(term(KIND_LINEAR)), 0.1)],
+                        known,
+                    },
+                    share: 0.9,
+                    support,
+                };
+                follow_batch(&[follower], 1).unwrap().remove(0)
+            };
+            let (before, after) = (run(&parent, 80).unwrap(), run(&spike, 80).unwrap());
+            assert_eq!(before[..80], after[..80]);
+            assert!(after[90] > 1e6 && after[90] <= LARGEST_LINKED);
+        }
+    }
+
+    #[test]
+    fn the_weight_of_a_single_cause_does_not_matter() {
+        let parent: Vec<f64> = (0..50).map(|i| (f64::from(i) * 0.7).sin()).collect();
+        let own: Vec<f64> = (0..50).map(|i| (f64::from(i) * 0.3).cos()).collect();
+        let run = |weight: f64| {
+            let one = cause(&parent, Some(term(KIND_LINEAR)), 0.1);
+            let causes = vec![Cause { weight, ..one }];
+            follow(&own, &Link { causes, known: 50 }, 0.5, &REAL)
+        };
+        assert_eq!(run(1.0), run(0.2));
+    }
+
+    #[test]
     fn linked_events_are_the_highest_steps_of_any_cause() {
         let ramp: Vec<f64> = (0..10).map(f64::from).collect();
         let flag = [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -1873,6 +2005,7 @@ mod tests {
                     seed: 0,
                     bounded: usize::MAX,
                     tail: 0,
+                    limit: MAX_ABS,
                 },
                 50,
                 true,
@@ -1927,6 +2060,7 @@ mod tests {
                     seed: 0,
                     bounded: usize::MAX,
                     tail: 0,
+                    limit: MAX_ABS,
                 },
                 burn_in,
                 true,

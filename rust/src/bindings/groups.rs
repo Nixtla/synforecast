@@ -187,7 +187,7 @@ pub fn draw_series<'py>(
 #[pyo3(signature = (
     base, base_offsets, drivers, n_drivers, term_offsets, kind, driver, partner, lag,
     partner_lag, coef, param, adstock, lead, period, modulator, depth, event_std, event_seed, backlog, driver_scale, seen, opening,
-    persistence, target_ar, composition, share, log_std, supports, seeds, bounded, tail, burn_in, calibrate,
+    persistence, target_ar, composition, share, log_std, supports, seeds, bounded, tail, limit, burn_in, calibrate,
     n_workers=0
 ))]
 pub fn compose_batch<'py>(
@@ -224,6 +224,7 @@ pub fn compose_batch<'py>(
     seeds: PyReadonlyArray1<'py, u64>,
     bounded: PyReadonlyArray1<'py, i64>,
     tail: PyReadonlyArray1<'py, i64>,
+    limit: PyReadonlyArray1<'py, f64>,
     burn_in: usize,
     calibrate: bool,
     n_workers: usize,
@@ -248,6 +249,7 @@ pub fn compose_batch<'py>(
         bounded.len()?,
         tail.len()?,
         opening.len()?,
+        limit.len()?,
     ];
     if per_group.iter().any(|&n| n != g) {
         return Err(PyValueError::new_err(
@@ -424,6 +426,11 @@ pub fn compose_batch<'py>(
     if tail.iter().any(|&n| n < 0) {
         return Err(PyValueError::new_err("tail must be non-negative"));
     }
+    let limit = limit.as_slice()?;
+    // Also false for NaN
+    if !limit.iter().all(|&x| x > 0.0) {
+        return Err(PyValueError::new_err("limit must be positive"));
+    }
     let inputs: Vec<groups::ComposeInput> = (0..g)
         .map(|gi| groups::ComposeInput {
             base: &base[bo[gi] as usize..bo[gi + 1] as usize],
@@ -442,6 +449,7 @@ pub fn compose_batch<'py>(
             seed: seeds[gi],
             bounded: bounded[gi] as usize,
             tail: tail[gi] as usize,
+            limit: limit[gi],
         })
         .collect();
 

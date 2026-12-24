@@ -75,12 +75,11 @@ class Term(_Spec):
     support, else the calibration-window minimum), and ``capacity`` caps it at
     ``coef * x``. The share ``backlog`` of what a capacity cuts off is not lost
     but adds to the target of the next step, as far as the capacities before it
-    leave room. While the target is closed nothing
-    that waits is served, and no more of it joins. Under :class:`RegressionSpec` both
-    sides of a capacity are
-    relative to their calibration-window means. The recipe's ``reference`` is
-    the rest level, or the target units per driver unit, in the units of the
-    emitted target.
+    leave room. While the target is closed nothing that waits is served and
+    nothing joins it, but the same share of it still waits at each next step.
+    Under :class:`RegressionSpec` both sides of a capacity are relative to their
+    calibration-window means. The recipe's ``reference`` is the rest level, or
+    the target units per driver unit, in the units of the emitted target.
 
     Scale: under :class:`RegressionSpec`, terms act on drivers standardized
     with calibration-window statistics and ``coef`` is a relative weight
@@ -106,8 +105,9 @@ class Term(_Spec):
             (default: None).
         period (float | None): Oscillation period in steps, at least 2; needs
             ``adstock`` (default: None).
-        backlog (float): Share of the demand above a capacity that waits for
-            the next step, in [0, 1]; only for capacities (default: 0).
+        backlog (float): Share of the demand above a capacity, and of what
+            already waits, that is still there at the next step, in [0, 1];
+            only for capacities (default: 0).
     """
 
     _optional: ClassVar[frozenset[str]] = frozenset(
