@@ -1665,6 +1665,15 @@ def test_a_queue_outlasts_a_closure() -> None:
 # -- the size of an event's effect -------------------------------------------------
 
 
+@pytest.mark.parametrize("std", [np.nan, np.inf, -1.0])
+def test_the_kernel_rejects_an_invalid_event_effect(monkeypatch, std) -> None:
+    effect = {"std": std, "seed": 0}
+    monkeypatch.setattr(regression, "_draw_event_effect", lambda *_: effect)
+    prior = _plain(driver_pool=[DriverSpec(series=FLAG, scale="unit")])
+    with pytest.raises(ValueError, match="event_std must be finite"):
+        prior.sample(1, seed=0)
+
+
 def test_event_effects_differ_between_events() -> None:
     varied = DriverSpec(
         series=FLAG, scale="unit", sign=1, response=Response(max_lag=0, p_adstock=0.0)
@@ -1780,6 +1789,31 @@ def test_demand_above_a_capacity_waits() -> None:
         np.testing.assert_allclose(y, expected[prior.burn_in :])
         waited += (y > np.minimum(demand, limit)[prior.burn_in :]).sum()
     assert waited > 100
+
+
+def test_what_waits_stays_below_every_capacity() -> None:
+    base = GeneratorSpec(
+        generator=PoissonProcessGenerator,
+        params={"lambda_rate": 15.0},
+        support="nonnegative",
+    )
+
+    def sample(backlog):
+        terms = [
+            Term(kind="capacity", driver=0, coef=15.0),
+            Term(kind="capacity", driver=1, coef=15.0, backlog=backlog),
+        ]
+        prior = _fixed(terms, drivers=(LEVELS, LEVELS), target=base)
+        return prior.sample(20, seed=0)
+
+    served = 0
+    for waits, lost in zip(sample(0.8), sample(0.0), strict=True):
+        y = waits.values[waits.target_index]
+        for term in waits.recipe["terms"]:
+            limit = term["reference"] * waits.values[term["driver_channel"]]
+            assert (y <= limit * (1 + 1e-12)).all()
+        served += (y > lost.values[lost.target_index]).sum()
+    assert served > 100
 
 
 def test_a_backlog_is_sampled_and_leaves_the_capacity_in_place() -> None:
@@ -2522,6 +2556,32 @@ class _TankSimulator(Simulator):
 
 class _OffshoreSimulator(EnergySimulator):
     kind: Literal["offshore"] = "offshore"
+
+
+class _CountingSimulator(_TankSimulator):
+    kind: Literal["counting"] = "counting"
+    supports: ClassVar[dict] = {
+        "inflow": Support(low=0, step=1),
+        "doubled": Support(low=0, step=1),
+    }
+
+
+def test_simulated_forecasts_keep_the_bounds_but_not_the_grid() -> None:
+    spec = SimulationSpec(
+        simulator=_CountingSimulator(), n_covariates=(2, 2), p_known_future=0.5
+    )
+    prior = GroupPrior(mechanism=spec, length=(100, 100), horizon=(24, 24))
+    seen = set()
+    for group in prior.sample(20, seed=0):
+        for entry in group.recipe["channels"]:
+            if entry["role"] == "target":
+                continue
+            x = group.values[entry["channel"]]
+            assert (x >= 0).all()
+            whole = bool((x == np.round(x)).all())
+            assert whole == (entry["observed_as"] == "measurement")
+            seen.add(whole)
+    assert seen == {True, False}
 
 
 def test_a_domain_only_supplies_a_simulator() -> None:

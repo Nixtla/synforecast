@@ -5,12 +5,13 @@ from typing import Any, Literal, get_args
 
 import numpy as np
 from pydantic import (
-    BaseModel,
     ConfigDict,
     Field,
     model_serializer,
     model_validator,
 )
+
+from synforecast._spec import CheckedCopy
 
 SupportName = Literal["real", "nonnegative", "fraction", "count", "binary"]
 
@@ -19,7 +20,7 @@ SupportName = Literal["real", "nonnegative", "fraction", "count", "binary"]
 _TOLERANCE = 16 * float(np.finfo(np.float64).eps)
 
 
-class Support(BaseModel):
+class Support(CheckedCopy):
     """The values a series can take: bounds, and the step of its grid.
 
     Args:

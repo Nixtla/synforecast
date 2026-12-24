@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 from pydantic import ConfigDict, Field, PrivateAttr, field_serializer, field_validator
@@ -96,6 +96,15 @@ class GeneratorSpec(_Spec):
         # Snapshot params so later changes to the dict cannot change draws,
         # recipes or fingerprints; the key identifies the spec by content.
         self._params_json = json.dumps(self.params, sort_keys=True)
+
+    def model_copy(
+        self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+    ) -> Self:
+        """Copy the spec, validating ``update`` like constructor arguments."""
+        if update:
+            # The snapshot, not the dict, which may have changed since
+            update = {"params": json.loads(self._params_json), **update}
+        return super().model_copy(update=update, deep=deep)
 
     @cached_property
     def _key(self) -> str:

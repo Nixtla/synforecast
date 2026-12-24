@@ -347,7 +347,7 @@ pub fn compose_batch<'py>(
             if !(0.0..=1.0).contains(&backlog[ti]) {
                 return Err(PyValueError::new_err("backlog must be a share in [0, 1]"));
             }
-            if event_std[ti] < 0.0 || event_std[ti].is_infinite() {
+            if !event_std[ti].is_finite() || event_std[ti] < 0.0 {
                 return Err(PyValueError::new_err(
                     "event_std must be finite and non-negative",
                 ));

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, model_serializer
 
 from synforecast._lib import groups as _rs_groups
 from synforecast._numeric import MAX_ABS, MIN_STD
+from synforecast._spec import CheckedCopy
 
 # Recipes replay across releases with the same version, so bump it whenever a
 # recipe's layout or the draws of any group change, also through a generator.
@@ -40,7 +41,7 @@ def _plain(value: Any) -> Any:
     return value
 
 
-class _Spec(BaseModel):
+class _Spec(CheckedCopy):
     """Base of the specs: options in ``_optional`` are left out of dumps (and
     so of recipes and fingerprints) while they are at their default, so a
     prior that does not use an option is described as if it did not exist."""

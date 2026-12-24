@@ -109,6 +109,17 @@ def test_invalid_supports(fields) -> None:
         Support(**fields)
 
 
+def test_a_changed_copy_derives_its_values_again() -> None:
+    support = Support(low=0, high=10, step=1)
+    assert support.native == (0.0, 10.0, 1.0)
+    assert support.continuous == Support(low=0, high=10)
+    changed = support.model_copy(update={"high": 20.0})
+    assert changed.native == (0.0, 20.0, 1.0)
+    assert changed.continuous == Support(low=0, high=20)
+    with pytest.raises(ValidationError, match="multiples"):
+        support.model_copy(update={"high": 9.5})
+
+
 def test_generator_spec_support() -> None:
     def spec(**kw):
         return GeneratorSpec(generator=PoissonProcessGenerator, **kw)

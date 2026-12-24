@@ -74,7 +74,8 @@ class Term(_Spec):
     share ``coef`` of its distance to the rest level (the lower bound of its
     support, else the calibration-window minimum), and ``capacity`` caps it at
     ``coef * x``. The share ``backlog`` of what a capacity cuts off is not lost
-    but adds to the target of the next step. While the target is closed nothing
+    but adds to the target of the next step, as far as the capacities before it
+    leave room. While the target is closed nothing
     that waits is served, and no more of it joins. Under :class:`RegressionSpec` both
     sides of a capacity are
     relative to their calibration-window means. The recipe's ``reference`` is

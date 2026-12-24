@@ -707,8 +707,9 @@ pub struct ComposeOutput {
 /// share of the distance to the rest level that is kept. A capacity caps the
 /// target at `coef` times the driver; with `calibrate` both sides are first
 /// expressed relative to their calibration-window means. The share `backlog` of
-/// what a capacity cuts off waits, and adds to the next step. While a switch
-/// closes the target, whatever its place, nothing that waits is served or joins.
+/// what a capacity cuts off waits, and adds to the next step, as far as the
+/// capacities before it leave room. While a switch closes the target, whatever
+/// its place, nothing that waits is served or joins.
 fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -> Vec<f64> {
     let t_len = y.len();
     let row = |term: &Term| &input.drivers[term.driver * t_len..(term.driver + 1) * t_len];
@@ -716,6 +717,8 @@ fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -
     let switches: Vec<&Term> = input.terms.iter().filter(is_switch).collect();
     let closed = |term: &Term, t: usize| shifted(row(term), t, term.lag, term.lead) > 0.0;
     let mut reference = vec![f64::NAN; input.terms.len()];
+    // The lowest limit of the capacities so far, at every step
+    let mut ceiling = Vec::new();
     for (r, term) in reference.iter_mut().zip(input.terms) {
         match term.kind {
             KIND_SWITCH => {
@@ -743,8 +746,9 @@ fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -
                     }
                     units *= my / mx;
                 }
+                ceiling.resize(t_len, f64::INFINITY);
                 let mut waiting = 0.0;
-                for (t, v) in y.iter_mut().enumerate() {
+                for (t, (v, ceiling)) in y.iter_mut().zip(&mut ceiling).enumerate() {
                     // Neither the cap nor what waits moves the target past its bounds
                     let (low, high) = if t < input.bounded {
                         (input.support.low, input.support.high)
@@ -752,9 +756,10 @@ fn apply_rules(input: &ComposeInput, y: &mut [f64], b: usize, calibrate: bool) -
                         (f64::NEG_INFINITY, f64::INFINITY)
                     };
                     let limit = (units * shifted(x, t, term.lag, term.lead)).max(low);
+                    *ceiling = limit.min(*ceiling);
                     if term.backlog > 0.0 && !switches.iter().any(|s| closed(s, t)) {
                         let wanted = *v + waiting;
-                        *v = wanted.min(limit).min(high);
+                        *v = wanted.min(*ceiling).min(high);
                         waiting = term.backlog * (wanted - *v);
                     } else {
                         *v = v.min(limit);
@@ -1220,6 +1225,23 @@ mod tests {
         // Half of what waits gives up at every step.
         assert_eq!(run(0.5, none), vec![3.0, 3.0, 2.5, 1.0, 1.0, 1.0]);
         assert!(run(1.0, 2.0).iter().all(|v| *v <= 2.0));
+    }
+
+    #[test]
+    fn queued_demand_stays_below_every_capacity() {
+        let drivers = [3.0, 1.0, 1.0, 4.0, 2.0, 2.0, 2.0, 2.0];
+        let run = |backlogs: [f64; 2]| {
+            let terms = [0, 1].map(|driver| Term {
+                driver,
+                backlog: backlogs[driver],
+                ..term(KIND_CAPACITY)
+            });
+            compose(&fixed(&[5.0, 1.0, 1.0, 1.0], &drivers, &terms), 1, false).y
+        };
+        // What the second one holds is served once the first leaves room
+        assert_eq!(run([0.0, 1.0]), vec![2.0, 1.0, 1.0, 2.0]);
+        assert_eq!(run([1.0, 1.0]), vec![2.0, 1.0, 1.0, 2.0]);
+        assert_eq!(run([0.0, 0.0]), vec![2.0, 1.0, 1.0, 1.0]);
     }
 
     #[test]

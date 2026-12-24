@@ -279,8 +279,10 @@
   round-trips through `model_dump`/JSON to an equal spec. Integral floats are
   stored as integers, so `1`, `1.0` and `"1"` are one key and still match a
   `unique_id` upcast to float.
-- A spec's `model_copy(update=...)` validates the update like constructor
-  arguments, so an updated `generator_override` stays read-only and hashable.
+- `model_copy(update=...)` of an augmenter, `GroupPrior`, the specs it takes or
+  a `Support` validates the update like constructor arguments. An updated
+  `generator_override` stays read-only and hashable, and a changed copy equals
+  a newly built spec, with a fingerprint of its own.
 - `SynAugment.augment_single_series` validates `n_augment` (1 to 1000) like
   `FitAndSimulate`; `n_augment=0` used to return an empty list.
 - pandas output of a spec's `apply` and of every `SynAugment` method has a

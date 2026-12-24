@@ -409,9 +409,13 @@ class SimulationSpec(MechanismSpec):
         return Finished(channels, out_roles, recipe)
 
     def _supports(self, plan: _SimulationPlan) -> list[Support]:
+        supports = [self.simulator.supports[name] for name, _ in plan.layout]
         return [
             plan.response.support.scaled(plan.scale),
-            *(self.simulator.supports[name] for name, _ in plan.layout),
+            *(
+                s.continuous if role == "future" and plan.issue is not None else s
+                for s, role in zip(supports, plan.roles, strict=True)
+            ),
         ]
 
     def _informative(self, plan: _SimulationPlan) -> set[int]:
