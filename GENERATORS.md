@@ -1232,7 +1232,7 @@ generator = RegimeSwitchingGenerator(
 df = generator.generate(n_series=10)
 
 # df is a pandas DataFrame (default engine) in long format with columns:
-#   unique_id (integer categorical), ds (datetime64[ns]), y (float64)
+#   unique_id (integer categorical), ds (datetime64), y (float64)
 ```
 
 See the [`nbs/docs/generators`](https://github.com/Nixtla/synforecast/tree/main/nbs/docs/generators)
