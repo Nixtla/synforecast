@@ -27,10 +27,12 @@ back as a recipe.
 >     simulated system, which a simulator such as `EnergySimulator`
 >     supplies.
 
-Everything is causal: a discarded burn-in window absorbs lags and
-filters and fixes all scaling, so no future value shapes the past,
-unless you ask for effects that anticipate a covariate or for forecasts
-of the target.
+Effects are causal: a discarded burn-in window absorbs lags and filters
+and fixes the scale of every effect, so the effect of a covariate at a
+time step uses no later value of it, unless you ask for effects that
+anticipate it (`p_lead`). Covariates that follow another series are
+scaled on the steps before the forecast origin; without a `horizon`
+there is no origin, and they are scaled on all steps.
 
 ```python
 import matplotlib.pyplot as plt
@@ -72,17 +74,17 @@ df.head()
 ```
 
 ```shell
-{'n_groups': 8, 'n_null': 1, 'n_redrawn': 0, 'n_fallback': 0, 'n_generator_fallback': 0, 'n_controls': 0}
+{'n_groups': 8, 'n_null': 0, 'n_redrawn': 0, 'n_fallback': 0, 'n_generator_fallback': 0, 'n_controls': 0}
 ```
 
-| group_id | unique_id | ds                  | y         | role     |
-|----------|-----------|---------------------|-----------|----------|
-| i64      | str       | datetime\[μs\]      | f64       | str      |
-| 0        | "0_0"     | 2000-01-01 00:00:00 | -0.549112 | "future" |
-| 0        | "0_0"     | 2000-01-02 00:00:00 | -0.624254 | "future" |
-| 0        | "0_0"     | 2000-01-03 00:00:00 | -0.698267 | "future" |
-| 0        | "0_0"     | 2000-01-04 00:00:00 | -0.774243 | "future" |
-| 0        | "0_0"     | 2000-01-05 00:00:00 | -0.848264 | "future" |
+| group_id | unique_id | ds                  | y   | role     |
+|----------|-----------|---------------------|-----|----------|
+| i64      | str       | datetime\[μs\]      | f64 | str      |
+| 0        | "0_0"     | 2000-01-01 00:00:00 | 7.0 | "future" |
+| 0        | "0_0"     | 2000-01-02 00:00:00 | 2.0 | "future" |
+| 0        | "0_0"     | 2000-01-03 00:00:00 | 7.0 | "future" |
+| 0        | "0_0"     | 2000-01-04 00:00:00 | 3.0 | "future" |
+| 0        | "0_0"     | 2000-01-05 00:00:00 | 5.0 | "future" |
 
 ## Inspect the ground truth
 
@@ -104,11 +106,11 @@ group.recipe["terms"], group.recipe["composition"], round(group.recipe["realized
 ```
 
 ```shell
-1 past informative SARIMAGenerator
-2 future informative EnergyLoadGenerator
-3 past distractor RegimeSwitchingGenerator
-0 future distractor GaussianProcessGenerator
-5 past distractor SeasonalGenerator
+1 past informative RegimeSwitchingGenerator
+2 past informative SeasonalGenerator
+0 future distractor PoissonProcessGenerator
+4 future distractor EnergyLoadGenerator
+3 future distractor GaussianProcessGenerator
 ```
 
 ```shell
@@ -117,23 +119,33 @@ group.recipe["terms"], group.recipe["composition"], round(group.recipe["realized
    'partner': None,
    'lag': 0,
    'partner_lag': 0,
-   'coef': 0.5877038270226913,
+   'coef': 0.879370170505829,
    'param': None,
-   'adstock': 0.7863323017336975,
+   'adstock': None,
    'driver_channel': 1,
    'partner_channel': None},
-  {'kind': 'saturating',
+  {'kind': 'signed_sqrt',
    'driver': 2,
    'partner': None,
-   'lag': 5,
+   'lag': 18,
    'partner_lag': 0,
-   'coef': -0.5129976526957445,
-   'param': 1.4665085898991004,
+   'coef': -0.7986707916240934,
+   'param': None,
    'adstock': None,
    'driver_channel': 2,
-   'partner_channel': None}],
+   'partner_channel': None},
+  {'kind': 'gate',
+   'driver': 2,
+   'partner': 1,
+   'lag': 14,
+   'partner_lag': 0,
+   'coef': -0.9364299516612093,
+   'param': -0.4395345526158547,
+   'adstock': None,
+   'driver_channel': 2,
+   'partner_channel': 1}],
  'additive',
- 0.676)
+ 0.18)
 ```
 
 ```python
@@ -216,18 +228,18 @@ kinds = [term["kind"] for g in rich_batch for term in g.recipe["terms"]]
 ```
 
 ```shell
-{'abs_sqrt': 24,
- 'capacity': 5,
- 'gate': 8,
- 'hinge': 34,
- 'linear': 68,
- 'product': 9,
- 'quadratic': 21,
- 'saturating': 83,
- 'signed_sqrt': 22,
- 'switch': 3,
- 'threshold': 21,
- 'vshape': 30}
+{'abs_sqrt': 34,
+ 'capacity': 1,
+ 'gate': 10,
+ 'hinge': 25,
+ 'linear': 88,
+ 'product': 8,
+ 'quadratic': 18,
+ 'saturating': 71,
+ 'signed_sqrt': 26,
+ 'switch': 8,
+ 'threshold': 29,
+ 'vshape': 24}
 ```
 
 A domain is a choice of mechanism, pools and settings, so it is a preset
@@ -270,8 +282,9 @@ in common, its `source`:
 
 -   A `Link` says how a covariate follows its cause: the `share` of it
     that comes from the cause, with a shape, lag and direction. Events
-    and prices take part in a share of the events of the cause; other
-    covariates get a share of their variance from it.
+    and prices take part in a share of the events of the cause, which
+    are the promotions if the cause is a price; other covariates get a
+    share of their variance from it.
 -   With `p_chain`, a covariate can follow another covariate instead of
     the source, and with `n_causes` it can have several causes.
 -   With `p_proxy`, the target can respond to a hidden series instead of
@@ -385,7 +398,7 @@ np.allclose(group.components["base"], observed[0]), group.roles
 ```
 
 ```shell
-(True, ('future', 'past', 'target', 'future', 'future', 'past'))
+(True, ('future', 'target'))
 ```
 
 ## Coupled channels
@@ -400,13 +413,15 @@ are covariates.
 ```python
 tsi = GeneratorSpec(generator=TSIGenerator)
 coupled = GroupPrior(mechanism=CoupledSpec(base_pool=[tsi], n_channels=(4, 4)), length=(256, 256), freq="h", burn_in=96)
-panel = coupled.sample(n_groups=1, seed=42)[0]
+panel = coupled.sample(n_groups=1, seed=763)[0]
 panel.recipe["coupling"]["leadlag"]
 
 ```
 
 ```shell
-[{'src': 0, 'dst': 3, 'lag': 16, 'sign': -1.0, 'noise': 0.10080830297075682}]
+[{'src': 0, 'dst': 1, 'lag': 18, 'sign': -1.0, 'noise': 0.15876183858436882},
+ {'src': 0, 'dst': 2, 'lag': 22, 'sign': -1.0, 'noise': 0.04354766740544574},
+ {'src': 2, 'dst': 3, 'lag': 6, 'sign': -1.0, 'noise': 0.10351522933803188}]
 ```
 
 ```python
@@ -423,10 +438,10 @@ np.corrcoef(panel.values).round(2)
 ![](./groups_files/figure-markdown_strict/cell-12-output-1.png)
 
 ```shell
-array([[ 1.  ,  0.14,  0.24, -0.23],
-       [ 0.14,  1.  , -0.14, -0.45],
-       [ 0.24, -0.14,  1.  ,  0.09],
-       [-0.23, -0.45,  0.09,  1.  ]])
+array([[ 1.  ,  0.6 , -0.57, -0.6 ],
+       [ 0.6 ,  1.  , -0.53, -0.58],
+       [-0.57, -0.53,  1.  ,  0.6 ],
+       [-0.6 , -0.58,  0.6 ,  1.  ]])
 ```
 
 ## A VARX panel with an oracle
@@ -514,7 +529,7 @@ print(f"{1000 / (time.perf_counter() - start):.0f} groups/s")
 
 ```shell
 {'values': (8, 7, 256), 'observed': (8, 7, 256), 'target_mask': (8, 7), 'known_future_mask': (8, 7), 'channel_mask': (8, 7), 'lengths': (8,)}
-3025 groups/s
+3115 groups/s
 ```
 
 ## Related

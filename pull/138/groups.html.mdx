@@ -14,11 +14,15 @@ Every group is generated over ``burn_in + length`` steps. The first
 lags and AR filters read it, the standardization of drivers and the
 strength of the effect are fixed on it, and it is then discarded. No
 statistic of the emitted window feeds back into the composition, so the
-covariate effect at time ``t`` uses no later value, except for terms with
-a ``lead``, which read their covariate that many steps ahead. Latent
-series come from the wrapped generators as whole paths, and a series that
-follows another (:class:`Link`) is scaled on the steps before the forecast
-origin.
+covariate effect at time ``t`` uses no later value of the covariate, except
+for terms with a ``lead``, which read it that many steps ahead.
+
+That holds for the effect of a covariate, not for how the series themselves
+are made. The wrapped generators draw whole latent paths, and some scale a
+path on all of it. A series that follows another (:class:`Link`) is scaled
+on the steps before the forecast origin; without a ``horizon`` there is no
+origin, and it is scaled on all steps. Set a ``horizon`` if nothing before
+the origin may depend on a link's later steps.
 
 Effect strength (``RegressionSpec``): under additive composition the
 centered effect is scaled so that its variance on the calibration window
@@ -854,9 +858,10 @@ its cause. What that means depends on the covariate:
   or :class:`~synforecast.generators.PriceGenerator` takes part in that
   share of the events of its cause: the flag is on, or the price is
   discounted. Its own settings for when events happen (share, duration,
-  period) are not used. If the cause is not a series of events itself,
-  its highest values are the events (``event_share``), or its lowest for a
-  price.
+  period) are not used. The events of a price are its promotions, not its
+  regular changes. If the cause has no events, its highest values are the
+  events (``event_share``), or its lowest for a price class that is not
+  from this library.
 - Any other covariate gets that share of its variance from its cause, which
   enters through a sampled edge kind, lag and direction, as in
   :class:`Response`. The covariate keeps its own level, variance and
@@ -882,8 +887,8 @@ Name | Type | Description | Default
 `max_lag` | <code>[int](#int)</code> | Largest lag behind the cause (default: 0). | *required*
 `p_adstock` | <code>[float](#float)</code> | Probability that the cause is spread over time by a geometric distributed lag (default: 0). | *required*
 `adstock_decay` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of its decay (default: (0.3, 0.9)). | *required*
-`sign` | <code>[int](#int) \| None</code> | Direction, 1 or -1. None draws it for a covariate that gets a share of its variance, and is 1 for one that takes part in events: its cause's highest values are the events, with -1 its lowest. What has events itself is followed as it is, whatever the sign (default: None). | *required*
-`event_share` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the share of steps that count as events of a cause that is not a series of events. A cause that stays at its highest value for longer has all of those steps as events. At 0 no step is an event, and at 1 every step is (default: (0.05, 0.3)). | *required*
+`sign` | <code>[int](#int) \| None</code> | Direction, 1 or -1. A covariate that gets a share of its variance rises with its cause, or falls with -1, also if the cause is a series of events; None draws one of the two. For a covariate that takes part in events, the highest values of its cause are the events, or the lowest with -1; None is 1. It joins the events of a cause that has them whatever the sign (default: None). | *required*
+`event_share` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the share of steps that count as events of a cause that has none itself. A cause that stays at its highest value for longer has all of those steps as events. At 0 no step is an event, and at 1 every step is (default: (0.05, 0.3)). | *required*
 
 #### `Link.adstock_decay`
 
@@ -1200,7 +1205,7 @@ Name | Type | Description | Default
 ---- | ---- | ----------- | -------
 `ratio` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the mean capacity relative to the mean target (default: (0.6, 1.6)). | *required*
 `p_backlog` | <code>[float](#float)</code> | Probability that demand above the capacity waits instead of being lost, so that the target stays at its capacity after a peak (default: 0). | *required*
-`backlog` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the share that waits from one step to the next (default: (0.5, 1)). | *required*
+`backlog` | <code>[tuple](#tuple)[[float](#float), [float](#float)]</code> | Range of the share of what waits that is still there at the next step, also while a :class:`Closure` shuts the target down; the rest gives up (default: (0.5, 1)). | *required*
 
 #### `Capacity.backlog`
 
@@ -1272,9 +1277,10 @@ y[t] = target_ar * y[t-1] + intercept + base[t] + sum(terms)[t] + noise[t]
 on the raw (unstandardized) driver values, with ``base = 0`` when
 ``target`` is None and Gaussian ``noise`` of std ``noise_std``. Used for
 probes and controlled experiments. Rules (``switch``, ``capacity``) act on
-``y`` in its own units, with 0 as the rest level. ``n_distractors`` extra covariates are
-drawn from the driver specs in turn and enter no term. All covariates get
-the same ``role``.
+``y`` in its own units. The rest level is the lower bound of the target's
+support, else 0, or the upper bound if that is negative. ``n_distractors``
+extra covariates are drawn from the driver specs in turn and enter no term.
+All covariates get the same ``role``.
 
 **Parameters:**
 
@@ -1959,13 +1965,13 @@ covariates: dict[str, tuple[str, ...]] = {'load': ('temperature', 'irradiance', 
 #### `EnergySimulator.draw_response`
 
 ```python
-draw_response(target, system, clock, burn_in, rng, paths)
+draw_response(target, system, clock, burn_in, rng)
 ```
 
 #### `EnergySimulator.draw_system`
 
 ```python
-draw_system(paths, clock)
+draw_system(rng, clock)
 ```
 
 #### `EnergySimulator.kind`
@@ -2047,17 +2053,65 @@ Bases: <code>[_Spec](#synforecast.groups.base._Spec)</code>
 What a domain supplies to :class:`SimulationSpec`: its variables, a random
 system, and the response of a target to it.
 
-A subclass is all that another domain needs. It gives its field ``kind`` a
-default of its own, which names it in the JSON of a prior and in recipes, and
-implements :meth:`draw_system`, which returns a :class:`System`, and
-:meth:`draw_response`, which returns a :class:`SystemResponse`. Change the
-``kind`` when the draws of a simulator change: recipes of the earlier one
-replay with any simulator of the same ``kind`` and settings.
+A subclass is all that another domain needs. It implements
+:meth:`draw_system`, which returns a :class:`System`, and
+:meth:`draw_response`, which returns a :class:`SystemResponse`, and defines
+the attributes below. Change the ``kind`` when the draws of a simulator change:
+recipes of the earlier one replay with any simulator of the same ``kind`` and
+settings.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+[`kind`](#synforecast.groups.Simulator.kind) | <code>[str](#str)</code> | A field whose default is the simulator's own name, in the JSON of a prior and in recipes. Instances cannot change it. Required.
+[`targets`](#synforecast.groups.Simulator.targets) | <code>[tuple](#tuple)[[str](#str), ...]</code> | A field with the kinds of target, equally likely. Required.
+[`covariates`](#synforecast.groups.Simulator.covariates) | <code>[ClassVar](#typing.ClassVar)[[dict](#dict)[[str](#str), [tuple](#tuple)[[str](#str), ...]]]</code> | The covariates of every target; the first is always among them, and enters its response. Required.
+[`supports`](#synforecast.groups.Simulator.supports) | <code>[ClassVar](#typing.ClassVar)[[dict](#dict)[[str](#str), [Support](#synforecast.support.Support)]]</code> | The values of every variable in ``covariates`` and ``surroundings``. Required.
+[`surroundings`](#synforecast.groups.Simulator.surroundings) | <code>[ClassVar](#typing.ClassVar)[[tuple](#tuple)[[str](#str), ...]]</code> | The variables an unrelated system can add as distractors (default: none).
+
+<details class="example" open markdown="1">
+<summary>Example</summary>
+
+>>> from dataclasses import dataclass
+>>> from typing import ClassVar
+>>> import numpy as np
+>>> from synforecast import GroupPrior, SimulationSpec, Support
+>>> @dataclass(frozen=True)
+... class Tank(System):
+...     states: ClassVar[tuple[str, ...]] = ("inflow",)
+...     inflow: np.ndarray
+>>> class Level(SystemResponse):
+...     informative = frozenset(&#123;"inflow"&#125;)
+...     support = Support()
+...     relative = False
+...
+...     def __init__(self, gain):
+...         self.record = &#123;"gain": gain&#125;
+...
+...     def __call__(self, system):
+...         return self.record["gain"] * system.inflow
+>>> class TankSimulator(Simulator):
+...     kind: str = "example tank"
+...     targets: tuple[str, ...] = ("level",)
+...     covariates: ClassVar = &#123;"level": ("inflow",)&#125;
+...     supports: ClassVar = &#123;"inflow": Support()&#125;
+...
+...     def draw_system(self, rng, clock):
+...         return Tank(&#123;&#125;, rng.standard_normal(len(clock.hour)))
+...
+...     def draw_response(self, target, system, clock, burn_in, rng):
+...         return Level(gain=float(rng.uniform(1.0, 3.0)))
+>>> spec = SimulationSpec(simulator=TankSimulator(), n_distractors=(0, 0))
+>>> GroupPrior(mechanism=spec).sample(2, seed=0)[0].roles.count("target")
+1
+
+</details>
 
 #### `Simulator.draw_system`
 
 ```python
-draw_system(paths, clock)
+draw_system(rng, clock)
 ```
 
 A random system at the times of ``clock``.
@@ -2065,7 +2119,7 @@ A random system at the times of ``clock``.
 #### `Simulator.draw_response`
 
 ```python
-draw_response(target, system, clock, burn_in, rng, paths)
+draw_response(target, system, clock, burn_in, rng)
 ```
 
 A random response of ``target``, which may be sized on the first
@@ -2087,9 +2141,16 @@ use it: it needs steps of the same length.
 System(record)
 ```
 
-One simulated system. Subclasses are frozen dataclasses: ``states`` names
-the fields with its latent paths, which the errors of a forecast enter, and
-every variable derived from them is a property.
+One simulated system: its latent paths, and the variables that follow from
+them. Subclasses are frozen dataclasses with a field per latent path and a
+property for every variable derived from them.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+[`states`](#synforecast.groups.System.states) | <code>[ClassVar](#typing.ClassVar)[[tuple](#tuple)[[str](#str), ...]]</code> | Names of the fields with the latent paths. The errors of a forecast enter these, and the derived variables follow. Needed for forecasts.
+[`record`](#synforecast.groups.System.record) | <code>[dict](#dict)</code> | The parameters that define the system, for the recipe.
 
 #### `System.record`
 
@@ -2106,7 +2167,25 @@ states: tuple[str, ...] = ()
 
 ### `SystemResponse`
 
-How a target follows from a :class:`System`.
+How a target follows from a :class:`System`. Subclasses implement
+:meth:`__call__`.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+[`record`](#synforecast.groups.SystemResponse.record) | <code>[dict](#dict)</code> | The parameters that define the response, for the recipe. Required.
+[`support`](#synforecast.groups.SystemResponse.support) | <code>[Support](#synforecast.support.Support)</code> | The values of the target. Required.
+[`informative`](#synforecast.groups.SystemResponse.informative) | <code>[frozenset](#frozenset)[[str](#str)]</code> | The variables that enter the target, among them the first covariate of the target. Required.
+[`relative`](#synforecast.groups.SystemResponse.relative) | <code>[bool](#bool)</code> | Whether the target is a share of some level. Then it gets a random unit, and noise relative to its level instead of its variation (default: True).
+
+#### `SystemResponse.__call__`
+
+```python
+__call__(system)
+```
+
+The target without noise.
 
 #### `SystemResponse.read`
 
@@ -2124,6 +2203,16 @@ Clock(step_hours, hour, day, weekday, day_of_year)
 ```
 
 Local time of a system at every step of a path.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+[`step_hours`](#synforecast.groups.Clock.step_hours) | <code>[float](#float)</code> | Hours between two steps.
+[`hour`](#synforecast.groups.Clock.hour) | <code>[ndarray](#numpy.ndarray)</code> | Hour of the day, in [0, 24).
+[`day`](#synforecast.groups.Clock.day) | <code>[ndarray](#numpy.ndarray)</code> | Whole days since the first step.
+[`weekday`](#synforecast.groups.Clock.weekday) | <code>[ndarray](#numpy.ndarray)</code> | Day of the week; Monday is 0.
+[`day_of_year`](#synforecast.groups.Clock.day_of_year) | <code>[ndarray](#numpy.ndarray)</code> | In [0, 365).
 
 #### `Clock.per_step`
 
@@ -2505,12 +2594,11 @@ share ``coef`` of its distance to the rest level (the lower bound of its
 support, else the calibration-window minimum), and ``capacity`` caps it at
 ``coef * x``. The share ``backlog`` of what a capacity cuts off is not lost
 but adds to the target of the next step, as far as the capacities before it
-leave room. While the target is closed nothing
-that waits is served, and no more of it joins. Under :class:`RegressionSpec` both
-sides of a capacity are
-relative to their calibration-window means. The recipe's ``reference`` is
-the rest level, or the target units per driver unit, in the units of the
-emitted target.
+leave room. While the target is closed nothing that waits is served and
+nothing joins it, but the same share of it still waits at each next step.
+Under :class:`RegressionSpec` both sides of a capacity are relative to their
+calibration-window means. The recipe's ``reference`` is the rest level, or
+the target units per driver unit, in the units of the emitted target.
 
 Scale: under :class:`RegressionSpec`, terms act on drivers standardized
 with calibration-window statistics and ``coef`` is a relative weight
@@ -2533,7 +2621,7 @@ Name | Type | Description | Default
 `lead` | <code>[int](#int)</code> | Steps by which the effect anticipates the driver, only for edges and rules without a lag (default: 0). | *required*
 `adstock` | <code>[float](#float) \| None</code> | Decay of the distributed lag, in [0, 1) (default: None). | *required*
 `period` | <code>[float](#float) \| None</code> | Oscillation period in steps, at least 2; needs ``adstock`` (default: None). | *required*
-`backlog` | <code>[float](#float)</code> | Share of the demand above a capacity that waits for the next step, in [0, 1]; only for capacities (default: 0). | *required*
+`backlog` | <code>[float](#float)</code> | Share of the demand above a capacity, and of what already waits, that is still there at the next step, in [0, 1]; only for capacities (default: 0). | *required*
 
 #### `Term.adstock`
 
@@ -2723,6 +2811,15 @@ Draw one series of ``length`` values with a freshly built generator
 ```python
 generator: type[BaseGenerator]
 ```
+
+#### `GeneratorSpec.has_promotions`
+
+```python
+has_promotions: bool
+```
+
+Whether the series is a price whose promotions are known, which other
+series can take part in.
 
 #### `GeneratorSpec.is_events`
 
