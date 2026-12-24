@@ -1,6 +1,6 @@
 {
  "coupled/all": {
-  "fingerprint": "4cbd39ab4465247fc97151a3aaeeb5e9",
+  "fingerprint": "a711dc443a659b90b91239b36596e3cc",
   "recipe_floats": {
    "n": 260,
    "nan": 0,
@@ -16,7 +16,7 @@
     0.0
    ]
   },
-  "recipes": "d5f530b51291c05b82c353db6db2301d9d3bd60a41889551143a77841410bfa5",
+  "recipes": "dc2c874cff9e58384dcc6fec87f734a94a338bcbde641444bef56213bb922cb6",
   "roles": [
    [
     "target",
@@ -119,7 +119,7 @@
   }
  },
  "coupled/one": {
-  "fingerprint": "4d89f20cc2f5463c5c28b3f1204677a4",
+  "fingerprint": "2a957c32aa7d72ecb820a2ac5e6bea95",
   "recipe_floats": {
    "n": 260,
    "nan": 0,
@@ -135,7 +135,7 @@
     0.0
    ]
   },
-  "recipes": "99a367f0a62258c52b85562f4b4ebb7ca8f07498e55afd668f800605c93bc2e5",
+  "recipes": "1340300d0ed51c179365080753fb9be07c20bf62520368c239cebaeab4554984",
   "roles": [
    [
     "future",
@@ -238,7 +238,7 @@
   }
  },
  "probe/nonlinear/phi0.0/future/d0/iid": {
-  "fingerprint": "7e667d521903fffc23387276733f31a5",
+  "fingerprint": "9d06b7ea6133ce9f9a2e82fb8e3e2106",
   "recipe_floats": {
    "n": 72,
    "nan": 0,
@@ -254,7 +254,7 @@
     -1.0
    ]
   },
-  "recipes": "5e1705545abfcbfbb7d35dd76952b8461ee88300e77e238fd632840957d5ed8b",
+  "recipes": "7031c967444447a63302f4c1a53db0a8778a805f118a3ee671832d0e14328059",
   "roles": [
    [
     "future",
@@ -356,7 +356,7 @@
   }
  },
  "probe/sum/phi0.3/past/d2/smooth": {
-  "fingerprint": "7c7a608d3812515b65e65e84074a0c95",
+  "fingerprint": "1d64568d58c34884b1f00a414aa963ec",
   "recipe_floats": {
    "n": 104,
    "nan": 0,
@@ -372,7 +372,7 @@
     1.0
    ]
   },
-  "recipes": "f694ad995c8638533c244bc7ff7a68503fe9d7679d2743e633753579cba4a132",
+  "recipes": "38690b26cf2c16c561bf2143ad4f3191d8f9f71697ca76217046ac3929338648",
   "roles": [
    [
     "past",
@@ -482,7 +482,7 @@
   }
  },
  "regression": {
-  "fingerprint": "911e25ad24aefb511a0f7ebd947b20e2",
+  "fingerprint": "2c7ecb6958c6c63b1587a80dc508a1c5",
   "recipe_floats": {
    "n": 121,
    "nan": 0,
@@ -498,7 +498,7 @@
     0.4511614853122663
    ]
   },
-  "recipes": "3eb1a6a1c9179f93a59120c0341d216500f9612085b8f1fa5426e87dd09bd413",
+  "recipes": "b2ec5cfdeef4fa489266f4401b0fef1aa3483ea6d6483ebae69ae868a991031c",
   "roles": [
    [
     "target",
@@ -598,7 +598,7 @@
   }
  },
  "regression/positive": {
-  "fingerprint": "1d4d379d02ea73a275d6856db6d080b2",
+  "fingerprint": "b56dcc78a84053ff7d478970267bd234",
   "recipe_floats": {
    "n": 128,
    "nan": 0,
@@ -614,7 +614,7 @@
     -0.1426504053291744
    ]
   },
-  "recipes": "4cd7a1bfcbddbd4ff32a87d824e43f837f4d1b81539166b0684b2095460ff8fc",
+  "recipes": "540dd32fa1bc94232a837263c9b4cdaeca39b2e3045f086ca8458911df4e4d9c",
   "roles": [
    [
     "target",
@@ -714,7 +714,7 @@
   }
  },
  "varx": {
-  "fingerprint": "819e897c7ae82f9a9925e3ef1cefd2fc",
+  "fingerprint": "5172afa80096193b23312b3b9ad0d834",
   "recipe_floats": {
    "n": 300,
    "nan": 0,
@@ -730,7 +730,7 @@
     0.42410635461341234
    ]
   },
-  "recipes": "b11b77111a53e4d223e9a7a01431c8ae4a561db9d713bd2eb02192ae7ddea5d2",
+  "recipes": "abfa8d1de55c830f0ea6ee7d52ea27799701bb9a9568518bfc07343bae60e05a",
   "roles": [
    [
     "past",
@@ -874,7 +874,7 @@
   }
  },
  "varx/int": {
-  "fingerprint": "7e361b73f7146ef973b01fdbf78c178b",
+  "fingerprint": "37c346b12d76240e17487cfbde18d173",
   "recipe_floats": {
    "n": 494,
    "nan": 0,
@@ -890,7 +890,7 @@
     -0.03643503867052028
    ]
   },
-  "recipes": "90029614fa274e73b9fe5bac5566549c193fccb23a8079dabef1df79fa82a9c0",
+  "recipes": "0f0860d87dacb86fb2500ea0fed890a188dc02cd5d649fa2109be80a826144d2",
   "roles": [
    [
     "future",

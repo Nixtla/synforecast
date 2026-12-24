@@ -205,8 +205,6 @@ class GroupPrior(_Spec):
         return start
 
     def model_post_init(self, __context: Any) -> None:
-        from synforecast import __version__
-
         sources = {}
         for spec in self.mechanism.generator_specs():
             if spec._key not in sources:
@@ -214,7 +212,7 @@ class GroupPrior(_Spec):
         self._sources = sources
         dump = self.model_dump(mode="json")
         payload = json.dumps(
-            {"prior": dump, "synforecast": __version__}, sort_keys=True
+            {"prior": dump, "recipe_version": RECIPE_VERSION}, sort_keys=True
         )
         self._fingerprint = hashlib.sha256(payload.encode()).hexdigest()[:32]
 
@@ -225,7 +223,7 @@ class GroupPrior(_Spec):
 
     @property
     def fingerprint(self) -> str:
-        """Hash of the configuration and SynForecast version, in every recipe."""
+        """Hash of the configuration and ``RECIPE_VERSION``, in every recipe."""
         return self._fingerprint
 
     def _timestamps(self, length: int) -> np.ndarray:

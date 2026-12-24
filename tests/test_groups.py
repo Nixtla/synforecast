@@ -400,6 +400,18 @@ def test_default_pools_draw_deterministically():
         assert not np.array_equal(a, prior.draw_channel(spec, 200, 2))
 
 
+def test_replay_works_across_releases(monkeypatch):
+    prior = GroupPrior(length=(32, 64))
+    group = prior.sample(1, seed=0)[0]
+    monkeypatch.setattr("synforecast.__version__", "999.0.0")
+    later = GroupPrior(length=(32, 64))
+    assert later.fingerprint == prior.fingerprint
+    np.testing.assert_array_equal(later.replay(group.recipe).values, group.values)
+    # Draws may differ under another recipe version
+    monkeypatch.setattr("synforecast.groups.prior.RECIPE_VERSION", -1)
+    assert GroupPrior(length=(32, 64)).fingerprint != prior.fingerprint
+
+
 def test_replay_rejects_mismatches():
     prior = GroupPrior(length=(32, 64))
     recipe = prior.sample(1, seed=0)[0].recipe
