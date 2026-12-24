@@ -31,6 +31,10 @@
   only matters while another is active needs a product or gate between them, as
   the target's own response already has. Add it only if the comparison below
   shows that it matters.
+- **More interactions per group** — a sampled `RegressionSpec` has at most one
+  product or gate, between two covariates; only `FixedRegressionSpec` takes more,
+  written out by hand. Sample several per group, also between more than two
+  covariates.
 - **Usefulness** — nothing shows yet that these mechanisms improve a trained
   model. Train with and without them and compare on real tasks with covariates,
   such as those in fev-bench. Do this before adding mechanisms.
@@ -68,7 +72,17 @@
   number of customers is known only up to the origin. fev-bench: `rohlik`,
   `rossmann`. Macroeconomic panels need cointegration (below) rather than a
   domain.
+- **Several targets per regression** — `RegressionSpec` has one target per group.
+  Let one promotion move several stores or products, each with its own response,
+  and let a product take sales from another. `CoupledSpec` and `VARXSpec` have
+  several targets, but only lagged copies of a covariate or linear effects.
 - **Categorical covariates** — only flags and numbers are generated.
+- **Static covariates** — properties that do not change over time, such as the
+  type of a store or its region, and that set the level of a target or its
+  response to other covariates. Most useful with several targets per group.
+- **Holiday calendars** — events come at random or every fixed number of steps.
+  Add holidays on real dates, also ones that move, such as Easter, and that
+  differ between countries.
 - **Real series as covariates** — `sample_onto()` puts effects on real targets;
   also draw the covariates from given series.
 - **Cointegration in `CoupledSpec`** — channels share short-run variation and
@@ -131,7 +145,8 @@
 
 ## Integrations and docs
 
-- **Hierarchical panels** — panels that aggregate coherently, for testing
+- **Hierarchical panels** — panels that aggregate coherently, across series
+  (store, region, total) and over time (days to weeks), for testing
   reconciliation.
 - **Streaming guide** — how to feed a data loader from `GroupPrior`: one shard
   per worker with `start_group`, `recipes=False` and `to_padded()`. Eight workers
