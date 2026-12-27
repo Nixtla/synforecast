@@ -246,9 +246,10 @@ class LateStart(_Spec):
     distributed lag, a rebound or persistence, while the covariates that start
     with the target show none of them.
 
-    A group in which nothing is sold between the opening and the origin is
-    redrawn, so slightly fewer than ``p`` of the groups start late if demand is
-    sparse. Needs a prior with a ``horizon``.
+    A group in which nothing is sold, or shown, between the opening and the origin
+    is redrawn, and does not start late on the last of the prior's
+    ``max_redraws``. So slightly fewer than ``p`` of the groups start late if
+    demand is sparse. Needs a prior with a ``horizon``.
 
     Args:
         p (float): Probability that a target starts late (default: 0.1).

@@ -20,7 +20,7 @@ from synforecast.groups.containers import Group, GroupBatch, ObservationSpec
 from synforecast.groups.coupled import CoupledSpec
 from synforecast.groups.fixed import FixedRegressionSpec
 from synforecast.groups.given import _GivenBase, _in_given_units
-from synforecast.groups.mechanism import Plan
+from synforecast.groups.mechanism import _NO_HISTORY, Plan
 from synforecast.groups.overlays import (
     GroupOverlaySpec,
     overlay_emitted,
@@ -264,7 +264,9 @@ class GroupPrior(_Spec):
             components (bool): Attach the target's base and applied effect to
                 regression groups. The target is their additive or
                 multiplicative composition, before any rule or count, brought
-                to its support (default: False).
+                to its support. They leave out a late start: the target is
+                empty before its opening and grows to this level over the ramp
+                (default: False).
         """
         if n_groups < 0:
             raise ValueError("n_groups must be >= 0")
@@ -303,6 +305,10 @@ class GroupPrior(_Spec):
         count noise, which would change the series' own dynamics. Missing
         values are interpolated for the composition and are missing in the
         target.
+
+        With ``late_start``, some targets lose the history of their series: they
+        are empty before the opening, also where the series has gaps, and those
+        that are not negative grow to its level over the ramp.
 
         Timestamps are the prior's, not those of the series. The recipes
         record ``base = 'given'``, and :meth:`replay` rejects them because
@@ -391,6 +397,12 @@ class GroupPrior(_Spec):
         Returns the path of every covariate by its channel, and those of the
         series under ``hidden`` in the recipe: what linked covariates follow
         without a channel of its own.
+
+        In a group that starts late, covariates that start with the target hold
+        between the burn-in and the opening what the target responds to: zero, or
+        their mean on the burn-in (see :class:`LateStart`), where the channel is
+        zero or missing. The burn-in is as it was drawn and sets every scale, but
+        the target responds as if they held that value there too.
         """
         self._check_recipe(recipe)
         return self.mechanism._covariates(self, recipe)
@@ -469,6 +481,8 @@ class GroupPrior(_Spec):
                 channels, roles, recipe, parts = result
                 overlay_record = None
                 if self.overlays is not None:
+                    # They are sized on what is shown, and change nothing else
+                    plan.blank(channels, np.nan)
                     try:
                         overlaid = overlay_emitted(self, seed, plan, channels, roles)
                     except _DRAW_ERRORS as exc:
@@ -479,6 +493,12 @@ class GroupPrior(_Spec):
                     channels, overlay_record = overlaid
                 self._keep_supports(plan, channels)
                 plan.blank(channels)
+                # Missing values may have taken the few steps there were
+                if plan.opening is not None and plan.lacks_history(
+                    channels[roles.index("target")]
+                ):
+                    fail(gid, attempt, _NO_HISTORY)
+                    continue
                 header = {
                     "version": RECIPE_VERSION,
                     "prior": self.fingerprint,

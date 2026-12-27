@@ -1328,6 +1328,33 @@ mod tests {
         assert!(before.y[b..].iter().all(|v| *v <= units(&before) + 1e-12));
     }
 
+    /// The feedback of the target carries its own past on, not that of an effect
+    /// from before the opening.
+    #[test]
+    fn a_late_target_feeds_back_no_effect_from_before_the_opening() {
+        let (t_len, b, opening) = (60, 20, 23);
+        let base: Vec<f64> = (0..t_len).map(|t| 5.0 + (t as f64).sin()).collect();
+        let terms = [term(KIND_LINEAR)];
+        let run = |event: f64, late: bool| {
+            let mut drivers = vec![0.0; t_len];
+            drivers[opening + 5..opening + 7].fill(1.0);
+            let seen = drivers.clone();
+            let seen = [late.then_some(&seen[..])];
+            drivers[b - 6..opening].fill(event);
+            let input = ComposeInput {
+                target_ar: 0.8,
+                driver_scale: &[SCALE_UNIT],
+                seen: &seen,
+                opening,
+                ..fixed(&base, &drivers, &terms)
+            };
+            compose(&input, b, true).y
+        };
+        assert_eq!(run(0.0, true)[b..], run(1.0, true)[b..]);
+        // As it was drawn, the promotion is still felt
+        assert!(run(1.0, false)[opening + 1] > run(0.0, false)[opening + 1] + 0.1);
+    }
+
     #[test]
     fn nothing_waits_when_a_late_target_opens() {
         let (t_len, b, opening) = (40, 10, 20);
@@ -1933,6 +1960,36 @@ mod tests {
         assert!(run(Some(0.9), 0.2, 0).contains(&46));
         assert!(run(Some(0.9), 0.2, 40).iter().all(|&t| t >= 54));
         assert_eq!(run(None, 1.0, 40), (44..60).collect::<Vec<_>>());
+    }
+
+    /// Prices of 90 are discounts from 100, but not the mean of both, at which a
+    /// late price rests, once the regular price has risen to 120.
+    #[test]
+    fn a_price_at_rest_is_no_discount() {
+        let mut parent: Vec<f64> = (0..80)
+            .map(|t| [90.0, 100.0, 100.0, 100.0][t % 4])
+            .collect();
+        parent[40..].fill(120.0);
+        let mut seen = parent.clone();
+        seen[..48].fill(97.5);
+        let run = |rests| {
+            let edge = Term {
+                coef: -1.0,
+                lag: 4,
+                ..term(KIND_LINEAR)
+            };
+            let cause = Cause {
+                seen: Some(&seen),
+                rests,
+                lag: 4,
+                ..cause(&parent, Some(edge), 0.2)
+            };
+            let mut active = vec![0.0; 80];
+            linked_events(&[cause], &mut active, 80);
+            (0..80).filter(|&t| active[t] != 0.0).collect::<Vec<_>>()
+        };
+        assert_eq!(run(0), (0..52).collect::<Vec<_>>());
+        assert!(run(48).is_empty());
     }
 
     #[test]

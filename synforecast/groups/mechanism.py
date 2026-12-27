@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from synforecast.groups.graph import CausalGraph
     from synforecast.groups.prior import GroupPrior
 
+_NO_HISTORY = "nothing observed between the opening and the forecast origin"
+
 
 @dataclass(kw_only=True)
 class Plan:
@@ -73,12 +75,17 @@ class Plan:
         rows = self.of_target
         return np.array([[self.limit if i in rows else MAX_ABS] for i in self.order])
 
-    def blank(self, channels: np.ndarray) -> None:
+    def blank(self, channels: np.ndarray, value: float | None = None) -> None:
         """Empty the emitted ``channels`` that start late before the opening, in
-        place."""
+        place; with a ``value``, fill them with that."""
         for row, i in zip(channels, self.order, strict=True):
             if i in self.before:
-                row[: self.opening] = self.before[i]
+                row[: self.opening] = self.before[i] if value is None else value
+
+    def lacks_history(self, target: np.ndarray) -> bool:
+        """Whether an emitted ``target`` that starts late shows nothing between
+        its opening and the forecast origin."""
+        return False
 
 
 class Finished(NamedTuple):

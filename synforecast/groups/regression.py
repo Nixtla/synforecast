@@ -47,7 +47,7 @@ from synforecast.groups.forecasts import (
 from synforecast.groups.given import _given_base, _GivenBase, _rescale_truth
 from synforecast.groups.graph import CausalGraph
 from synforecast.groups.links import _draw_graph
-from synforecast.groups.mechanism import Finished
+from synforecast.groups.mechanism import _NO_HISTORY, Finished
 from synforecast.groups.sampling import Draft
 from synforecast.groups.series import (
     GeneratorSpec,
@@ -120,6 +120,16 @@ class _RegressionPlan(ComposedPlan):
 
     def driver_rows(self, series: list[Any]) -> list[Any]:
         return series[1:]
+
+    def lacks_history(self, target: np.ndarray) -> bool:
+        if self.opening is None:
+            return False
+        history = slice(self.opening, self.origin)
+        shown = np.isfinite(target[history])
+        if self.observed is not None:
+            shown &= self.observed[history]
+        seen = target[history][shown]
+        return not (seen.any() if self.support.low == 0 else seen.size)
 
 
 class RegressionSpec(ComposedSpec):
@@ -357,7 +367,9 @@ class RegressionSpec(ComposedSpec):
         rng = _Stream(*key)
         frame = prior._frame(key, rng, None if given is None else given.values.shape[0])
         late = None
-        if self.late_start is not None:
+        # Not on the last redraw, which would end the whole call if nothing sells
+        last = 0 < key[-1] == prior.max_redraws
+        if self.late_start is not None and not last:
             late_rng = _Stream(*key, _LATE_STREAM)
             late = _draw_late_start(self.late_start, frame["origin"], late_rng)
         n_cov = rng.integers(self.n_covariates[0], self.n_covariates[1] + 1)
@@ -768,20 +780,13 @@ def _ramp_up(prior: GroupPrior, plan: _RegressionPlan, comp: Composed) -> None:
 def _open_late(prior: GroupPrior, plan: _RegressionPlan, comp: Composed) -> str | None:
     """Empty a non-negative target before its opening, or say that nothing is
     left of the history."""
-    assert plan.opening is not None and plan.origin is not None
+    assert plan.opening is not None
     b = prior.burn_in
-    sells = plan.support.low == 0
-    if sells:
+    if plan.support.low == 0:
         comp.drawn = comp.target
         comp.y, comp.target = comp.y.copy(), comp.target.copy()
         comp.y[b : b + plan.opening] = comp.target[b : b + plan.opening] = 0.0
-    history = slice(plan.opening, plan.origin)
-    seen = comp.target[b : b + plan.length][history]
-    if plan.observed is not None:
-        seen = seen[plan.observed[history]]
-    if not (seen.any() if sells else seen.size):
-        return "nothing observed between the opening and the forecast origin"
-    return None
+    return _NO_HISTORY if plan.lacks_history(comp.target[b : b + plan.length]) else None
 
 
 def _draw_count(spec: RegressionSpec, rng: _Stream) -> dict[str, Any] | None:

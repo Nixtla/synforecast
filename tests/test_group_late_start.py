@@ -55,6 +55,12 @@ VISITORS = GeneratorSpec(
     generator=PoissonProcessGenerator, params={"lambda_rate": 400.0}, support="count"
 )
 ALWAYS = LateStart(p=1.0)
+
+
+class OwnPrice(PriceGenerator):
+    """A price from outside the library, whose promotions are not known."""
+
+
 STARTING = [
     DriverSpec(series=FLAG, scale="unit", starts_with_target=True),
     DriverSpec(series=ITEMS, starts_with_target=True),
@@ -260,13 +266,22 @@ def test_overlays_leave_the_time_before_the_opening_empty(apply_to) -> None:
     ],
     ids=["flag", "items", "price", "measured", "visitors"],
 )
-def test_the_target_matches_its_recipe(driver, neutral) -> None:
+@pytest.mark.parametrize("overlaid", [False, True])
+def test_the_target_matches_its_recipe(driver, neutral, overlaid) -> None:
     """A lagged effect of a covariate that starts late, computed again from what
-    is shown: nothing before the opening matters."""
+    is shown: nothing before the opening matters. It includes the shared events of
+    the covariate."""
+    overlays = GroupOverlaySpec(
+        shared_rate=1.0,
+        shared_channels="covariates",
+        local_rate=0.0,
+        apply_to="drivers",
+    )
     lag = 20
     prior = _prior(
         LateStart(p=1.0, max_share=0.95, ramp=(3, 6)),
         length=(24, 48),
+        overlays=overlays if overlaid else None,
         driver_pool=[driver.model_copy(update={"starts_with_target": True})],
         response=Response(edge_kinds=("linear",), max_lag=lag, p_adstock=0.0),
         n_covariates=(1, 1),
@@ -483,14 +498,17 @@ def test_a_flag_follows_the_promotions_of_a_late_price(starts) -> None:
 
 
 @pytest.mark.parametrize("decay", [None, 0.9])
-@pytest.mark.parametrize("cause", ["covariate", "target"])
+@pytest.mark.parametrize("cause", ["covariate", "price", "target"])
 def test_the_time_before_the_opening_is_no_event(cause, decay) -> None:
     """A flag that takes the lowest values as events does not take the zeros from
-    before the opening for them, not even late or spread out."""
+    before the opening for them, not even late or spread out. Nor is the mean at
+    which a price rests a discount."""
+    own = GeneratorSpec(generator=OwnPrice, support="nonnegative")
+    series = own if cause == "price" else ITEMS
     linked = LinkedDrivers(
         source=WHITE,
         drivers=(
-            FollowerSpec(series=ITEMS, starts_with_target=True),
+            FollowerSpec(series=series, starts_with_target=True),
             FollowerSpec(series=SHARE),
         ),
         link=Link(
@@ -558,13 +576,28 @@ def test_nothing_waits_for_a_capacity_when_the_target_opens() -> None:
     assert limited > 100
 
 
-def test_effects_are_as_strong_as_without_a_late_start() -> None:
-    late = _prior().sample(40, seed=7)
-    plain = _prior(late=None).sample(40, seed=7)
+@pytest.mark.parametrize("linked", [False, True])
+def test_effects_are_as_strong_as_without_a_late_start(linked) -> None:
+    pool = STARTING
+    if linked:
+        fields = {"p_chain": 0.5, "p_consequence": 0.5, "n_causes": (1, 2)}
+        drivers = [FollowerSpec(series=s) for s in (FLAG, WHITE, PRICE, VISITORS)]
+        entry = LinkedDrivers(source=FLAG, drivers=drivers, **fields)
+        pool = [_starting(entry)]
+    late = _prior(driver_pool=pool, n_covariates=(2, 4)).sample(60, seed=7)
+    plain = _prior(None, driver_pool=pool, n_covariates=(2, 4)).sample(60, seed=7)
+    compared = 0
     for a, b in zip(late, plain, strict=True):
-        if not a.recipe["attempt"]:
-            for name in ("effect_scale", "effect_center", "calibration", "terms"):
-                assert a.recipe[name] == b.recipe[name]
+        if a.recipe["attempt"] or b.recipe["attempt"]:
+            continue
+        for name in ("effect_scale", "effect_center", "calibration", "terms"):
+            assert a.recipe[name] == b.recipe[name]
+        for x, y in zip(a.recipe["channels"], b.recipe["channels"], strict=True):
+            # The target before the opening, which sets the scale of what follows
+            # it, has covariates at rest
+            assert x == y or x.get("consequence")
+        compared += 1
+    assert compared > 40
 
 
 @pytest.mark.parametrize(
@@ -664,6 +697,66 @@ def test_every_late_target_sells_before_the_origin() -> None:
     assert redrawn > 10
 
 
+def test_the_last_redraw_does_not_start_late() -> None:
+    """So a target that hardly sells does not end the whole call."""
+    rare = GeneratorSpec(
+        generator=IntermittentDemandGenerator,
+        params={"demand_probability": 0.03},
+        support="count",
+    )
+    fields = {"target_pool": [rare], "p_target_ar": 0.0, "p_multiplicative": 1.0}
+    late = LateStart(p=1.0, max_share=0.1)
+    prior = _prior(late, **fields)
+    last = [g for g in prior.sample(60, seed=19) if "late_start" not in g.recipe]
+    assert len(last) > 5
+    assert {g.recipe["attempt"] for g in last} == {5}
+    again = prior.replay(last[0].recipe)
+    np.testing.assert_array_equal(again.values, last[0].values)
+
+
+@pytest.mark.parametrize("target", [SALES, WHITE], ids=["sales", "measured"])
+def test_overlays_leave_some_history(target) -> None:
+    """Missing values may not take all there is between the opening and the
+    origin."""
+    overlays = GroupOverlaySpec(shared_rate=0.0, local_rate=0.0, observability_rate=1.0)
+    late = LateStart(p=1.0, max_share=0.05)
+    redrawn = 0
+    for group in _prior(late, overlays=overlays, target_pool=[target]).sample(
+        300, seed=20
+    ):
+        redrawn += any("between the opening" in f for f in group.recipe["failures"])
+        if start := group.recipe.get("late_start"):
+            y = group.values[group.target_index, start["opening"] : group.origin]
+            y = y[np.isfinite(y)]
+            assert y.size and (target is WHITE or y.any())
+    assert redrawn > 3
+
+
+def test_overlays_are_sized_on_what_is_shown() -> None:
+    """Not on a level shift from zero at the opening."""
+    flat = GeneratorSpec(
+        generator=SARIMAGenerator,
+        params={**WHITE.params, "noise_std": 1.0, "mean": 100.0},
+        support="nonnegative",
+    )
+    overlays = GroupOverlaySpec(local_rate=0.0, shared_rate=1.0)
+    prior = _prior(
+        LateStart(p=1.0, min_steps=40, ramp=(0, 0), p_missing=0.0),
+        overlays=overlays,
+        target_pool=[flat],
+        p_null=1.0,
+        p_target_ar=0.0,
+    )
+    moved = 0
+    for group in prior.sample(60, seed=21, components=True):
+        opening = group.recipe["late_start"]["opening"]
+        y, base = group.values[group.target_index], group.components["base"]
+        change = np.abs(y - base)[opening:]
+        assert change.max() < 40 * base[opening:].std()
+        moved += change.max() > 0
+    assert moved > 30
+
+
 # -- given series ---------------------------------------------------------------------
 
 
@@ -672,7 +765,9 @@ def test_given_series_can_start_late() -> None:
     series = [np.round(20 + 5 * rng.normal(size=n)).clip(1) for n in (90, 150)]
     series += [rng.normal(size=120), series[0].copy()]
     series[3][60:75] = np.nan
+    series += [series[3]] * 12
     batch = _prior(p_multiplicative=1.0).sample_onto(series, seed=1)
+    gaps = 0
     for i, (group, given) in enumerate(zip(batch, series, strict=True)):
         late, y = group.recipe["late_start"], group.values[group.target_index]
         opening = late["opening"]
@@ -680,11 +775,16 @@ def test_given_series_can_start_late() -> None:
             c["before"] for c in late["channels"] if c["channel"] == group.target_index
         )
         assert before == "missing" if i == 2 else before in ("zero", "missing")
+        gaps += before == "zero" and np.isnan(given[:opening]).any()
         np.testing.assert_array_equal(np.isnan(y[opening:]), np.isnan(given[opening:]))
+        # Before it the target is empty, also in the gaps of the series
+        empty = np.isnan(y[:opening]) if before == "missing" else y[:opening] == 0
+        assert empty.all()
         if i != 2:
             observed = y[opening:][np.isfinite(y[opening:])]
             np.testing.assert_array_equal(observed, np.round(observed))
             assert (observed >= 0).all()
+    assert gaps > 2
 
 
 def test_the_future_of_a_given_series_does_not_change_its_past() -> None:
@@ -699,7 +799,7 @@ def test_the_future_of_a_given_series_does_not_change_its_past() -> None:
         np.testing.assert_array_equal(a.values[:, :120], b.values[:, :120])
 
 
-def test_a_given_series_without_recent_sales_says_so() -> None:
+def test_a_given_series_without_recent_sales_does_not_start_late() -> None:
     given = np.zeros(120)
     given[:40] = np.arange(40) % 7
     # An additive effect would sell something
@@ -708,8 +808,14 @@ def test_a_given_series_without_recent_sales_says_so() -> None:
         driver_pool=[STARTING[0]],
         p_multiplicative=1.0,
     )
+    (group,) = prior.sample_onto([given], seed=0)
+    assert "late_start" not in group.recipe and group.values[group.target_index].any()
+    failures = group.recipe["failures"]
+    assert len(failures) == 5 and all("between the opening" in f for f in failures)
+    # Without redraws there is no other start to try
+    strict = prior.model_copy(update={"max_redraws": 0})
     with pytest.raises(RuntimeError, match="between the opening"):
-        prior.sample_onto([given], seed=0)
+        strict.sample_onto([given], seed=0)
 
 
 # -- the retail preset ----------------------------------------------------------------

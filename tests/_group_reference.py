@@ -28,6 +28,7 @@ from synforecast import (
     GeneratorSpec,
     GroupOverlaySpec,
     GroupPrior,
+    LateStart,
     RegressionSpec,
     Response,
     VARXSpec,
@@ -85,6 +86,13 @@ def reference_priors() -> dict[str, GroupPrior]:
         length=(100, 100),
     )
     priors["retail"] = retail_prior()
+    late = LateStart(p=1.0)
+    priors["retail/late"] = retail_prior(late_start=late)
+    priors["linked/late"] = GroupPrior(
+        mechanism=linked.model_copy(update={"late_start": late}),
+        length=(64, 200),
+        horizon=(8, 24),
+    )
     for target in ("load", "solar", "wind", "price"):
         priors[f"energy/{target}"] = energy_prior(targets=[target])
     everything = RegressionSpec(

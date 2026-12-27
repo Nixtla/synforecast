@@ -42,8 +42,9 @@ def retail_prior(
     that lasts always lowers it, also net of a rebound), promotion flags of
     varying depth and recurring events, without interactions between them.
     A promotion usually shows in the price and in its flags at once
-    (:class:`LinkedDrivers`), and some work better than others. Other groups
-    have the number of items on promotion instead, whose effect saturates.
+    (:class:`LinkedDrivers`), and some work better than others. The number of
+    items on promotion is another covariate, drawn independently of these, whose
+    effect saturates.
     Effects may anticipate a known event and rebound after it, closures stop
     sales, and most targets are observed as counts.
 
