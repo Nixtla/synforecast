@@ -186,7 +186,7 @@ pub fn draw_series<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     base, base_offsets, drivers, n_drivers, term_offsets, kind, driver, partner, lag,
-    partner_lag, coef, param, adstock, lead, period, modulator, depth, event_std, event_seed, backlog, driver_scale,
+    partner_lag, coef, param, adstock, lead, period, modulator, depth, event_std, event_seed, backlog, driver_scale, seen, opening,
     persistence, target_ar, composition, share, log_std, supports, seeds, bounded, tail, limit, burn_in, calibrate,
     n_workers=0
 ))]
@@ -213,6 +213,8 @@ pub fn compose_batch<'py>(
     event_seed: PyReadonlyArray1<'py, u64>,
     backlog: PyReadonlyArray1<'py, f64>,
     driver_scale: PyReadonlyArray1<'py, u8>,
+    seen: Vec<Option<Series>>,
+    opening: PyReadonlyArray1<'py, i64>,
     persistence: PyReadonlyArray1<'py, f64>,
     target_ar: PyReadonlyArray1<'py, f64>,
     composition: PyReadonlyArray1<'py, i32>,
@@ -246,6 +248,7 @@ pub fn compose_batch<'py>(
         seeds.len()?,
         bounded.len()?,
         tail.len()?,
+        opening.len()?,
         limit.len()?,
     ];
     if per_group.iter().any(|&n| n != g) {
@@ -301,6 +304,22 @@ pub fn compose_batch<'py>(
         return Err(PyValueError::new_err(
             "driver_scale must have one entry per driver",
         ));
+    }
+    if seen.len() != row_offsets[g] {
+        return Err(PyValueError::new_err("seen must have one entry per driver"));
+    }
+    let seen: Vec<Option<&[f64]>> = seen
+        .iter()
+        .map(|row| row.as_ref().map(|x| x.0.as_slice()))
+        .collect();
+    for i in 0..g {
+        let t_len = (bo[i + 1] - bo[i]) as usize;
+        let rows = &seen[row_offsets[i]..row_offsets[i + 1]];
+        if rows.iter().flatten().any(|x| x.len() != t_len) {
+            return Err(PyValueError::new_err(
+                "what is seen of a driver must have its length",
+            ));
+        }
     }
     if driver_scale.iter().any(|&m| m > groups::SCALE_RELATIVE) {
         return Err(PyValueError::new_err("unknown driver scale"));
@@ -400,6 +419,10 @@ pub fn compose_batch<'py>(
     if bounded.iter().any(|&n| n < 0) {
         return Err(PyValueError::new_err("bounded must be non-negative"));
     }
+    let opening = opening.as_slice()?;
+    if opening.iter().any(|&n| n < 0) {
+        return Err(PyValueError::new_err("opening must be non-negative"));
+    }
     if tail.iter().any(|&n| n < 0) {
         return Err(PyValueError::new_err("tail must be non-negative"));
     }
@@ -420,6 +443,8 @@ pub fn compose_batch<'py>(
             share: share[gi],
             log_std: log_std[gi],
             driver_scale: &driver_scale[row_offsets[gi]..row_offsets[gi + 1]],
+            seen: &seen[row_offsets[gi]..row_offsets[gi + 1]],
+            opening: opening[gi] as usize,
             support: supports[gi],
             seed: seeds[gi],
             bounded: bounded[gi] as usize,
@@ -494,10 +519,14 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Series {
     }
 }
 
-/// ``(parent, kind, lag, param, adstock, sign, weight, event_share)`` of a cause.
-/// ``kind`` is the code of an edge, or ``None`` for events taken as they are.
+/// ``(parent, seen, rests, kind, lag, param, adstock, sign, weight, event_share)`` of
+/// a cause. ``seen`` is what the follower sees of it, if not the ``parent`` that sets
+/// the scale, and ``rests`` the number of steps from the start in which that is at
+/// rest; ``kind`` the code of an edge, or ``None`` for events taken as they are.
 type CauseArgs = (
     Series,
+    Option<Series>,
+    usize,
     Option<u8>,
     usize,
     Option<f64>,
@@ -514,11 +543,17 @@ fn extract_link(args: &[CauseArgs], t_len: usize, known: usize) -> PyResult<grou
     let causes = args
         .iter()
         .map(
-            |(parent, kind, lag, param, adstock, sign, weight, event_share)| {
+            |(parent, seen, rests, kind, lag, param, adstock, sign, weight, event_share)| {
                 let parent = parent.0.as_slice();
-                if parent.len() != t_len {
+                let seen = seen.as_ref().map(|x| x.0.as_slice());
+                if parent.len() != t_len || seen.is_some_and(|x| x.len() != t_len) {
                     return Err(PyValueError::new_err(
                         "a cause must have the length of the series",
+                    ));
+                }
+                if *rests > seen.map_or(0, <[f64]>::len) {
+                    return Err(PyValueError::new_err(
+                        "only what is seen of a cause can rest, for at most its length",
                     ));
                 }
                 if kind.is_some_and(|k| !groups::is_edge(k)) {
@@ -557,6 +592,8 @@ fn extract_link(args: &[CauseArgs], t_len: usize, known: usize) -> PyResult<grou
                 });
                 Ok(groups::Cause {
                     parent,
+                    seen,
+                    rests: *rests,
                     edge,
                     lag: *lag,
                     weight: *weight,
@@ -572,8 +609,8 @@ fn extract_link(args: &[CauseArgs], t_len: usize, known: usize) -> PyResult<grou
 type FollowerArgs = (Series, Vec<CauseArgs>, f64, usize, SupportArgs);
 
 /// Every series with a ``share`` of its variance taken from its causes (see
-/// ``groups::follow``), each as ``(parent, kind, lag, param, adstock, sign,
-/// weight, event_share)`` and scaled on the first ``known`` steps; ``None`` for
+/// ``groups::follow``), each as ``(parent, seen, rests, kind, lag, param,
+/// adstock, sign, weight, event_share)`` and scaled on the first ``known`` steps; ``None`` for
 /// one that is not finite or too large.
 #[pyfunction]
 pub fn follow<'py>(

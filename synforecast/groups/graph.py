@@ -32,20 +32,31 @@ class Causes(NamedTuple):
     causes: tuple[Cause, ...]
 
     def native(
-        self, series: Sequence[Any], promotions: Mapping[int, Any], target: Any = None
+        self,
+        series: Sequence[Any],
+        promotions: Mapping[int, Any],
+        target: Any = None,
+        seen: Mapping[int, Any] | None = None,
+        seen_promotions: Mapping[int, Any] | None = None,
+        rests: Mapping[int, int] | None = None,
     ) -> list[tuple]:
         """The causes as the native kernels take them, given the ``series`` of
-        every node, the ``promotions`` of prices and the ``target`` as it is
-        observed."""
+        every node, the ``promotions`` of prices, the ``target`` as it is
+        observed and, by node, what is ``seen`` instead of the series and of
+        the promotions, and for how many steps from the start that ``rests``."""
+        seen, seen_promotions = seen or {}, seen_promotions or {}
+        rests = rests or {}
 
-        def path(cause: Cause) -> Any:
-            if cause.kind is None and cause.parent in promotions:
-                return promotions[cause.parent]
-            return series[cause.parent] if cause.parent else target
+        def paths(cause: Cause) -> tuple[Any, Any]:
+            node = cause.parent
+            if cause.kind is None and node in promotions:
+                return promotions[node], seen_promotions.get(node)
+            return series[node] if node else target, seen.get(node)
 
         return [
             (
-                path(c),
+                *paths(c),
+                rests.get(c.parent, 0),
                 None if c.kind is None else _KIND_CODES[c.kind],
                 c.lag,
                 c.param,

@@ -27,6 +27,8 @@ description: Grouped targets and covariates with known structure: regression pri
 
 ::: synforecast.groups.Response
 
+::: synforecast.groups.LateStart
+
 ::: synforecast.groups.Closure
 
 ::: synforecast.groups.Capacity
