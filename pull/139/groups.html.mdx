@@ -109,7 +109,7 @@ Name | Type | Description | Default
 `start_group` | <code>[int](#int)</code> | First group ID (default: 0). | <code>0</code>
 `n_jobs` | <code>[int](#int)</code> | Native worker threads; 1 is single-threaded, as data-loader and distributed workers need, and -1 uses all cores. Results do not depend on it (default: 1). | <code>1</code>
 `recipes` | <code>[bool](#bool)</code> | Build full recipes. With False, recipes hold only what :meth:`replay` needs, which is faster (default: True). | <code>True</code>
-`components` | <code>[bool](#bool)</code> | Attach the target's base and applied effect to regression groups. The target is their additive or multiplicative composition, before any rule or count, brought to its support (default: False). | <code>False</code>
+`components` | <code>[bool](#bool)</code> | Attach the target's base and applied effect to regression groups. The target is their additive or multiplicative composition, before any rule or count, brought to its support. They leave out a late start: the target is empty before its opening and grows to this level over the ramp (default: False). | <code>False</code>
 
 #### `GroupPrior.sample_onto`
 
@@ -137,6 +137,10 @@ that step on. The target gets no AR feedback and no
 count noise, which would change the series' own dynamics. Missing
 values are interpolated for the composition and are missing in the
 target.
+
+With ``late_start``, some targets lose the history of their series: they
+are empty before the opening, also where the series has gaps, and those
+that are not negative grow to its level over the ramp.
 
 Timestamps are the prior's, not those of the series. The recipes
 record ``base = 'given'``, and :meth:`replay` rejects them because
@@ -179,6 +183,12 @@ emitted channels.
 Returns the path of every covariate by its channel, and those of the
 series under ``hidden`` in the recipe: what linked covariates follow
 without a channel of its own.
+
+In a group that starts late, covariates that start with the target hold
+between the burn-in and the opening what the target responds to: zero, or
+their mean on the burn-in (see :class:`LateStart`), where the channel is
+zero or missing. The burn-in is as it was drawn and sets every scale, but
+the target responds as if they held that value there too.
 
 #### `GroupPrior.fingerprint`
 
@@ -1223,9 +1233,10 @@ from before the opening can still have an effect afterwards, through a lag, a
 distributed lag, a rebound or persistence, while the covariates that start
 with the target show none of them.
 
-A group in which nothing is sold between the opening and the origin is
-redrawn, so slightly fewer than ``p`` of the groups start late if demand is
-sparse. Needs a prior with a ``horizon``.
+A group in which nothing is sold, or shown, between the opening and the origin
+is redrawn, and does not start late on the last of the prior's
+``max_redraws``. So slightly fewer than ``p`` of the groups start late if
+demand is sparse. Needs a prior with a ``horizon``.
 
 **Parameters:**
 
@@ -3191,8 +3202,9 @@ Non-negative demand responds multiplicatively to a price (a higher price
 that lasts always lowers it, also net of a rebound), promotion flags of
 varying depth and recurring events, without interactions between them.
 A promotion usually shows in the price and in its flags at once
-(:class:`LinkedDrivers`), and some work better than others. Other groups
-have the number of items on promotion instead, whose effect saturates.
+(:class:`LinkedDrivers`), and some work better than others. The number of
+items on promotion is another covariate, drawn independently of these, whose
+effect saturates.
 Effects may anticipate a known event and rebound after it, closures stop
 sales, and most targets are observed as counts.
 
@@ -3390,7 +3402,7 @@ Name | Type | Description
 [`values`](#synforecast.groups.Group.values) | <code>[ndarray](#numpy.ndarray)</code> | Channel values, shape ``(n_channels, length)``.
 [`roles`](#synforecast.groups.Group.roles) | <code>[tuple](#tuple)[[str](#str), ...]</code> | Role of every channel: 'target', 'future' or 'past'.
 [`recipe`](#synforecast.groups.Group.recipe) | <code>[dict](#dict)</code> | Versioned ground truth of the group, JSON-serializable.
-[`components`](#synforecast.groups.Group.components) | <code>[dict](#dict) \| None</code> | For regression mechanisms sampled with ``components=True``: the target's ``base`` and the applied ``effect`` on the emitted window (additive, or log-space under multiplicative composition), before target AR feedback and rules.
+[`components`](#synforecast.groups.Group.components) | <code>[dict](#dict) \| None</code> | For regression mechanisms sampled with ``components=True``: the target's ``base`` and the applied ``effect`` on the emitted window (additive, or log-space under multiplicative composition), before target AR feedback, rules and a late start with its ramp.
 [`origin`](#synforecast.groups.Group.origin) | <code>[int](#int) \| None</code> | First step after the forecast origin, for priors with a ``horizon``.
 
 #### `Group.observe`
