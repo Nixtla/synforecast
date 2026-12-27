@@ -120,13 +120,15 @@ def _rescale_truth(recipe: dict[str, Any], unit: float, additive: bool) -> None:
 
 def _in_given_units(group: Group, base: _GivenBase, recipes: bool) -> Group:
     """A group composed onto ``base`` in the units of the given series, with its
-    gaps."""
+    gaps, from the opening on if it starts late."""
     unit = base.unit
     values = np.array(group.values)
     for entry in group.recipe["channels"]:
         if entry["kind"] in ("target", "target_forecast"):
             values[entry["channel"]] *= unit
-    values[group.target_index, ~base.observed] = np.nan
+    gaps = ~base.observed
+    gaps[: group.recipe.get("late_start", {}).get("opening", 0)] = False
+    values[group.target_index, gaps] = np.nan
     parts = group.components
     additive = group.recipe["composition"] == "additive"
     if parts is not None:

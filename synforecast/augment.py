@@ -1005,6 +1005,10 @@ class CovariateEffects(BaseAugmenter):
     ground truth of every copy use :meth:`~synforecast.GroupPrior.sample_onto`,
     which this strategy runs.
 
+    With a ``late_start``, which needs a ``horizon`` here too, some copies lose the
+    history of their source before an opening and grow to its level after it (see
+    :class:`~synforecast.LateStart`).
+
     Missing target values stay missing. Series without two different values
     before the horizon, which leave nothing to size an effect on, are skipped
     with a logged warning.

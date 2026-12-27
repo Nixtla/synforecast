@@ -123,7 +123,8 @@ class Group:
         components (dict | None): For regression mechanisms sampled with
             ``components=True``: the target's ``base`` and the applied
             ``effect`` on the emitted window (additive, or log-space under
-            multiplicative composition), before target AR feedback and rules.
+            multiplicative composition), before target AR feedback, rules and
+            a late start with its ramp.
         origin (int | None): First step after the forecast origin, for priors
             with a ``horizon``.
     """

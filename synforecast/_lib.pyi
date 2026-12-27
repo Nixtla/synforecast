@@ -573,9 +573,11 @@ class batch:
         n_workers: int = 0,
     ) -> list[list[dict[str, npt.NDArray]]]: ...
 
-# (parent, kind, lag, param, adstock, sign, weight, event_share)
+# (parent, seen, rests, kind, lag, param, adstock, sign, weight, event_share)
 _Cause = tuple[
     npt.NDArray[np.float64],
+    npt.NDArray[np.float64] | None,
+    int,
     int | None,
     int,
     float | None,
@@ -634,6 +636,8 @@ class groups:
         event_seed: npt.NDArray[np.uint64],
         backlog: npt.NDArray[np.float64],
         driver_scale: npt.NDArray[np.uint8],
+        seen: list[npt.NDArray[np.float64] | None],
+        opening: npt.NDArray[np.int64],
         persistence: npt.NDArray[np.float64],
         target_ar: npt.NDArray[np.float64],
         composition: npt.NDArray[np.int32],

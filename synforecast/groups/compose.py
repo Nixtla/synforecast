@@ -60,7 +60,7 @@ class ComposedPlan(Plan):
         """The target's base, given the drawn ``series``."""
         raise NotImplementedError
 
-    def driver_rows(self, series: list[np.ndarray]) -> list[np.ndarray]:
+    def driver_rows(self, series: list[Any]) -> list[Any]:
         """The rows that the terms refer to."""
         raise NotImplementedError
 
@@ -101,6 +101,8 @@ class Composed:
     factor: float | None = None
     # Steps from the start that statistics of the target may use
     window: int = 0
+    # The ``target`` before it was emptied until its opening, if it was
+    drawn: np.ndarray | None = None
 
     @property
     def expected(self) -> np.ndarray:
@@ -117,20 +119,23 @@ class Composed:
 
 def compose(
     plans: Sequence[ComposedPlan],
-    series: list[list[Any]],
+    series: Sequence[list[Any]],
+    seen: Sequence[dict[int, np.ndarray]] | None = None,
     *,
     burn_in: int,
     tail: int,
     calibrate: bool,
     workers: int,
 ) -> list[Composed]:
-    """Compose every regression target in one native call."""
+    """Compose every regression target in one native call. ``seen`` holds, by
+    request, what a target that starts late sees instead of its ``series``."""
     if not plans:
         return []
     base, drivers, n_drivers, term_counts = [], [], [], []
     cols: dict[str, list] = defaultdict(list)
     per_group: dict[str, list] = defaultdict(list)
-    for plan, ser in zip(plans, series, strict=True):
+    seen = [{}] * len(plans) if seen is None else seen
+    for plan, ser, late in zip(plans, series, seen, strict=True):
         base.append(plan.base_row(ser))
         rows = plan.driver_rows(ser)
         drivers += rows
@@ -154,6 +159,10 @@ def compose(
             cols["event_seed"].append(varies["seed"])
             cols["backlog"].append(t.backlog)
         cols["scale"].extend(plan.scales or [0] * len(rows))
+        changed = [late.get(request) for request in range(len(ser))]
+        cols["seen"].extend(plan.driver_rows(changed) if late else [None] * len(rows))
+        start = 0 if plan.opening is None else burn_in + plan.opening
+        per_group["opening"].append(start)
         for key in ("persistence", "target_ar", "share", "log_std", "composition"):
             per_group[key].append(getattr(plan, key))
         per_group["support"].append(plan.support.native)
@@ -184,6 +193,8 @@ def compose(
         np.asarray(cols["event_seed"], dtype=np.uint64),
         np.asarray(cols["backlog"], dtype=np.float64),
         np.asarray(cols["scale"], dtype=np.uint8),
+        cols["seen"],
+        np.asarray(per_group["opening"], dtype=np.int64),
         np.asarray(per_group["persistence"], dtype=np.float64),
         np.asarray(per_group["target_ar"], dtype=np.float64),
         np.asarray(per_group["composition"], dtype=np.int32),
@@ -259,6 +270,7 @@ class ComposedSpec(MechanismSpec):
         composed = compose(
             [draft.plan for draft in ready],  # type: ignore[misc]
             [draft.series for draft in ready],
+            [draft.seen for draft in ready],
             burn_in=prior.burn_in,
             tail=prior._tail,
             calibrate=self._calibrates,
@@ -291,11 +303,20 @@ def _draw_consequences(
         assert draft.composed is not None
         # The steps that only leads read have no target
         stop = prior.burn_in + draft.plan.length
-        target = np.array(draft.composed.target)
+        # Scales come from the target as it was drawn, not from an empty history
+        drawn = draft.composed.drawn
+        target = np.array(draft.composed.target if drawn is None else drawn)
         target[stop:] = target[stop - 1]
         targets.append(target)
+        plan = draft.plan
+        assert isinstance(plan, ComposedPlan)
+        if plan.opening is not None and plan.support.low == 0:
+            # Nothing follows what was never sold
+            draft.seen[0] = target.copy()
+            draft.seen[0][: prior.burn_in + plan.opening] = 0.0
     follow_causes(prior, caused, workers, targets)
     for draft in caused:
+        draft.seen.pop(0, None)
         graph, comp = draft.plan.graph, draft.composed
         assert graph is not None and comp is not None
         for node in graph.downstream:
