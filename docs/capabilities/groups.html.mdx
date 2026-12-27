@@ -253,9 +253,10 @@ effect of its own, which makes it a `proxy` in the recipe.
 ```python
 retail = retail_prior(length=(180, 180), horizon=(28, 28))
 group = next(
-    g for g in retail.sample(n_groups=200, seed=5)
+    g for g in retail.sample(n_groups=200, seed=6)
     if len(g.roles) == 4
     and len({c["link"]["causes"][0]["hidden"] for c in g.recipe["channels"][1:3] if "link" in c}) == 1
+    and all("link" in c for c in g.recipe["channels"][1:3])
     and any("Price" in c["spec"]["generator"] for c in g.recipe["channels"][1:3])
     and [c["informative"] for c in g.recipe["channels"][1:]] == [True, True, False]
     and np.ptp(g.values[g.covariate_indices], axis=1).min() > 0
@@ -273,6 +274,39 @@ plt.show()
 ```
 
 ![](./groups_files/figure-markdown_strict/cell-7-output-1.png)
+
+Some targets have almost no history: a store that opened weeks ago
+already has promotions planned that are larger than any it has had. With
+`late_start`, a target opens shortly before the forecast origin and is
+zero or missing until then, and so are the covariates with
+`starts_with_target`, here the promotions. The effects are as strong as
+for any other target, so a model has to rely on what it knows about
+promotions rather than on the history.
+
+```python
+from synforecast import LateStart
+
+late = retail_prior(length=(180, 180), horizon=(28, 28), late_start=LateStart(p=1.0, p_missing=0.0))
+group, items = next(
+    (g, c)
+    for g in late.sample(n_groups=400, seed=0)
+    for c in g.recipe["channels"][1:]
+    if c["informative"]
+    and "Intermittent" in c["spec"]["generator"]
+    and g.values[c["channel"], g.origin:].max() > 2 * g.values[c["channel"], :g.origin].max() > 0
+    and g.recipe["late_start"]["observed"] > 20
+)
+fig, axes = plt.subplots(2, 1, figsize=(11, 3.6), sharex=True)
+for ax, channel, label in zip(axes, [group.target_index, items["channel"]], ["sales", "items on promotion"], strict=True):
+    ax.step(group.timestamps, group.values[channel], where="post", linewidth=0.9, color="black" if label == "sales" else "crimson")
+    ax.set_ylabel(label, fontsize=8)
+    ax.axvline(group.timestamps[group.origin], color="grey", linewidth=0.8, linestyle="--")
+axes[0].set_title("A store that opens shortly before the forecast origin (dashed line)")
+plt.tight_layout()
+plt.show()
+```
+
+![](./groups_files/figure-markdown_strict/cell-8-output-1.png)
 
 ## Covariates that move together
 
@@ -355,7 +389,7 @@ plt.tight_layout()
 plt.show()
 ```
 
-![](./groups_files/figure-markdown_strict/cell-8-output-1.png)
+![](./groups_files/figure-markdown_strict/cell-9-output-1.png)
 
 ## Energy driven by the weather
 
@@ -380,7 +414,7 @@ plt.tight_layout()
 plt.show()
 ```
 
-![](./groups_files/figure-markdown_strict/cell-9-output-1.png)
+![](./groups_files/figure-markdown_strict/cell-10-output-1.png)
 
 ## Known effects on real series
 
@@ -435,7 +469,7 @@ np.corrcoef(panel.values).round(2)
 
 ```
 
-![](./groups_files/figure-markdown_strict/cell-12-output-1.png)
+![](./groups_files/figure-markdown_strict/cell-13-output-1.png)
 
 ```shell
 array([[ 1.  ,  0.6 , -0.57, -0.6 ],
@@ -475,7 +509,7 @@ plt.show()
 
 ```
 
-![](./groups_files/figure-markdown_strict/cell-13-output-1.png)
+![](./groups_files/figure-markdown_strict/cell-14-output-1.png)
 
 ## Covariate-extraction probes
 
@@ -529,7 +563,7 @@ print(f"{1000 / (time.perf_counter() - start):.0f} groups/s")
 
 ```shell
 {'values': (8, 7, 256), 'observed': (8, 7, 256), 'target_mask': (8, 7), 'known_future_mask': (8, 7), 'channel_mask': (8, 7), 'lengths': (8,)}
-3115 groups/s
+3150 groups/s
 ```
 
 ## Related
