@@ -1,8 +1,67 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-28
 
 ### Added
+
+- `GroupPrior` (`synforecast.groups`): grouped forecasting tasks of aligned
+  target and covariate channels with known structure. `RegressionSpec`
+  samples a random structural regression per group: informative covariates
+  and distractors from one generator pool, edges (linear, saturating,
+  quadratic, signed and absolute square root, threshold, hinge) at sampled
+  lags, product and gate interactions, geometric distributed lags, effect
+  persistence, target AR feedback, additive or multiplicative composition,
+  null groups, and an effect strength calibrated on a discarded burn-in
+  window, so that the effect at a step uses no later value of a covariate
+  unless it has a lead. Every covariate is known in the
+  future or past-only (`p_known_future`), independently of whether it is
+  informative. `FixedRegressionSpec` gives explicit terms for controlled
+  tasks. `GroupBatch` returns aligned channel arrays with versioned recipes,
+  `to_padded()` dense training arrays with target and known-future masks,
+  `to_long()`, `to_wide()` (one row per target and time step with covariate
+  slots as `exog_{k}` columns, and past-only covariates kept, blanked or
+  lagged `h` steps for tools that take future exogenous values) and a
+  `shuffle_covariates()` control that works across lengths;
+  `GroupPrior.replay()` rebuilds one group from its recipe, also in later
+  releases with the same `RECIPE_VERSION`, and `draw_channel()` any latent
+  channel, a linked covariate before it follows its causes. `GeneratorSpec` wraps a generator:
+  seed-independent native parameters are cached as a template, constructor
+  randomized generators are rebuilt per draw. `probe_suite()` returns fixed
+  identity, sum, nonlinear and quadratic covariate-extraction probes with
+  target AR, known-future and past-only covariates, distractors and IID or
+  smooth drivers.
+  - Batched native sampling for pretraining throughput: every channel of a
+    `sample()` call is drawn in one parallel Rust call and every regression
+    target is composed in another (`synforecast._lib.groups`); results depend
+    only on `(seed, group_id)`, never on batch size or `n_jobs`. `n_jobs`
+    defaults to 1 (single-threaded, as data-loader workers need); pass -1 for
+    all cores.
+    `recipes=False` skips full recipes, `components=True` returns the
+    target's base and applied effect. Generator noise fallbacks (KernelSynth)
+    are recorded per group or redrawn (`on_generator_fallback`). A failing
+    or panicking native draw is reported for its own request and redraws
+    only its group. Spec parameters are snapshotted at construction and
+    pools are tuples, so cached templates, recipes and fingerprints cannot go
+    stale; pickled or copied priors reuse their cached templates.
+  - Native per-draw parameter sampling (`rust/src/group_params.rs`) for the
+    generators that randomize parameters in their constructor (SARIMA, ETS,
+    GARCH, INAR, StateSpace): their cached templates re-sample those
+    parameters in Rust from the constructors' distributions instead of
+    rebuilding a Python generator per draw (about 3x faster for SARIMA-heavy
+    pools).
+    `benchmarks/benchmark_groups.py` measures throughput and runs in CI.
+  - `CoupledSpec`: related channels from one base generator, coupled by
+    mixing and a causal lead-lag that reads the burn-in instead of wrapping
+    around; positive generators are coupled in log space and keep their own
+    zeros; all channels targets, or one target plus covariates, with lagged
+    copies of the target labelled `derived_from_target`. Replaces
+    `Multivariatizer`.
+  - `VARXSpec`: a stable VAR panel of targets driven by shared, future-known
+    and past-only AR(1) regressors with known effects, dense, sparse or
+    cluster lag structures. `VARXTruth.from_recipe()` rebuilds the process and
+    `forecast_group()` returns its conditional-mean (oracle) forecast.
+  - Groups may hold several targets: `Group.target_indices`, and
+    `shuffle_covariates()` keeps every target.
 
 - Covariate mechanisms in `GroupPrior`, all off by default. Every covariate
   draws from its own random stream, so a change to one leaves the others in
@@ -112,65 +171,6 @@
   targets; applied after `shuffle_covariates()`, a control keeps its
   receiver's plan. `overlays.native_plan()` and `overlays.apply_plan()` run
   an `OverlayConfig` on series no generator drew.
-
-- `GroupPrior` (`synforecast.groups`): grouped forecasting tasks of aligned
-  target and covariate channels with known structure. `RegressionSpec`
-  samples a random structural regression per group: informative covariates
-  and distractors from one generator pool, edges (linear, saturating,
-  quadratic, signed and absolute square root, threshold, hinge) at sampled
-  lags, product and gate interactions, geometric distributed lags, effect
-  persistence, target AR feedback, additive or multiplicative composition,
-  null groups, and an effect strength calibrated on a discarded burn-in
-  window, so that the effect at a step uses no later value of a covariate
-  unless it has a lead. Every covariate is known in the
-  future or past-only (`p_known_future`), independently of whether it is
-  informative. `FixedRegressionSpec` gives explicit terms for controlled
-  tasks. `GroupBatch` returns aligned channel arrays with versioned recipes,
-  `to_padded()` dense training arrays with target and known-future masks,
-  `to_long()`, `to_wide()` (one row per target and time step with covariate
-  slots as `exog_{k}` columns, and past-only covariates kept, blanked or
-  lagged `h` steps for tools that take future exogenous values) and a
-  `shuffle_covariates()` control that works across lengths;
-  `GroupPrior.replay()` rebuilds one group from its recipe, also in later
-  releases with the same `RECIPE_VERSION`, and `draw_channel()` any latent
-  channel, a linked covariate before it follows its causes. `GeneratorSpec` wraps a generator:
-  seed-independent native parameters are cached as a template, constructor
-  randomized generators are rebuilt per draw. `probe_suite()` returns fixed
-  identity, sum, nonlinear and quadratic covariate-extraction probes with
-  target AR, known-future and past-only covariates, distractors and IID or
-  smooth drivers.
-  - Batched native sampling for pretraining throughput: every channel of a
-    `sample()` call is drawn in one parallel Rust call and every regression
-    target is composed in another (`synforecast._lib.groups`); results depend
-    only on `(seed, group_id)`, never on batch size or `n_jobs`. `n_jobs`
-    defaults to 1 (single-threaded, as data-loader workers need); pass -1 for
-    all cores.
-    `recipes=False` skips full recipes, `components=True` returns the
-    target's base and applied effect. Generator noise fallbacks (KernelSynth)
-    are recorded per group or redrawn (`on_generator_fallback`). A failing
-    or panicking native draw is reported for its own request and redraws
-    only its group. Spec parameters are snapshotted at construction and
-    pools are tuples, so cached templates, recipes and fingerprints cannot go
-    stale; pickled or copied priors reuse their cached templates.
-  - Native per-draw parameter sampling (`rust/src/group_params.rs`) for the
-    generators that randomize parameters in their constructor (SARIMA, ETS,
-    GARCH, INAR, StateSpace): their cached templates re-sample those
-    parameters in Rust from the constructors' distributions instead of
-    rebuilding a Python generator per draw (about 3x faster for SARIMA-heavy
-    pools).
-    `benchmarks/benchmark_groups.py` measures throughput and runs in CI.
-  - `CoupledSpec`: related channels from one base generator, coupled by
-    mixing and a causal lead-lag that reads the burn-in instead of wrapping
-    around; positive generators are coupled in log space and keep their own
-    zeros; all channels targets, or one target plus covariates, with lagged
-    copies of the target labelled `derived_from_target`. Replaces
-    `Multivariatizer`.
-  - `VARXSpec`: a stable VAR panel of targets driven by shared, future-known
-    and past-only AR(1) regressors with known effects, dense, sparse or
-    cluster lag structures. `VARXTruth.from_recipe()` rebuilds the process and
-    `forecast_group()` returns its conditional-mean (oracle) forecast.
-  - Groups may hold several targets: `Group.target_indices`, and
-    `shuffle_covariates()` keeps every target.
 
 - `overlays=OverlayConfig(...)` on every generator: one optional spec per
   stage (`Calendar`, `Waveform`, `Changepoints`, `Anomalies`, `Halt`,
