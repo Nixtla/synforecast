@@ -63,6 +63,13 @@ jobs:
       - name: Build docs
         run: uv run --no-sync make all_docs
 
+      # One page that Mintlify can't parse blocks the deployment of the whole
+      # Nixtla docs site. broken-links is left out: links to other libraries only
+      # resolve in the merged site.
+      - name: Validate docs
+        working-directory: docs/mintlify
+        run: npx -y mint@4.2.1020 validate
+
       - name: Upload docs site
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
