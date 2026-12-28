@@ -63,6 +63,13 @@ jobs:
       - name: Build docs
         run: uv run --no-sync make all_docs
 
+      # One page that Mintlify can't parse blocks the deployment of the whole
+      # Nixtla docs site. broken-links is left out: links to other libraries only
+      # resolve in the merged site.
+      - name: Validate docs
+        working-directory: docs/mintlify
+        run: npx -y mint@4.2.1020 validate
+
       - name: Upload docs site
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -111,40 +118,28 @@ jobs:
           publish_dir: ./docs/mintlify
           publish_branch: docs
 
-      - name: Check Nixtla docs dispatch configuration
-        id: docs_dispatch
+      # The docs site lives in Nixtla/docs and collects the docs branches of all
+      # Nixtla libraries. GITHUB_TOKEN can't start a workflow in another repository.
+      - name: Create a token for Nixtla docs
+        id: docs_token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.NIXTLA_DOCS_REPO_ACCESS_APP_ID }}
+          private-key: ${{ secrets.NIXTLA_DOCS_REPO_ACCESS_PRIVATE_KEY }}
+          owner: Nixtla
+          repositories: docs
+          permission-actions: write
+
+      - name: Trigger Nixtla docs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          DOCS_WORKFLOW_TOKEN: ${{ secrets.DOCS_WORKFLOW_TOKEN }}
-        run: |
-          if [[ -n "$DOCS_WORKFLOW_TOKEN" ]]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::DOCS_WORKFLOW_TOKEN is not configured; cross-repository docs dispatch was skipped."
-          fi
-
-      - name: Trigger Nixtla docs preview
-        if: steps.docs_dispatch.outputs.configured == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy_target == 'staging'))
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+          WORKFLOW: ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy_target == 'production')) && 'production.yml' || 'preview.yml' }}
         with:
-          github-token: ${{ secrets.DOCS_WORKFLOW_TOKEN }}
+          github-token: ${{ steps.docs_token.outputs.token }}
           script: |
             await github.rest.actions.createWorkflowDispatch({
               owner: 'nixtla',
               repo: 'docs',
-              workflow_id: 'preview.yml',
-              ref: 'main',
-            });
-
-      - name: Trigger Nixtla docs production
-        if: steps.docs_dispatch.outputs.configured == 'true' && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy_target == 'production'))
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          github-token: ${{ secrets.DOCS_WORKFLOW_TOKEN }}
-          script: |
-            await github.rest.actions.createWorkflowDispatch({
-              owner: 'nixtla',
-              repo: 'docs',
-              workflow_id: 'production.yml',
+              workflow_id: process.env.WORKFLOW,
               ref: 'main',
             });
